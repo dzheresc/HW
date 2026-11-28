@@ -14,6 +14,7 @@ host tools, simulation. To reuse one, copy its folder; nothing is shared between
 | PCIe endpoint with BAR0 registers, flash over PCIe | `k7_pcie` (K7, Gen2 x1), `k7_cap` (K7, Gen2 x4), `ku5p_pcie` (KU5P) |
 | DMA to host memory | `k7_cap` (K7), `ku5p_ddr` (KU5P) |
 | DDR4 memory test | `ku5p_ddr` (PCIe), `ku5pf_ddr` (JTAG only) |
+| 10GBASE-R on GTY (UltraScale+), QSFP 4x10G | `ku5p_10g` (GT wizard 64B66B_ASYNC + verilog-ethernet PCS) |
 | Reload the FPGA from flash by a register write | `rtl/fpga_reboot.v` in `k7_cap`, `k7_link`, `ku5p_pcie` |
 | Flash tool for the K7 and KU5P cards | `ku5p_pcie/host/fpgaflash.cpp` |
 
