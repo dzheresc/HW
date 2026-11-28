@@ -15,6 +15,7 @@ host tools, simulation. To reuse one, copy its folder; nothing is shared between
 | DMA to host memory | `k7_cap` (K7), `ku5p_ddr` (KU5P) |
 | 10G packet capture into host hugepages (pcap, pcapng) | `k7_cap` (SFP A), `k7_cap_ab` (both SFP+ cages) |
 | DDR4 memory test | `ku5p_ddr` (PCIe), `ku5pf_ddr` (JTAG only) |
+| 10GBASE-R on GTY (UltraScale+), QSFP 4x10G | `ku5p_10g` (GT wizard 64B66B_ASYNC + verilog-ethernet PCS) |
 | Reload the FPGA from flash by a register write | `rtl/fpga_reboot.v` in `k7_cap`, `k7_link`, `ku5p_pcie` |
 | Flash tool for the K7 and KU5P cards | `ku5p_pcie/host/fpgaflash.cpp` |
 
