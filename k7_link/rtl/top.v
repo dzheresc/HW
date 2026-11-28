@@ -218,7 +218,7 @@ module top (
 
   // ---------------- one MAC + responder per cage ----------------
   localparam [47:0] MAC_A = 48'h02_4B_37_00_00_6E, MAC_B = 48'h02_4B_37_00_01_01;
-  localparam [31:0] IP_A  = {8'd192, 8'd168, 8'd0, 8'd110}, IP_B = {8'd10, 8'd10, 8'd0, 8'd1};
+  localparam [31:0] IP_A  = {8'd10, 8'd20, 8'd0, 8'd1}, IP_B = {8'd10, 8'd10, 8'd0, 8'd1};
   wire [255:0] st_a, st_b;
   wire         st_tgl_a, st_tgl_b, act_a, act_b;
 

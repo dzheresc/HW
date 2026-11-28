@@ -5,8 +5,8 @@ and a small line-rate responder. The card only ever **replies**; it never starts
 
 | port | cage | connected to | IP | MAC |
 |---|---|---|---|---|
-| A | SFP A (GTX X0Y7) | switch | 192.168.0.110 | 02:4B:37:00:00:6E |
-| B | SFP B (GTX X0Y6) | other host, direct DAC | 10.10.0.1 | 02:4B:37:00:01:01 |
+| A | SFP A (GTX X0Y7) | KU5P x8 card, QSFP breakout lane 1 (`ku5p_10g`, 10.20.0.2 planned) | 10.20.0.1 | 02:4B:37:00:00:6E |
+| B | SFP B (GTX X0Y6) | zlab ConnectX-3 Pro port B (`ens6d1`), direct DAC | 10.10.0.1 | 02:4B:37:00:01:01 |
 
 Answered: ARP requests for the port's IP, ping (unicast, up to a 9000-byte MTU), UDP to port 7
 (datagram comes back, ports swapped). Everything else is dropped. Not checked: IP header and
@@ -36,7 +36,9 @@ Host on port B, once (any free address in 10.10.0.0/24; replace `<iface>`):
 
     sudo ip addr add 10.10.0.2/24 dev <iface> && sudo ip link set <iface> up
 
-Then `ping 192.168.0.110` (any host on the switch's LAN) and `ping 10.10.0.1` (port B host).
+Then `ping 10.10.0.1` from the port B host. Port A is a point-to-point link to the KU5P (10.20.0.0/24);
+until 2026-11-28 it was 192.168.0.110 on a switch.
+On zlab, port B is permanent: `/etc/netplan/61-10g-fpga.yaml` puts 10.10.0.2/24 on `ens6d1`.
 Load: `sudo ping -f -s 1472 10.10.0.1`. Counters on the shed PC: `sudo ~/k7_link/k7link 1`.
 
 Built 2026-11-25 (2024.2): WNS +0.418 ns, WHS +0.040 ns, 12.6k LUTs, 24.5 BRAM. Simulation PASS.
@@ -63,3 +65,11 @@ Back to capture: write `~/k7_cap/top_reboot.bin` the same way.
 
 
 Vivado 2024.2 rebuild, 2026-11-27 (agentic VM, `timed_build.sh`, one NUMA node, nothing loaded or flashed): upgrade_ip 32 s (IP rev 22 -> 23), build 23 min 40 s. WNS +0.371 ns, WHS +0.032 ns, 12.6k LUTs, 0 critical warnings.
+
+Port A moved to 10.20.0.1 (KU5P link), 2026-11-28: rebuilt with Vivado 2024.2 on the VM (node 1), upgrade_ip 19 s,
+build 22 min 12 s, WNS +0.389 ns, WHS +0.030 ns, 12.6k LUTs, 0 critical warnings. Loaded by JTAG (flash still holds k7_cap).
+- SFP B, from zlab CX3 port B: ARP and ping answered, 1472-byte pings too, RTT ~0.07 ms.
+- SFP A, KU5P on `ku5p_10g` (VER 0x000A0001, idles only, no MAC yet): block lock, no faults, RX PCS clock
+  156 250 349 Hz, 156.25 M idles/s. No frames to answer yet.
+- Before the KU5P had a 10G image, SFP A showed block lock with 0 idles/s and RX clock -730 ppm: a false
+  lock on an unconfigured GTY TX. `k7link` still printed LINK UP, so check idles/s and clock, not only "LINK UP".
