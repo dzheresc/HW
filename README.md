@@ -74,6 +74,8 @@ Kintex-7 xc7k325t:
 - `k7_link/` - dual-port 10G test: replies to ARP, ping and UDP echo on both SFP+ ports, port A also sends a
   1/s ARP heartbeat to the KU5P (2024.2; in the K7 flash since 2026-11-29; both ports verified on hardware)
 
+Lab wiring (hosts, cards, 10G ports, addresses): `docs/10g-lab-map.html` (open in a browser).
+
 Kintex UltraScale+ KU5P:
 - `ku5p_pcie/` - x8 card: PCIe endpoint, flash programming and reload over PCIe, `fpgaflash` host tool
 - `ku5p_ddr/` - x8 card: DDR4 memory test and host DMA over PCIe, C++ test tool (status in its README)
