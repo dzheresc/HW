@@ -39,13 +39,20 @@ responder (as in k7_link). License-free: GT wizard + open-source PCS and MAC (ve
 - `rtl/link_port.v`, `rtl/echo_core.v`: from k7_link (`eth_mac_10g_fifo` + reply-only responder,
   line rate, jumbo frames), with MAC and IP as run-time inputs instead of parameters. Answered: ARP
   requests for the port's IP, unicast ping, UDP to port 7. The port never starts traffic.
-- `rtl/top.v`: ku5p_pcie top plus the QSFP block. VERSION 0x000A0002, FEAT bit 3 = QSFP 4x10G.
+- `rtl/lat_gen.v` (since 0x000A0003): echo-latency generator on lane 1 (end 2, toward K7 SFP A running
+  R3's `k7_echo`). One test frame in flight (EtherType 0x88B5, big-endian sequence at bytes 14..17),
+  timestamped at the XGMII: A = first byte out to last byte back, B = first byte out to first byte back
+  (6.4 ns resolution; RX events cross into the TX clock, ~3 cycles included). It goes into the MAC TX
+  between replies (link_port aux input); the reply is checked on the MAC RX stream.
+- `rtl/top.v`: ku5p_pcie top plus the QSFP block. VERSION 0x000A0003, FEAT bit 3 = QSFP 4x10G.
   LEDs: LED6 = QPLL0 lock, LED7 = any lane with block lock.
 - `clock_groups.tcl`: the asynchronous clock groups, sourced after `synth_design` (the GT user
   clocks don't exist while the XDC is read during synthesis, so groups set there come out empty).
 - `host/qsfp10g.cpp`: `status [-w N]`, `reset [lane mask]`, `rxpol`, `txpol`, `loopback`, `diff`,
-  `lpmode`, `modreset`, `ip LANE A.B.C.D`, `mac LANE XX:..`, `raw`.
-- `sim/`: the k7_link testbench against this `link_port` (`sh sim/run_sim.sh`, xsim in Docker; PASS).
+  `lpmode`, `modreset`, `ip LANE A.B.C.D`, `mac LANE XX:..`, `lat [-n N] [-l LEN] [-g GAP_NS] [-t TIMEOUT_US]`,
+  `lat show|stop`, `raw`.
+- `sim/`: `run_sim.sh [tb_link|tb_lat]` (xsim in Docker). tb_link: the k7_link responder testbench; tb_lat:
+  lat_gen through a 40-word XGMII loop at 64/1518/9000/65 B plus lost counting. Both PASS.
 
 ## Registers (BAR0, 0xC00..0xDFC; the rest as in ku5p_pcie)
 | offset | | |
@@ -56,6 +63,8 @@ responder (as in k7_link). License-free: GT wizard + open-source PCS and MAC (ve
 | 0xC0C QID | RO | 0x51534650 "QSFP" |
 | 0xC20 + 0x20*n | RO | lane n: +0 [0] block lock [1] high BER [2] rx_status; +4 RX clock Hz; +8 idle words/s; +0xC local fault/s; +0x10 remote fault/s; +0x14 bad blocks/s; +0x18 frame starts/s |
 | 0xD00 + 0x40*n | RO | port n counters: +00 rx good, +04 bad FCS, +08 bad frames, +0C RX FIFO overflow, +10 ARP replies, +14 ping replies, +18 UDP replies, +1C TX frames |
+| 0xE00..0xE1C | RW | latency generator: +00 CTRL [0] run (0->1 clears stats), +04 LEN (incl. FCS, 64..9000), +08 GAP cycles, +0C COUNT (0 = until stopped), +10/+14 DMAC, +18 EtherType, +1C timeout cycles |
+| 0xE40..0xE7C | RO | sent, good, lost, bad; A last/min/max/sum[47:0]; B last/min/max/sum[47:0]; TX duration; [0] running [1] done [2] waiting |
 | 0xD20 + 0x40*n | RW | port n IP; +0x24 MAC[47:32], +0x28 MAC[31:0]. Volatile: back to the defaults above on reboot |
 
 ## Build and load
@@ -111,3 +120,23 @@ partner rebooting or being reprogrammed). They do not grow while the link is up.
 
 Next steps: the QSFP I2C (module EEPROM), and a multiboot layout (golden image at 0x0, test
 images at 8 MB) so a bad image can never take PCIe away.
+
+## Echo latency to the K7 (2026-11-29, VER 0x000A0003, in flash)
+Built in 27 min: WNS +0.500 ns, WHS +0.011 ns, 0 critical warnings, 19.9k LUTs (9.2 %), 30.6k FFs (7.0 %).
+Flash sha256 f99a4a07... (oldgamer `~/ku5p_10g/v3/`). The K7 ran R3's `k7_echo` 0x00060002 (JTAG). 10,000 frames
+per run, 1 µs gap, 0 lost / 0 bad in all 12 runs. Means in ns; "path" = A minus the K7's own first-in to
+last-out time = both directions of cable + GTY/GTX + PCS (+ ~19 ns sync on the KU5P).
+
+| K7 mode | size | A (out -> last back) | B (out -> first back) | K7 first in -> first out | K7 first in -> last out | path |
+|---|---|---|---|---|---|---|
+| swap, prefill 3 | 64 | 460.3 | 402.6 | 50.0 | 106.7 | 353.6 |
+| swap, prefill 3 | 1518 | 1614.7 | 398.6 | 46.1 | 1262.4 | 352.3 |
+| swap, prefill 3 | 9000 | 7606.4 | 399.9 | 46.4 | 7252.9 | 353.5 |
+| raw, prefill 3 | 64 | 452.2 | 394.5 | 40.5 | 98.7 | 353.5 |
+| raw, prefill 3 | 1518 | 1607.8 | 391.7 | 40.2 | 1256.7 | 351.1 |
+| raw, prefill 3 | 9000 | 7600.1 | 393.5 | 40.1 | 7246.3 | 353.8 |
+
+So about 353 ns for the two link directions, or ~167 ns per direction once the KU5P's sync is taken off,
+independent of frame size. KU5P B varies by 2-3 cycles (384-416 ns over all runs). On the first K7 build
+(prefill 2) the lost frames matched the K7's TX underflows one for one (0.05 % at 64 B, 2 % at 9000 B),
+which is how that bug was found.

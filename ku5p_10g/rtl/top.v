@@ -210,7 +210,7 @@ module top #(
                              user_lnk_up, neg_width, 2'b00, cur_speed, 2'b00, ltssm};
 
   // user_clk is 250 MHz here: reset SCK half period 8 -> 15.6 MHz (as on the K7)
-  spi_regs #(.ID(32'h4B555043), .VERSION(32'h000A0002), .FEAT(FEAT), .HALF_RESET(8'd8)) regs (
+  spi_regs #(.ID(32'h4B555043), .VERSION(32'h000A0003), .FEAT(FEAT), .HALF_RESET(8'd8)) regs (
     .clk(user_clk), .rst(por),
     .req(r_req), .we(r_we), .addr(r_addr), .wdata(r_wdata), .ack(bus_ack), .rdata(spi_rdata),
     .link_status(link_status),
@@ -295,6 +295,23 @@ module top #(
   localparam [79:0] ADDR3 = {48'h02_4B_55_00_04_01, 8'd10, 8'd40, 8'd0, 8'd1};
   reg  [4*80-1:0] addr_cfg = {ADDR3, ADDR2, ADDR1, ADDR0};
   wire [4*256-1:0] port_st;
+  // 0xE00..0xE1C RW: echo-latency generator on lane 1 (breakout end 2 -> K7 SFP A), see lat_gen.v
+  //   +00 CTRL [0] run (0->1 clears the stats and starts)  +04 LEN (bytes incl. FCS, 64..9000)
+  //   +08 GAP (cycles of 6.4 ns after each reply)  +0C COUNT (frames, 0 = until run is cleared)
+  //   +10 DMAC[47:32]  +14 DMAC[31:0]  +18 ETHERTYPE  +1C TIMEOUT (cycles)
+  //   Change LEN..TIMEOUT only while stopped.
+  // 0xE40..0xE7C RO stats (snapshot every 0.42 ms): +40 sent +44 good +48 lost +4C bad
+  //   +50 A last +54 A min +58 A max +5C A sum[31:0] +60 A sum[47:32]   (A = first byte out -> last byte back)
+  //   +64 B last +68 B min +6C B max +70 B sum[31:0] +74 B sum[47:32]   (B = first byte out -> first byte back)
+  //   +78 TX duration of the last frame (/S/ to /T/)  +7C [0] running [1] done [2] waiting for a reply
+  //   All times in TX clock cycles (6.4 ns).
+  localparam [255:0] LAT_DEF = {32'd156250,              // +1C timeout 1 ms
+                                {16'd0, 16'h88B5},         // +18 EtherType
+                                32'h3700_006E,             // +14 K7 SFP A MAC 02:4B:37:00:00:6E
+                                {16'd0, 16'h024B},         // +10
+                                32'd0, 32'd156, 32'd64, 32'd0};  // +0C count, +08 gap 1 us, +04 len, +00 ctrl
+  reg  [255:0] lat_cfg = LAT_DEF;
+  wire [511:0] lat_st;
   reg  [31:0] qctrl = {5'd0, 1'b0, 1'b0, 1'b0, 5'b11000, 3'd0, 4'd0, 4'd0, 4'd0, 1'b0};
   wire [31:0] q_stat, q_txhz;
   wire [127:0] q_lane;
@@ -306,7 +323,7 @@ module top #(
     .rx_p(qsfp_rx_p), .rx_n(qsfp_rx_n), .tx_p(qsfp_tx_p), .tx_n(qsfp_tx_n),
     .gt_reset(qctrl[0]), .lane_reset(qctrl[7:4]), .rx_pol(qctrl[11:8]), .tx_pol(qctrl[15:12]),
     .loopback(qctrl[18:16]), .tx_diff(qctrl[23:19]),
-    .addr_cfg(addr_cfg), .port_st(port_st),
+    .addr_cfg(addr_cfg), .port_st(port_st), .lat_cfg(lat_cfg), .lat_st(lat_st),
     .stat(q_stat), .lane_stat(q_lane), .lane_rates(q_rates), .tx_hz(q_txhz), .freerun_o(q_freerun)
   );
   assign qsfp_lpmode   = qctrl[24];
@@ -319,6 +336,7 @@ module top #(
   end
   wire q_sel = r_addr[11:8] == 4'hC;
   wire p_sel = r_addr[11:8] == 4'hD;
+  wire l_sel = r_addr[11:7] == 5'b1110_0;   // 0xE00..0xE7F
   wire [1:0] p_n = r_addr[7:6];
   wire [3:0] p_w = r_addr[5:2];
   always @(posedge user_clk) begin
@@ -349,6 +367,9 @@ module top #(
       4'hA: q_rdata <= addr_cfg[80*p_n + 32 +: 32];
       default: q_rdata <= p_w[3] ? 32'd0 : port_st[256*p_n + 32*p_w[2:0] +: 32];
     endcase
+    if (r_req && r_we && l_sel && r_addr[6:5] == 2'b00) lat_cfg[32*r_addr[4:2] +: 32] <= r_wdata;
+    if (r_req && l_sel) q_rdata <= r_addr[6] ? lat_st[32*r_addr[5:2] +: 32] : r_addr[5] ? 32'd0 : lat_cfg[32*r_addr[4:2] +: 32];
+    if (por) lat_cfg <= LAT_DEF;
     if (por) addr_cfg <= {ADDR3, ADDR2, ADDR1, ADDR0};
     if (por) qctrl <= {5'd0, 1'b0, 1'b0, 1'b0, 5'b11000, 3'd0, 4'd0, 4'd0, 4'd0, 1'b0};
   end

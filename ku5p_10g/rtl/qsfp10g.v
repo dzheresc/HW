@@ -31,6 +31,8 @@ module qsfp10g #(
     input  wire [4:0]   tx_diff,      // TXDIFFCTRL, all lanes
     input  wire [4*80-1:0] addr_cfg,  // per lane {MAC[47:0], IP[31:0]}, clk domain, quasi-static
     output reg  [4*256-1:0] port_st = 0,  // per lane MAC counters (link_port order), clk domain
+    input  wire [255:0] lat_cfg,      // lane 1 echo-latency generator config (8 x 32, see top.v), clk domain
+    output reg  [511:0] lat_st = 0,   // its stats (lat_gen order), clk domain
     // status, clk domain
     output wire [31:0]  stat,         // see below
     output wire [127:0] lane_stat,    // 4 x 32 bit
@@ -69,6 +71,8 @@ module qsfp10g #(
     wire [3:0] ev_idle, ev_lf, ev_rf, ev_bad, ev_sof, ev_dv;
     wire [4*256-1:0] st_raw;
     wire [3:0]       st_tgl;
+    wire [511:0]     lat_raw;
+    wire             lat_tgl;
 
     localparam [63:0] IDLE_D = 64'h0707070707070707;
     localparam [7:0]  IDLE_C = 8'hFF;
@@ -173,12 +177,34 @@ module qsfp10g #(
             cfg_s1 <= addr_cfg[80*g +: 80];
             cfg_s2 <= cfg_s1;
         end
+        wire [63:0] a_d, r_d;  wire [7:0] a_k, r_k;  wire a_v, a_r, a_l, r_b, r_l, r_u;
         link_port #(.SNAP_BITS(16)) u_port (
             .tx_clk(txclk[g]), .tx_rst(tx_rst), .rx_clk(rxclk[g]), .rx_rst(rx_rst),
             .local_mac(cfg_s2[79:32]), .local_ip(cfg_s2[31:0]),
             .xgmii_txd(xgmii_txd), .xgmii_txc(xgmii_txc), .xgmii_rxd(xgmii_rxd), .xgmii_rxc(xgmii_rxc),
-            .st(st_raw[256*g +: 256]), .st_tgl(st_tgl[g]), .act()
+            .st(st_raw[256*g +: 256]), .st_tgl(st_tgl[g]), .act(),
+            .a_tdata(a_d), .a_tkeep(a_k), .a_tvalid(a_v), .a_tready(a_r), .a_tlast(a_l),
+            .r_tdata(r_d), .r_tkeep(r_k), .r_beat(r_b), .r_tlast(r_l), .r_tuser(r_u)
         );
+        if (g == 1) begin : lat
+            // echo-latency generator on breakout end 2 (K7 SFP A). Config is quasi-static
+            // (written while stopped) and 2-flop synchronized like the MAC/IP.
+            (* ASYNC_REG = "TRUE" *) reg [255:0] lc_s1 = 256'd0, lc_s2 = 256'd0;
+            always @(posedge txclk[g]) begin lc_s1 <= lat_cfg; lc_s2 <= lc_s1; end
+            lat_gen u_lat (
+                .clk(txclk[g]), .rst(tx_rst),
+                .cfg_run(lc_s2[0]), .cfg_len(lc_s2[32 +: 14]), .cfg_gap(lc_s2[64 +: 32]),
+                .cfg_count(lc_s2[96 +: 32]), .cfg_dmac({lc_s2[128 +: 16], lc_s2[160 +: 32]}),
+                .cfg_etype(lc_s2[192 +: 16]), .cfg_timeout(lc_s2[224 +: 32]), .local_mac(cfg_s2[79:32]),
+                .m_tdata(a_d), .m_tkeep(a_k), .m_tvalid(a_v), .m_tready(a_r), .m_tlast(a_l),
+                .r_tdata(r_d), .r_tkeep(r_k), .r_beat(r_b), .r_tlast(r_l), .r_tuser(r_u),
+                .xgmii_txd(xgmii_txd), .xgmii_txc(xgmii_txc),
+                .rx_clk(rxclk[g]), .xgmii_rxd(xgmii_rxd), .xgmii_rxc(xgmii_rxc),
+                .st(lat_raw), .st_tgl(lat_tgl)
+            );
+        end else begin : nolat
+            assign a_d = 64'd0; assign a_k = 8'd0; assign a_v = 1'b0; assign a_l = 1'b0;
+        end
 
         eth_phy_10g #(
             .DATA_WIDTH(64), .HDR_WIDTH(2), .BIT_REVERSE(1), .SCRAMBLER_DISABLE(0), .PRBS31_ENABLE(0),
@@ -220,6 +246,12 @@ module qsfp10g #(
             if (t[2] != t[1]) port_st[256*g +: 256] <= st_raw[256*g +: 256];
         end
     end endgenerate
+
+    (* ASYNC_REG = "TRUE" *) reg [2:0] lat_t = 3'd0;
+    always @(posedge clk) begin
+        lat_t <= {lat_t[1:0], lat_tgl};
+        if (lat_t[2] != lat_t[1]) lat_st <= lat_raw;
+    end
 
     // ---------------- per-second rates (clk domain) ----------------
     // The 1 s window is timed from the QSFP 100 MHz oscillator (freerun), not from clk: on
