@@ -274,5 +274,21 @@ if [ -z "$missing" ] && [ -z "$undoc" ] && [ "$(grep -c '^rc=0$' <<< "$helps")" 
   pass "every parsed option ($(sort -u <<< "$parsed" | wc -l)) is in --help and README; CMD --help runs nothing"
 else fail "option drift" "not in --help:${missing:- -} not in README:${undoc:- -} helpdir: $(ls helpdir | tr '\n' ' ')"; fi
 
+# 19. Sending commands need an explicit target (--host / --host default / OEC_HOST); without one they
+#     refuse before opening a log or socket. md only listens and says how to stop.
+mkdir -p tgt; cd tgt || exit 1
+out=$(env -u OEC_HOST "$OEC" --port "$OP" buy 0 1@10100 2>&1); r1=$?
+out2=$(env -u OEC_HOST timeout 5 "$OEC" flow --duration 0.2 2>&1); r2=$?
+cd ..
+start_stub
+out3=$(cd tgt && OEC_HOST=127.0.0.1 timeout 10 "$OEC" --port "$OP" --src-port "$SRCP" --log ../tg.log buy 0 1@10100 2>&1); r3=$?
+stop_stub > /dev/null
+out4=$(timeout 1 "$OEC" --md-port "$((BASE + 91))" --no-log md --quiet 2>&1)
+if [ $r1 = 2 ] && [ $r2 = 2 ] && grep -q 'no target exchange' <<< "$out" && grep -q 'Nothing was sent' <<< "$out2" && [ -z "$(ls tgt)" ] \
+   && [ $r3 = 0 ] && grep -q 'target 127.0.0.1:[0-9]* (OEC_HOST)' <<< "$out3" && grep -q 'A accept' <<< "$out3" \
+   && grep -q 'md: listening on 0.0.0.0:[0-9]* (Ctrl-C to stop)' <<< "$out4"; then
+  pass "no target: buy/flow refuse (nothing sent, no log); OEC_HOST works; md says Ctrl-C to stop"
+else fail "explicit target" "$r1/$r2/$r3: $out | $out2 | $out3 | $out4 | $(ls tgt)"; fi
+
 echo "$fails failed"
 exit $fails

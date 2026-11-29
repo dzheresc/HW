@@ -5,6 +5,8 @@
 
 using namespace oec;
 
+static const char* const kLabExchange = "10.30.0.1";  // KU5P lane 2, reached from zlab ens6 (BENCH.md)
+
 static void on_sig(int) { g_stop = 1; }
 
 std::string oec::cmd_usage(const std::string& cmd) {
@@ -46,7 +48,7 @@ static void usage() {
           "  md [--top] [--check] [--hb] [--duration S] [--count N]  market data listener\n"
           "  log-dump [--offset NS] FILE... [--kind ..] [--rel]      decode / merge 64-byte log records\n"
           "common options:\n"
-          "  --host IP (10.30.0.1)  --port N (9000)  --md-port N (9100)  --bind IP  --src-port N\n"
+          "  --host IP|default (required to send: default = 10.30.0.1, or $OEC_HOST)  --port N (9000)  --md-port N (9100)  --bind IP  --src-port N\n"
           "  --user N (1; flow 2)  --tick T (0.01)  --log FILE (oec-<date>.log)  --no-log  --wait MS (200)  --timeout MS (1000)  --quiet\n"
           "PRICE: integer = ticks; with a decimal point = price / tick (12.34 = 1234 ticks at --tick 0.01).\n"
           "  -q (= --quiet)\n"
@@ -116,6 +118,23 @@ int main(int argc, char** argv) {
   bool user_given = false;
   for (int i = 1; i < argc; i++) user_given = user_given || !strcmp(argv[i], "--user") || !strncmp(argv[i], "--user=", 7);
   if (cmd == "flow" && !user_given) c.user = 2;
+  // Sending commands need an explicit target: --host IP, --host default (the lab exchange) or
+  // $OEC_HOST. There is no silent default, so a bare `oec flow` can't send anywhere by accident.
+  const bool sends = cmd == "buy" || cmd == "sell" || cmd == "cancel" || cmd == "batch" || cmd == "flow";
+  if (sends) {
+    std::string how = "--host";
+    if (c.host.empty()) {
+      const char* e = getenv("OEC_HOST");
+      if (e && *e) c.host = e, how = "OEC_HOST";
+    }
+    if (c.host.empty()) {
+      fprintf(stderr, "oec %s: no target exchange: give --host IP (or --host default = %s, the KU5P on zlab ens6),\n"
+                      "  or set OEC_HOST. Nothing was sent.\n", cmd.c_str(), kLabExchange);
+      return 2;
+    }
+    if (c.host == "default") c.host = kLabExchange, how += " default";
+    if (!c.quiet) fprintf(stderr, "oec %s: target %s:%u (%s)\n", cmd.c_str(), c.host.c_str(), c.port, how.c_str());
+  }
   // Fixed source port 9000 + user (protocol.md "Sessions"): the exchange keys sessions by source
   // port and frees them only at CLEAR. 9100 is the MD port, so users >= 100 need --src-port.
   if (c.src_port < 0 && (cmd == "buy" || cmd == "sell" || cmd == "cancel" || cmd == "batch" || cmd == "flow")) {

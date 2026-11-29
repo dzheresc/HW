@@ -18,7 +18,7 @@ uint64_t mono_ns();  // CLOCK_MONOTONIC, for scheduling only
 
 // ---- options common to all commands -----------------------------------------------------------
 struct Common {
-  std::string host = "10.30.0.1";
+  std::string host;              // sending commands: --host IP | --host default | $OEC_HOST (no silent default)
   uint16_t port = tp::kPortOE;
   uint16_t md_port = tp::kPortMD;
   int src_port = -1;             // OE source port; -1 = kClientSrcPortBase + user (session key)
