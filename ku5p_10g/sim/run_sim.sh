@@ -9,9 +9,18 @@ set -e
 TB=${1:-tb_link}   # tb_link (responder) or tb_lat (latency generator)
 cd "$(dirname "$0")"
 V=/opt/Xilinx/Vivado/2024.2/bin
+FILT="^#\|^INFO\|^Vivado\|^\*\*\*\|^Copyright\|^$\|Time resolution\|^source\|^ *$"
+# PASS needs: xsim exit 0, the TB's own pass line, no TB fail line and no simulator ERROR/FATAL line
+judge() {  # judge <xsim log> <xsim exit code> <pass regex> <fail regex>
+  grep -v "$FILT" "$1" || true
+  if [ "$2" -eq 0 ] && grep -q "$3" "$1" && ! grep -q "$4" "$1" && ! grep -Eq "^(ERROR|FATAL|Fatal|Error)" "$1"; then
+    echo "run_sim: PASS $5"; return 0; fi
+  echo "run_sim: FAIL $5 (xsim exit $2)"; return 1
+}
 E=../rtl/verilog-ethernet
 $V/xvlog -sv $TB.sv ../rtl/link_port.v ../rtl/lat_gen.v ../rtl/echo_core.v $E/eth_mac_10g_fifo.v $E/eth_mac_10g.v \
   $E/axis_xgmii_rx_64.v $E/axis_xgmii_tx_64.v $E/lfsr.v $E/axis_fifo.v $E/axis_async_fifo.v \
   $E/axis_async_fifo_adapter.v $E/axis_adapter.v > xvlog.out 2>&1 || { cat xvlog.out; exit 1; }
 $V/xelab -debug off $TB -s $TB > xelab.out 2>&1 || { cat xelab.out; exit 1; }
-$V/xsim $TB -R | grep -v "^#\|^INFO\|^Vivado\|^\*\*\*\|^Copyright\|^$\|Time resolution\|^source\|^ *$"
+rc=0; $V/xsim $TB -R > xsim.out 2>&1 || rc=$?
+judge xsim.out $rc "^PASS" "^FAIL" $TB || exit 1
