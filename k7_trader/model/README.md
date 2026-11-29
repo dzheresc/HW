@@ -78,7 +78,9 @@ tick-to-trade). Headers: 0x05 code 1 in, 2 out.
 | 0x20 | 0x0100 | register write (shell / trsim) | BAR0 offset | | value | | |
 | 0x20 | 0x0101 | MD epoch change (shell / trsim) | old epoch | | new epoch | | |
 | 0x30 | 0x0110..0x0113, 0x0117 | transport drops (shell / trsim; same codes as the exchange: bad magic, version, length, count; socket) | peer | peer port | value | | first 32 bytes |
-| 0x30 | 0x0118 | MD sequence gap (shell / trsim; **provisional number**) | seq received | expected seq (low 16) | messages lost | | |
+| 0x30 | 0x0118 | MD sequence gap (shell / trsim) | seq received | expected seq (low 16) | messages lost | | |
+| 0x30 | 0x0119 | duplicate / replayed OE response datagram, dropped (shell / trsim) | seq received | expected seq (low 16) | count | | |
+| 0x30 | 0x011A | OE response seq gap, still processed (shell / trsim) | seq received | expected seq (low 16) | messages missing | | |
 | 0x40 | 1 | stats (trsim, every 100 ms) | OE datagrams in | drops | datagrams out | | u32: orders, fills, filled qty, rejects, gaps, epochs, timeouts, MD datagrams |
 | 0x40 | 2 | decision counters (trsim, every 100 ms) | late responses | | unmatched | | u32: evaluations by reason 1..8 (fired, edge, position, rate, outstanding, kill, disabled, unknown) |
 
@@ -146,6 +148,10 @@ so v1 may need the log-control enable bit for kind 0x10, or to skip decisions on
 - MD receive follows protocol.md: magic/version/count/length validation; an epoch change → tops
   unknown, expect seq 1; a seq gap → tops unknown plus a 0x30/0x0118 record; an epoch change also logs 0x20/0x0101; `SNAPSHOT` datagrams don't
   advance seq, and a snapshot whose seq is above the expected one is a gap.
+- OE responses follow protocol.md "Received OE responses": the per-session response seq is tracked
+  (and reset on an epoch change). A datagram behind it is a duplicate or replay: it is dropped and
+  logged 0x30/0x0119, so a fill can't count twice. One ahead of it is a gap: logged 0x30/0x011A, then
+  processed.
 - Tick-to-trade is ns from MD datagram receive to order send (software has no cycles), in `aux` of the
   OE-out copy.
 - On one host with `oec md`, give exsim two `--md-dest` (9100 for `oec md`, 9101 for `trsim --md-bind

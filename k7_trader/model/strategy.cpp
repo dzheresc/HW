@@ -161,7 +161,7 @@ void Strategy::on_oe(const tp::Msg& m, uint64_t now, Output& out) {
   Outstanding& lo = late_[s];
   const bool live = os.active && os.token == token, late = !live && lo.active && lo.token == token;
   const bool exec = m.type == tp::kExecuted;
-  // the position moves on every 'E', matched or not (MODEL-CHOICE: an 'E' with a side other than B/S moves nothing)
+  // the position moves on every 'E', matched or not (architecture.md: an 'E' with a side other than B/S moves nothing)
   if (exec && !live && !late) {
     st_.unmatched_fills++;
     log(tp::kLogError, kErrUnmatchedFill, now, token, s, m.executed.qty, m.raw, out);
