@@ -1,0 +1,5 @@
+# max_pos_edge: q cut to the room left: positions end exactly at max_pos 3 and 1; max_pos 0 never trades.
+metric trader.maxabs.0       3
+metric trader.maxabs.1       1
+metric trader.maxabs.2       0
+metric trader.eval.poslim    1000..

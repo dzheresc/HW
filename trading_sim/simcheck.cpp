@@ -3,7 +3,11 @@
 // unchanged, from exlog / trlog on the FPGAs - and prints fills, positions, realised edge, counters, latency
 // distributions and every invariant. Exit 0 = all invariants hold, 1 = at least one violation, 2 = usage / I/O.
 //
-//   simcheck [--trader-port 9200] [--t2t-scale 1.0] [--max-violations 20] [--json FILE] LOG...
+//   simcheck [--trader-port 9200] [--t2t-scale 1.0] [--max-violations 20] [--json FILE] [--expect FILE] LOG...
+//
+// --expect FILE (scenarios): lines `check "NAME" RANGE|any` and `metric NAME RANGE`, RANGE = N, MIN.., ..MAX or
+// MIN..MAX; '#' comments. With it, a run passes when every listed range holds and every check NOT listed has 0
+// violations (a listed check may have the count in its range). Metric names: see `simcheck --list-metrics`.
 //
 // --t2t-scale converts the trader's tick-to-trade aux to ns: 1.0 for trsim (it logs ns), `k7` = 6.4 for the K7 (it
 // logs counted cycles of its gated clock, 156.25 M per second, so ns = cycles * 32 / 5).
@@ -16,6 +20,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <unistd.h>
 #include <string>
 #include <vector>
 
@@ -125,7 +130,8 @@ void check_log_seq(const File& f) {
 int main(int argc, char** argv) {
   uint16_t trader_port = tp::kTraderSrcPort;
   double t2t_scale = 1.0;
-  std::string json;
+  std::string json, expect;
+  bool list_metrics = false;
   std::vector<File> files;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
@@ -134,10 +140,12 @@ int main(int argc, char** argv) {
     else if (a == "--t2t-scale") { std::string v = val(); t2t_scale = v == "k7" ? 32.0 / 5.0 : std::strtod(v.c_str(), nullptr); }
     else if (a == "--max-violations") V.max_print = std::atoi(val().c_str());
     else if (a == "--json") json = val();
+    else if (a == "--expect") expect = val();
+    else if (a == "--list-metrics") list_metrics = true;
     else if (a[0] == '-') { std::fprintf(stderr, "usage: simcheck [--trader-port P] [--t2t-scale F] [--max-violations N] [--json FILE] LOG...\n"); return 2; }
     else files.push_back({a, {}, 0});
   }
-  if (files.empty()) { std::fprintf(stderr, "simcheck: no logs\n"); return 2; }
+  if (files.empty() && !list_metrics) { std::fprintf(stderr, "simcheck: no logs\n"); return 2; }
   for (auto& f : files) {
     FILE* fp = std::fopen(f.path.c_str(), "rb");
     if (!fp) { std::perror(f.path.c_str()); return 2; }
@@ -149,6 +157,8 @@ int main(int argc, char** argv) {
     for (auto& kv : comps) if (kv.second > best) { best = kv.second; f.comp = kv.first; }
     if (comps.size() > 1) V.add("mixed components", "%s holds records of %zu components", f.path.c_str(), comps.size());
   }
+  int saved_stdout = -1;
+  if (list_metrics) { std::fflush(stdout); saved_stdout = dup(1); if (!std::freopen("/dev/null", "w", stdout)) return 2; }
   std::printf("simcheck: %zu logs\n", files.size());
   for (auto& f : files) std::printf("  %-40s component %d, %zu records\n", f.path.c_str(), f.comp, f.recs.size());
   std::printf("\nchecks (violations are printed as found)\n");
@@ -163,6 +173,8 @@ int main(int argc, char** argv) {
   bool have_ex = false, have_ex_stats = false;
   std::map<char, uint64_t> ex_rej;
   uint64_t ex_md_msgs = 0, ex_q = 0, ex_crossed = 0, ex_oe_in = 0;
+  std::map<uint32_t, uint64_t> ex_fault;
+  uint64_t ex_band_set = 0, ex_band_ignored = 0, ex_halts = 0;
   Dist ex_lat;
   for (auto& f : files) {
     if (f.comp != tp::kCompExchange) continue;
@@ -232,6 +244,10 @@ int main(int argc, char** argv) {
         epoch++;
         ex_epochs++;
       }
+      if (r.kind == tp::kLogError && r.code == 0x0120) ex_fault[r.aux]++;  // exsim fault injection (scenarios)
+      if (r.kind == tp::kLogState && r.code == 2) ex_band_set++;            // engine: band base applied
+      if (r.kind == tp::kLogState && r.code == 3) ex_halts++;               // engine: halt changed
+      if (r.kind == tp::kLogError && r.code == 1) ex_band_ignored++;        // engine: band write ignored
       if (r.kind == tp::kLogError && r.code >= 0x0110 && r.code <= 0x0117)
         V.add("exchange transport drop", "code 0x%04x from port %u", r.code, r.peer_port);
       if (r.kind == tp::kLogStats && r.code == 1) { std::memcpy(ex_stats, r.msg, sizeof ex_stats); have_ex_stats = true; }
@@ -257,7 +273,7 @@ int main(int argc, char** argv) {
   int64_t slack[tp::kNumSymbols] = {};
   int64_t edge_b[tp::kNumSymbols] = {}, edge_s[tp::kNumSymbols] = {};
   uint64_t tr_orders = 0, tr_fills = 0, tr_fill_qty = 0, tr_md_gap = 0, tr_oe_dup = 0, tr_oe_gap = 0, tr_late = 0, tr_unm = 0,
-           tr_timeouts = 0, tr_crossed = 0, tr_dec_records = 0;
+           tr_timeouts = 0, tr_crossed = 0, tr_dec_records = 0, tr_rejects = 0;
   uint32_t tr_stats[8] = {}, tr_dec[8] = {};
   bool have_tr_dec = false;
   Dist t2t, rtt;
@@ -269,7 +285,8 @@ int main(int argc, char** argv) {
     std::map<uint16_t, uint64_t> out_hdr_ts;              // dgram id -> send ts
     std::map<uint32_t, std::pair<uint32_t, uint8_t>> tok;  // token -> (fv at order, side)
     std::map<uint32_t, uint64_t> tok_sent;
-    std::map<uint16_t, uint32_t> last_fired_fv;
+    uint32_t rate = 1;                      // trader rate param timeline (id 18), reset value 1
+    std::map<uint64_t, uint32_t> per_window;  // orders per 1 ms window of the trader clock
     for (auto& r : f.recs) {
       if (r.kind == tp::kLogHdr && r.code == 2) { out_hdr_ts[r.dgram_id] = r.ts; continue; }
       if (r.kind == tp::kLogDecision) {
@@ -285,6 +302,8 @@ int main(int argc, char** argv) {
         if (o.type != tp::kEnter) continue;
         tr_orders++;
         if (o.enter.tif != tp::kIoc) V.add("trader order", "token %u is not IOC", o.enter.token);
+        if (++per_window[r.ts / 1000000] > rate)
+          V.add("trader rate", "%u orders in the 1 ms window at %" PRIu64 " ns, rate %u", per_window[r.ts / 1000000], r.ts, rate);
         if (r.aux) t2t.add(double(r.aux) * t2t_scale);
         auto h = out_hdr_ts.find(r.dgram_id);
         tok_sent[o.enter.token] = h != out_hdr_ts.end() ? h->second : r.ts;
@@ -296,6 +315,7 @@ int main(int argc, char** argv) {
         std::memcpy(&token, m.raw + 8, 4);
         auto ts = tok_sent.find(token);
         if (ts != tok_sent.end()) { rtt.add(double(r.ts - ts->second)); tok_sent.erase(ts); }
+        if (m.type == tp::kRejected) tr_rejects++;
         if (m.type == tp::kExecuted) {
           const auto& e = m.executed;
           auto key = std::make_pair(e.order_ref, e.match_id);
@@ -317,6 +337,7 @@ int main(int argc, char** argv) {
         continue;
       }
       if (r.kind == tp::kLogState && r.code == 1 && r.peer_ip == 4 && r.peer_port < tp::kNumSymbols) tr_maxpos[r.peer_port] = r.aux;
+      if (r.kind == tp::kLogState && r.code == 1 && r.peer_ip == 18) rate = r.aux;
       if (r.kind == tp::kLogState && r.code == 3 && r.peer_port < tp::kNumSymbols) {
         const uint16_t s = r.peer_port;
         const int64_t p = int32_t(r.peer_ip);
@@ -417,23 +438,103 @@ int main(int argc, char** argv) {
                           "trader fills = exchange fills", "position = exchange fills", "fill consistency",
                           "exchange MD seq", "exchange MD vs L3 replay", "exchange CLEAR", "OE responses complete",
                           "client L3 check", "client timeouts", "client cleanup", "socket drops", "log records lost",
-                          "exchange transport drop", "trader transport drop", "trader order", "mixed components"};
+                          "exchange transport drop", "trader transport drop", "trader order", "trader rate",
+                          "mixed components"};
   for (auto c : checks) {
     auto it = V.count.find(c);
     std::printf("  %-32s %s\n", c, it == V.count.end() ? "ok" : (std::to_string(it->second) + " VIOLATION(S)").c_str());
   }
-  const uint64_t total = V.total();
-  std::printf("\n%s: %" PRIu64 " violation(s)\n", total ? "FAIL" : "PASS", total);
+  // ---- metrics (for --expect and summary.json) ----
+  std::map<std::string, double> M;
+  M["exchange.oe_in"] = double(ex_oe_in); M["exchange.fills"] = double(ex_fills); M["exchange.md_msgs"] = double(ex_md_msgs);
+  M["exchange.clears"] = ex_epochs;
+  M["exchange.band_set"] = double(ex_band_set); M["exchange.band_ignored"] = double(ex_band_ignored);
+  M["exchange.halt_changes"] = double(ex_halts);
+  M["exchange.orders"] = ex_stats[0]; M["exchange.cancels"] = ex_stats[2];
+  uint64_t rj_total = 0;
+  for (char c : std::string("SPQDFRWHT")) { M[std::string("exchange.rejects.") + c] = double(ex_rej[c]); rj_total += ex_rej[c]; }
+  M["exchange.rejects"] = double(rj_total);
+  M["fault.oe_drop"] = double(ex_fault[1]); M["fault.oe_delay"] = double(ex_fault[2]); M["fault.md_drop"] = double(ex_fault[3]);
+  M["trader.orders"] = double(tr_orders); M["trader.fills"] = double(tr_fills); M["trader.fill_qty"] = double(tr_fill_qty);
+  M["trader.rejects"] = double(tr_rejects); M["trader.timeouts"] = double(tr_timeouts); M["trader.late"] = double(tr_late);
+  M["trader.unmatched_fills"] = double(tr_unm); M["trader.oe_dups"] = double(tr_oe_dup); M["trader.oe_gaps"] = double(tr_oe_gap);
+  M["trader.md_gaps"] = double(tr_md_gap);
+  static const char* rn[8] = {"fired", "edge", "poslim", "rate", "outstanding", "kill", "disabled", "unknown"};
+  for (int i = 0; i < 8; i++) M[std::string("trader.eval.") + rn[i]] = tr_dec[i];
+  for (int s = 0; s < tp::kNumSymbols; s++) {
+    const std::string k = std::to_string(s);
+    M["trader.pos." + k] = double(tr_pos[s]); M["trader.maxabs." + k] = double(tr_maxabs[s]);
+    M["trader.max_pos." + k] = tr_maxpos[s]; M["trader.edge." + k] = double(edge_b[s] + edge_s[s]);
+  }
+  M["client.md_gaps"] = double(cl_md_gap); M["client.timeouts"] = double(cl_timeouts); M["client.socket_drops"] = double(cl_drops);
+  M["client.l3_mismatches"] = double(cl_l3);
+  auto pct = [](Dist& d, double p) { if (d.v.empty()) return 0.0; std::sort(d.v.begin(), d.v.end()); return d.v[std::min(d.v.size() - 1, size_t(p * double(d.v.size())))]; };
+  M["latency.t2t_p50_ns"] = pct(t2t, 0.5); M["latency.t2t_p99_ns"] = pct(t2t, 0.99);
+  M["latency.trader_rtt_p99_ns"] = pct(rtt, 0.99); M["latency.exchange_p99_ns"] = pct(ex_lat, 0.99);
+  if (list_metrics) {
+    std::fflush(stdout);
+    dup2(saved_stdout, 1);
+    for (auto& kv : M) std::printf("%s\n", kv.first.c_str());
+    return 0;
+  }
+
+  uint64_t total = V.total();
+  int misses = 0;
+  if (!expect.empty()) {
+    FILE* ef = std::fopen(expect.c_str(), "r");
+    if (!ef) { std::perror(expect.c_str()); return 2; }
+    std::printf("\nexpectations (%s)\n", expect.c_str());
+    std::set<std::string> listed;
+    char line[512];
+    auto in_range = [](double v, const std::string& r) {
+      if (r == "any") return true;
+      auto dd = r.find("..");
+      if (dd == std::string::npos) return v == std::strtod(r.c_str(), nullptr);
+      std::string lo = r.substr(0, dd), hi = r.substr(dd + 2);
+      return (lo.empty() || v >= std::strtod(lo.c_str(), nullptr)) && (hi.empty() || v <= std::strtod(hi.c_str(), nullptr));
+    };
+    while (std::fgets(line, sizeof line, ef)) {
+      std::string l = line;
+      if (auto h = l.find('#'); h != std::string::npos) l = l.substr(0, h);
+      while (!l.empty() && (l.back() == '\n' || l.back() == ' ' || l.back() == '\r')) l.pop_back();
+      if (l.empty()) continue;
+      std::string kind = l.substr(0, l.find(' '));
+      std::string rest = l.substr(kind.size());
+      while (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
+      std::string name, range;
+      if (!rest.empty() && rest[0] == '"') { auto q = rest.find('"', 1); name = rest.substr(1, q - 1); range = rest.substr(q + 1); }
+      else { name = rest.substr(0, rest.find(' ')); range = rest.substr(name.size()); }
+      while (!range.empty() && range[0] == ' ') range.erase(0, 1);
+      double v;
+      if (kind == "check") { listed.insert(name); v = double(V.count.count(name) ? V.count[name] : 0); }
+      else if (kind == "metric") {
+        if (!M.count(name)) { std::printf("  MISS  unknown metric %s\n", name.c_str()); misses++; continue; }
+        v = M[name];
+      } else { std::printf("  MISS  bad line: %s\n", l.c_str()); misses++; continue; }
+      const bool ok = in_range(v, range);
+      misses += !ok;
+      std::printf("  %-4s  %-6s %-34s %-12s got %.0f\n", ok ? "ok" : "MISS", kind.c_str(), name.c_str(), range.c_str(), v);
+    }
+    std::fclose(ef);
+    total = 0;  // violations of checks the expect file doesn't list
+    for (auto& kv : V.count)
+      if (!listed.count(kv.first)) { total += kv.second; std::printf("  MISS  check  %-34s 0            got %" PRIu64 "\n", kv.first.c_str(), kv.second); }
+  }
+  const bool pass = total == 0 && misses == 0;
+  std::printf("\n%s: %" PRIu64 " unexpected violation(s)%s\n", pass ? "PASS" : "FAIL", total,
+              expect.empty() ? "" : (", " + std::to_string(misses) + " expectation miss(es)").c_str());
   if (!json.empty()) {
     FILE* j = std::fopen(json.c_str(), "w");
     if (j) {
-      std::fprintf(j, "{\"pass\": %s, \"violations\": {", total ? "false" : "true");
+      std::fprintf(j, "{\"pass\": %s, \"violations\": {", pass ? "true" : "false");
       bool first = true;
       for (auto& kv : V.count) { std::fprintf(j, "%s\"%s\": %" PRIu64, first ? "" : ", ", kv.first.c_str(), kv.second); first = false; }
-      std::fprintf(j, "}, \"exchange_fills\": %" PRIu64 ", \"trader_orders\": %" PRIu64 ", \"trader_fills\": %" PRIu64 ", \"positions\": [%lld, %lld, %lld, %lld]}\n",
-                   ex_fills, tr_orders, tr_fills, (long long)tr_pos[0], (long long)tr_pos[1], (long long)tr_pos[2], (long long)tr_pos[3]);
+      std::fprintf(j, "}, \"metrics\": {");
+      first = true;
+      for (auto& kv : M) { std::fprintf(j, "%s\"%s\": %.0f", first ? "" : ", ", kv.first.c_str(), kv.second); first = false; }
+      std::fprintf(j, "}}\n");
       std::fclose(j);
     }
   }
-  return total ? 1 : 0;
+  return pass ? 0 : 1;
 }

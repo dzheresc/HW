@@ -125,6 +125,12 @@ Known gaps:
     reconfigures a lane, and MAC_HI bit 31 enables it. A lane configured through the registers follows
     the zero-MAC rule (enabled with an all-zero MAC → not sent); a `--md-dest` destination has no MAC,
     so the rule doesn't apply to it.
+- Fault injection, for test scenarios only (trading_sim). Every injected fault is logged as 0x30/0x0120,
+  with `aux` 1 = OE drop, 2 = OE delay, 3 = MD drop.
+  - `--drop-oe-every N` drops every Nth OE response datagram to `--fault-port`, which defaults to 9200,
+    the trader.
+  - `--delay-oe-us US` delays every OE response datagram to that port by US µs, in order.
+  - `--drop-md-every N[:LANE]` drops every Nth MD datagram to one lane, or to all of them.
 - Datagram validation as in protocol.md: magic OE, version 2, count ≤ 40, payload = 16 + 32 × count.
   Anything else is dropped with a kind 0x30 record and no `'J'`.
 - Sessions: 16 entries keyed by (lane, source IPv4, source UDP port). An entry is created by the first

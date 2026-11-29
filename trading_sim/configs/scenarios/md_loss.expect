@@ -1,0 +1,6 @@
+# md_loss: every 20th MD datagram to the trader is lost: the trader sees and logs the gaps; oec md (another lane)
+# sees none.
+metric fault.md_drop         100..
+check  "MD gaps = 0"         20..
+metric trader.md_gaps        20..
+metric client.md_gaps        0

@@ -1,0 +1,4 @@
+# clear_mid: two CLEARs mid-flow; the replayed book is empty after each, MD restarts per epoch, trading resumes.
+metric exchange.clears       2
+metric exchange.fills        10..
+metric trader.maxabs.0       60

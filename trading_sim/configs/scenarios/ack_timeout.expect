@@ -1,0 +1,8 @@
+# ack_timeout: every order's responses arrive 3 ms late (> ack_timeout 1 ms): timeouts and late responses, the
+# position still follows the exchange's fills exactly (late fills count), no fill lost or doubled.
+metric fault.oe_delay        5..
+metric trader.timeouts       5..
+metric trader.late           5..
+metric trader.fills          5..
+check  "position = exchange fills"       0
+check  "trader fills = exchange fills"   0

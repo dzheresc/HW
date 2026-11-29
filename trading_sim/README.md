@@ -68,9 +68,45 @@ Configs:
 - `long.conf`: 120 s, 4 symbols, 2000 msg/s, an fv schedule through and away from the market, kill,
   enable off/on, and a CLEAR. `MERGE=gz`.
 
+## Scenarios (acceptance suite)
+
+    trading_sim/run.sh -s NAME                 # one scenario (configs/scenarios/NAME.conf + NAME.expect)
+    trading_sim/suite.sh [--remote zlab] [-o OUT] [NAME...]   # all of them, with a PASS/FAIL table; exit 1 on any miss
+
+Each scenario is a config plus an expect file. The expect file lists the checks that are *supposed* to
+fire (with a count range) and the metrics that must land in a range. Every check it doesn't list must
+stay at 0, so a scenario fails both when its target path misbehaves and when anything else breaks.
+Phase 5 replays the same scenarios against the FPGAs. There the faults are injected on the bench
+instead of by exsim, and the expect files apply unchanged.
+
+| scenario | stresses | key expectations |
+|---|---|---|
+| `baseline` | nothing: the reference run | all checks 0, fills, positions exactly at max_pos, positive edge |
+| `rate_limit` | 4 symbols mispriced at once, rate 1/ms | thousands of orders, most evaluations rate limited, "trader rate" holds |
+| `ack_timeout` | exsim delays every response to the trader by 3 ms (> ack 1 ms) | timeouts and late responses, but no fill lost: position = exchange fills |
+| `oe_drop` | exsim drops every 4th response datagram to the trader | the loss is caught: OE gaps, missing fills (checks expected to fire) |
+| `md_loss` | exsim drops every 20th MD datagram to the trader's lane | trader MD gaps logged; `oec md` (other lane) sees none |
+| `clear_mid` | two CLEARs while the flow runs | 2 epochs, empty replayed book after each, trading resumes |
+| `halt_band` | halt with the trader buying, band writes on non-empty and empty books | `'H'` rejects for both, one band write ignored and one applied, then `'P'` rejects |
+| `book_full` | 30 order slots for 40 wanted | `'F'` rejects for the flow and the trader's IOCs |
+| `max_pos_edge` | clip > room left, max_pos 1 and 0 | positions exactly 3 / 1 / 0 |
+
+Fault injection is a test-only exsim feature: `--drop-oe-every N`, `--delay-oe-us US` and `--drop-md-every
+N[:LANE]`, applied to responses to `--fault-port` (the trader). Every injected fault is logged as
+0x30/0x0120, and `simcheck` counts it under `fault.*`, not as a violation.
+
+Expect file syntax: one line each, `#` for comments.
+
+    check  "MD gaps = 0"   20..       # a check by its name in simcheck's invariant list; range N, MIN.., ..MAX, MIN..MAX, any
+    metric trader.fills    8..        # `simcheck --list-metrics` lists the names
+
+Configs may set `FLOW_MUST_PASS=0` when the scenario is expected to make `oec flow` exit non-zero (for
+example, when its orders are rejected while a symbol is halted).
+
 ## simcheck
 
-    simcheck [--trader-port 9200] [--t2t-scale 1.0|k7|F] [--max-violations 20] [--json FILE] LOG...
+    simcheck [--trader-port 9200] [--t2t-scale 1.0|k7|F] [--max-violations 20] [--json FILE] [--expect FILE] LOG...
+    simcheck --list-metrics
 
 `--trader-port` is the trader's OE source port: 9200 on the lab network (the default), and `PORT_BASE + 200`
 in `run.sh` logs. `run.sh` passes it.
@@ -107,9 +143,10 @@ Each file's component is identified from its records.
 | log records lost | no `log_seq` gap in any file |
 | transport drops | exchange 0x0110..0x0117, trader 0x0110..0x0117 and 0x011B..0x011E |
 | trader order | every trader order is IOC |
+| trader rate | orders per 1 ms window of the trader's clock ≤ the rate parameter in force (its timeline from the 0x20/1 records) |
 
 `test/test_simcheck.sh SIMCHECK LOGDIR [TRADER_PORT]` takes a clean run's logs. It applies one corruption
-at a time with `test/mutate.py`, one per check (all 20 checks), and requires exit 1 with that check
+at a time with `test/mutate.py`, one per check (all 21 checks), and requires exit 1 with that check
 flagged. The clean logs must exit 0. The corruptions:
 - a duplicated fill, and a missing fill;
 - a lost MD `'A'`, a crossed `'Q'`, and an MD seq jump;

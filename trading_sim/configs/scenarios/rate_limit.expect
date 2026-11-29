@@ -1,0 +1,6 @@
+# rate_limit: the limiter is the bottleneck: most evaluations are rate limited, and the "trader rate" invariant
+# (orders per 1 ms window <= rate) holds over thousands of orders.
+check  "trader rate"         0
+metric trader.orders         2000..
+metric trader.eval.rate      5000..
+metric trader.timeouts       0

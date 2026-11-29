@@ -64,6 +64,7 @@ enum : uint16_t {
   kEvMdEpoch = 0x0101,   // kind 0x20: MD epoch change seen by a receiver (not sent by the exchange)
   kEvBadMagic = 0x0110, kEvBadVersion = 0x0111, kEvBadLength = 0x0112, kEvBadCount = 0x0113,  // kind 0x30
   kEvUnknownPort = 0x0114, kEvSessionsFull = 0x0115, kEvInputFull = 0x0116, kEvSocket = 0x0117,
+  kEvFault = 0x0120,  // kind 0x30: exsim fault injection (test scenarios), aux = 1 OE drop / 2 OE delay / 3 MD drop
   // kind 0x10 decision (model / exsim only; the HLS core leaves these to the logger tap): msg = the input
   kEvReject = 1,      // aux = reason char
   kEvAccept = 2,      // peer_ip = order ref, aux = slot

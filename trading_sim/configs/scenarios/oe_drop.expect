@@ -1,0 +1,7 @@
+# oe_drop: the exchange drops every 4th response datagram to the trader: the loss must show as OE response gaps,
+# missing fills and a position that disagrees with the exchange - the cross-checks catch it.
+metric fault.oe_drop                     2..
+check  "OE responses complete"           1..
+check  "trader fills = exchange fills"   1..
+check  "position = exchange fills"       any
+metric trader.oe_gaps                    1..

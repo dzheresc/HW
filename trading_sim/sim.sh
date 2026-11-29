@@ -5,7 +5,7 @@ B=$OUT/build
 mkdir -p "$B" "$OUT/logs"
 # config defaults, then the config file (bash syntax)
 DURATION=10; SYMS=0,1; FLOW_ARGS="--rate 500 --seed 7"; TRADER_ARGS=""; SCHEDULE=""; EX_SCHEDULE=""; EXSIM_ARGS=""
-MERGE=full
+MERGE=full; FLOW_MUST_PASS=1
 # Every process binds 127.0.0.1 on ports off the bench's defaults, so a sim never collides with a live bench
 # (9000/9100/9001/9002/9200): OE = PORT_BASE, oec md = +100, trader MD = +101, flow source = +2, trader source = +200.
 PORT_BASE=${PORT_BASE:-29000}
@@ -22,7 +22,9 @@ OEC=$B/order_client/build/oec
 L=$OUT/logs
 echo "== run (${DURATION}s of flow)"
 rm -f "$B/exctl" "$B/trctl"; mkfifo "$B/exctl" "$B/trctl"
-( "$B/ex/exsim" --bind 127.0.0.1 --port $P_OE --md-dest 127.0.0.1:$P_MD_OEC --md-dest 127.0.0.1:$P_MD_TR --log "$L/exsim.log" $EXSIM_ARGS \
+# --fault-port: exsim's test-only faults (EXSIM_ARGS --drop-oe-every / --delay-oe-us) hit the trader's session
+( "$B/ex/exsim" --bind 127.0.0.1 --port $P_OE --md-dest 127.0.0.1:$P_MD_OEC --md-dest 127.0.0.1:$P_MD_TR --fault-port $P_TR \
+    --log "$L/exsim.log" $EXSIM_ARGS \
     < "$B/exctl" > "$OUT/exsim.out" 2>&1 ) &
 exec 3>"$B/exctl"
 sleep 0.3
@@ -71,7 +73,11 @@ case $MERGE in   # full: merged.txt; gz: merged.txt.gz (long runs: ~7 MB/s of te
   *)    echo "  skipped (decode later: oec log-dump logs/*.log)" ;;
 esac
 echo "== check"
-"$B/simcheck" --trader-port $P_TR --json "$OUT/summary.json" "$L/exsim.log" "$L/trsim.log" "$L/flow.log" "$L/md.log" | tee "$OUT/summary.txt"
+EXP=""
+if [ -s "${EXPECT:-/dev/null}" ]; then cp "$EXPECT" "$OUT/config.expect"; EXP="--expect $OUT/config.expect"; fi
+"$B/simcheck" --trader-port $P_TR --json "$OUT/summary.json" $EXP "$L/exsim.log" "$L/trsim.log" "$L/flow.log" "$L/md.log" | tee "$OUT/summary.txt"
 RC=${PIPESTATUS[0]}
-[ $FLOW_RC = 0 ] || { echo "FAIL: oec flow exited $FLOW_RC"; RC=1; }
+if [ $FLOW_RC != 0 ]; then
+  if [ "$FLOW_MUST_PASS" = 1 ]; then echo "FAIL: oec flow exited $FLOW_RC"; RC=1; else echo "note: oec flow exited $FLOW_RC (allowed by the scenario)"; fi
+fi
 exit $RC

@@ -165,12 +165,24 @@ struct ExSim {
     for (auto& s : sessions) if (s.tag == t) return &s;
     return nullptr;
   }
-  void send_dgram(uint32_t ip, uint16_t pport, const tp::Header& h, const tp::Msg* msgs, int n, int sock) {
-    uint8_t buf[tp::kHdrBytes + tp::kMaxMsgsPerDgram * tp::kMsgBytes];
-    std::memcpy(buf, &h, sizeof h);
-    for (int i = 0; i < n; i++) std::memcpy(buf + tp::kHdrBytes + i * tp::kMsgBytes, msgs[i].raw, tp::kMsgBytes);
+  // Fault injection (test scenarios only; every injected fault is logged as 0x30/0x0120, aux = 1 OE drop,
+  // 2 OE delay, 3 MD drop, peer = the destination): OE response datagrams to --fault-port can be dropped every Nth
+  // or delayed; MD datagrams to one lane (or all) can be dropped every Nth.
+  uint16_t fault_port = tp::kTraderSrcPort;
+  uint32_t drop_oe_every = 0, delay_oe_us = 0, drop_md_every = 0;
+  int drop_md_lane = -1;
+  uint64_t n_oe_fault = 0, n_md_fault[8] = {};
+  struct Delayed { uint64_t due_ms; uint32_t ip; uint16_t port; std::vector<uint8_t> bytes; };
+  std::vector<Delayed> delayed;
+  void fault_log(uint32_t what, uint32_t ip, uint16_t port, const tp::Header& h) {
+    tp::LogRecord r = rec(tp::kLogError, kEvFault, now_ns());
+    r.peer_ip = ip; r.peer_port = port; r.aux = what;
+    std::memcpy(r.msg, &h, sizeof h);
+    write_log(r);
+  }
+  void raw_send(int sock, uint32_t ip, uint16_t pport, const uint8_t* buf, size_t len, const tp::Header& h) {
     sockaddr_in to = sa(ip, pport);
-    if (sendto(sock, buf, size_t(tp::kHdrBytes + n * tp::kMsgBytes), 0, (sockaddr*)&to, sizeof to) < 0) {
+    if (sendto(sock, buf, len, 0, (sockaddr*)&to, sizeof to) < 0) {
       // ECONNREFUSED on loopback just means nobody listens (e.g. no MD consumer): count it, don't spam stdout
       tp::LogRecord r = rec(tp::kLogError, kEvSocket, now_ns());
       r.peer_ip = ip; r.peer_port = pport; r.aux = uint32_t(errno);
@@ -179,6 +191,39 @@ struct ExSim {
     } else {
       tx_dgrams++;
     }
+  }
+  void release_delayed() {
+    const uint64_t t = mono_ms();
+    for (size_t i = 0; i < delayed.size();) {
+      if (delayed[i].due_ms <= t) {
+        tp::Header h;
+        std::memcpy(&h, delayed[i].bytes.data(), sizeof h);
+        raw_send(fd, delayed[i].ip, delayed[i].port, delayed[i].bytes.data(), delayed[i].bytes.size(), h);
+        delayed.erase(delayed.begin() + long(i));
+      } else {
+        i++;
+      }
+    }
+  }
+  void send_dgram(uint32_t ip, uint16_t pport, const tp::Header& h, const tp::Msg* msgs, int n, int sock, int lane = -1) {
+    uint8_t buf[tp::kHdrBytes + tp::kMaxMsgsPerDgram * tp::kMsgBytes];
+    std::memcpy(buf, &h, sizeof h);
+    for (int i = 0; i < n; i++) std::memcpy(buf + tp::kHdrBytes + i * tp::kMsgBytes, msgs[i].raw, tp::kMsgBytes);
+    const size_t len = size_t(tp::kHdrBytes + n * tp::kMsgBytes);
+    if (sock == fd && pport == fault_port && (drop_oe_every || delay_oe_us)) {
+      if (drop_oe_every && ++n_oe_fault % drop_oe_every == 0) { fault_log(1, ip, pport, h); return; }
+      if (delay_oe_us) {  // FIFO order is kept: every datagram to the port gets the same delay
+        fault_log(2, ip, pport, h);
+        delayed.push_back({mono_ms() + (delay_oe_us + 999) / 1000, ip, pport, std::vector<uint8_t>(buf, buf + len)});
+        return;
+      }
+    }
+    if (sock == md_fd && drop_md_every && lane >= 0 && lane < 8 && (drop_md_lane < 0 || lane == drop_md_lane) &&
+        ++n_md_fault[lane] % drop_md_every == 0) {
+      fault_log(3, ip, pport, h);
+      return;
+    }
+    raw_send(sock, ip, pport, buf, len, h);
   }
 
   // Sends the engine output of one event: OE responses grouped per session in order (<= 40 per datagram), MD to
@@ -216,7 +261,7 @@ struct ExSim {
       md_seq += uint32_t(n);
       for (auto& d : md_dst) {
         if (!d.sends()) continue;
-        send_dgram(d.ip, d.port, h, &out.md[b], n, md_fd);
+        send_dgram(d.ip, d.port, h, &out.md[b], n, md_fd, int(&d - md_dst.data()));
         hdrs.push_back({h, d.ip, d.port, id, now_ns()});
       }
     }
@@ -279,7 +324,8 @@ struct ExSim {
     me->snapshot(ts, out, lane);  // CTRL 'S': one 'Q' per symbol
     const uint16_t id = next_dgram();
     tp::Header h = hdr(tp::kMagicMD, uint8_t(out.md.size()), md_seq, me->epoch(), tp::kFlagSnapshot);
-    for (auto& d : md_dst) if (d.sends()) send_dgram(d.ip, d.port, h, out.md.data(), int(out.md.size()), md_fd);
+    for (auto& d : md_dst)
+      if (d.sends()) send_dgram(d.ip, d.port, h, out.md.data(), int(out.md.size()), md_fd, int(&d - md_dst.data()));
     for (auto& m : out.md) {
       tp::LogRecord r = rec(tp::kLogMdOut, 0, ts);
       r.dgram_id = id;
@@ -447,7 +493,9 @@ struct ExSim {
       else if (t >= next_hb) { snapshot(); next_hb += hb_ms; if (next_hb <= t) next_hb = t + hb_ms; }
       if (t >= next_stats) { stats(false); next_stats += stats_ms; if (next_stats <= t) next_stats = t + stats_ms; }
       t = mono_ms();
-      const uint64_t wake = std::min(next_hb, next_stats);
+      release_delayed();
+      uint64_t wake = std::min(next_hb, next_stats);
+      for (auto& dl : delayed) wake = std::min(wake, dl.due_ms);
       pollfd p[2] = {{fd, POLLIN, 0}, {0, POLLIN, 0}};
       int rc = poll(p, stdin_open ? 2 : 1, wake > t ? int(wake - t) : 0);
       if (rc < 0) { if (errno == EINTR) continue; std::perror("poll"); break; }
@@ -487,6 +535,7 @@ void usage() {
                "usage: exsim [--bind IP] [--port 9000] [--md-dest IP[:PORT]]... [--log FILE | --no-log]\n"
                "             [--band-base B] [--band SYM=B]... [--halt SYM]... [--lane N] [--hb-ms 1]\n"
                "             [--stats-ms 100] [--cap SLOTS] [-v] [--quiet]\n"
+               "  faults (test scenarios): [--fault-port 9200] [--drop-oe-every N] [--delay-oe-us US] [--drop-md-every N[:LANE]]\n"
                "stdin: w OFFSET VALUE | clear | halt SYM | resume SYM | band SYM BASE | snap MS | stats | quit\n");
 }
 
@@ -521,6 +570,15 @@ int main(int argc, char** argv) {
     else if (a == "--hb-ms") x.hb_ms = uint32_t(std::max(1ul, std::strtoul(val().c_str(), nullptr, 0)));
     else if (a == "--stats-ms") x.stats_ms = uint32_t(std::max(1ul, std::strtoul(val().c_str(), nullptr, 0)));
     else if (a == "--cap") x.cap = uint32_t(std::strtoul(val().c_str(), nullptr, 0));
+    else if (a == "--fault-port") x.fault_port = uint16_t(std::strtoul(val().c_str(), nullptr, 0));
+    else if (a == "--drop-oe-every") x.drop_oe_every = uint32_t(std::strtoul(val().c_str(), nullptr, 0));
+    else if (a == "--delay-oe-us") x.delay_oe_us = uint32_t(std::strtoul(val().c_str(), nullptr, 0));
+    else if (a == "--drop-md-every") {
+      std::string v = val();
+      x.drop_md_every = uint32_t(std::strtoul(v.c_str(), nullptr, 0));
+      auto c = v.find(':');
+      if (c != std::string::npos) x.drop_md_lane = int(std::strtol(v.c_str() + c + 1, nullptr, 0));
+    }
     else if (a == "-v") x.verbose = true;
     else if (a == "--quiet") x.quiet = true;
     else { usage(); return 2; }

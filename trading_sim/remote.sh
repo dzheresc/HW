@@ -13,6 +13,7 @@ HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/.." && pwd)
 CONFIG=$HERE/configs/default.conf; OUT=""
 while [ $# -gt 0 ]; do
   case $1 in -c) CONFIG=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;; -o) OUT=$2; shift 2 ;;
+             -s) CONFIG=$HERE/configs/scenarios/$2.conf; shift 2 ;;
              *) echo "usage: $0 HOST [-c CONFIG] [-o OUT]" >&2; exit 2 ;; esac
 done
 OEC_DIR=$(cd "${OEC_DIR:-$ROOT/order_client}" && pwd)
@@ -44,6 +45,7 @@ tar -C "$ROOT" -c --exclude='*/build' ku5p_exchange/model ku5p_exchange/include 
   trading_sim | ssh -o BatchMode=yes "$HOST" "tar -C $R -x"
 tar -C "$(dirname "$OEC_DIR")" -c --exclude=build "$(basename "$OEC_DIR")" | ssh -o BatchMode=yes "$HOST" "mkdir -p $R/oec && tar -C $R/oec -x"
 scp -q "$CONFIG" "$HOST:$R/run.conf"
+[ -f "${CONFIG%.conf}.expect" ] && scp -q "${CONFIG%.conf}.expect" "$HOST:$R/run.expect"
 # in the background + wait: bash runs a trap only after a foreground command returns, but `wait` is interruptible,
 # so Ctrl-C / TERM cleans up at once instead of after the whole run
 # setsid -w: the run is its own session and process group (PGID = the shell that writes it), and ssh still waits

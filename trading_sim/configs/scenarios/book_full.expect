@@ -1,0 +1,3 @@
+# book_full: 30 slots for 40 wanted: 'F' rejects for the flow and the trader's IOCs; everything else consistent.
+metric exchange.rejects.F    100..
+metric trader.rejects        1..

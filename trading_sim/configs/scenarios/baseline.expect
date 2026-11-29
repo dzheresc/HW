@@ -1,0 +1,11 @@
+# baseline: no faults - every check clean (unlisted checks must be 0), trading happens, limits reached exactly.
+metric exchange.fills        8..
+metric trader.fills          8..
+metric trader.timeouts       0
+metric trader.rejects        0
+metric exchange.rejects      0
+metric trader.maxabs.0       40
+metric trader.maxabs.1       30
+metric trader.edge.0         1..
+metric trader.edge.1         1..
+metric fault.oe_drop         0

@@ -62,5 +62,9 @@ elif mut == 'tif_day':         # a trader order that is not IOC
     t = load('trsim.log'); i = first(t, lambda r: kind(r) == 0x02 and mtype(r) == 'O'); t[i][34] = 0; save('trsim.log', t)
 elif mut == 'mixed':           # an exchange record spliced into the trader log
     e = load('exsim.log'); t = load('trsim.log'); t.insert(len(t) // 2, bytearray(e[len(e) // 2])); save('trsim.log', t)
+elif mut == 'rate_burst':      # three extra orders in the same 1 ms window as one the trader sent
+    t = load('trsim.log'); i = first(t, lambda r: kind(r) == 0x02 and mtype(r) == 'O')
+    for _ in range(3): t.insert(i + 1, bytearray(t[i]))
+    save('trsim.log', t)
 else:
     raise SystemExit('unknown mutation ' + mut)
