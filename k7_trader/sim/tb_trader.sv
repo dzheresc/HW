@@ -484,6 +484,15 @@ module tb_trader;
             if (shell.p_kill !== 1'b0) fail("KILL not released after the queue drained");
             begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(5, 2, m)); end
             expect_none("new fv applied before the release");
+            // 20 engage / release pairs inside one backlog (more than a 4-bit sequence holds):
+            // engaged throughout, released only when the last KILL=0 is applied
+            force shell.w_pop = 1'b0;
+            for (int i = 0; i < 20; i++) begin wr(12'hE10, 1); wr(12'hE10, 0); end
+            #1000;
+            if (shell.p_kill !== 1'b1) fail("KILL released inside a backlog of 20 engage/release pairs");
+            release shell.w_pop;
+            #5000;
+            if (shell.p_kill !== 1'b0) fail("KILL not released after 20 pairs");
         end
 
         if (errors == 0) $display("TEST PASSED");
