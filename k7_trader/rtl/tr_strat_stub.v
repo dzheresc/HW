@@ -15,7 +15,7 @@
 // What the stub does: the fair-value rule of architecture.md with clip and max_pos, the position
 // from 'E' responses, and tops marked unknown on a gap / epoch change. Not done here (the HLS
 // core will): the rate limit, the one-outstanding-order-per-symbol limit and the ack timeout.
-// One message at a time: accept, decide, hand out the outputs, then the next.
+// One message at a time: accept, decide (3 pipeline cycles), hand out the outputs, then the next.
 `default_nettype none
 module tr_strat_stub (
     input  wire         clk, rst,
@@ -56,8 +56,8 @@ module tr_strat_stub (
         bpx[i] = 0; bqty[i] = 0; apx[i] = 0; aqty[i] = 0; pos[i] = 0;
     end
 
-    localparam ST_IDLE = 2'd0, ST_EVAL = 2'd1, ST_OUT = 2'd2;
-    reg [1:0]   st = ST_IDLE;
+    localparam ST_IDLE = 3'd0, ST_EVAL = 3'd1, ST_OUT = 3'd2, ST_EV2 = 3'd3, ST_EV3 = 3'd4;
+    reg [2:0]   st = ST_IDLE;
     reg [255:0] m;
     reg [127:0] tg;
     reg [15:0]  fl;
@@ -85,32 +85,36 @@ module tr_strat_stub (
     wire signed [33:0] ps = {{2{pos[s][31]}}, pos[s]};
     wire signed [33:0] room_b = $signed({2'b00, mp}) - ps;      // can still buy
     wire signed [33:0] room_s = $signed({2'b00, mp}) + ps;      // can still sell
-    wire        buy  = t_av && ({1'b0, t_apx} + {1'b0, edg} <= {1'b0, fv});
-    wire        sell = t_bv && ({1'b0, t_bpx} >= {1'b0, fv} + {1'b0, edg});
     function [31:0] min3(input [31:0] a, input [31:0] b, input [33:0] c);
         reg [31:0] x; begin
             x = (a < b) ? a : b;
             min3 = ($signed(c) <= 0) ? 32'd0 : (c[33:32] != 2'b00 || x < c[31:0]) ? x : c[31:0];
         end
     endfunction
-    wire [31:0] q_b = min3(t_aq, clip, room_b);
-    wire [31:0] q_s = min3(t_bq, clip, room_s);
+
+    // pipeline for timing (6.2 ns): EVAL registers the operands, EV2 compares, EV3 decides
+    reg         r_bv, r_av, r_known, r_dis, r_kill;
+    reg [31:0]  r_bpx, r_bq, r_apx, r_aq, r_fv, r_edg, r_clip;
+    reg [33:0]  r_rb, r_rs;
+    reg [1:0]   r_s;
+    reg         k_buy, k_sell;
+    reg [31:0]  k_qb, k_qs;
 
     reg [15:0]  code;
     reg [31:0]  qty, px;
     reg [7:0]   side;
     always @* begin
         qty = 32'd0;  px = 32'd0;  side = "B";
-        if (!p_en[s] || clip == 32'd0) code = D_DISABLED;     // clip 0 = disabled
-        else if (p_kill)     code = D_KILL;
-        else if (!t_known)   code = D_UNKNOWN;
-        else if (buy) begin
-            side = "B";  px = t_apx;  qty = q_b;  code = (q_b == 32'd0) ? D_POS_LIMIT : D_FIRED;
-        end else if (sell) begin
-            side = "S";  px = t_bpx;  qty = q_s;  code = (q_s == 32'd0) ? D_POS_LIMIT : D_FIRED;
+        if (r_dis)           code = D_DISABLED;     // enable 0 or clip 0
+        else if (r_kill)     code = D_KILL;
+        else if (!r_known)   code = D_UNKNOWN;
+        else if (k_buy) begin
+            side = "B";  px = r_apx;  qty = k_qb;  code = (k_qb == 32'd0) ? D_POS_LIMIT : D_FIRED;
+        end else if (k_sell) begin
+            side = "S";  px = r_bpx;  qty = k_qs;  code = (k_qs == 32'd0) ? D_POS_LIMIT : D_FIRED;
         end else             code = D_EDGE;
     end
-    wire [255:0] order = {96'd0, qty, px, token, p_user, 14'd0, s, 8'd0, 8'd1, side, "O"};
+    wire [255:0] order = {96'd0, qty, px, token, p_user, 14'd0, r_s, 8'd0, 8'd1, side, "O"};
 
     reg [3:0] last_code [0:3];
     initial for (i = 0; i < 4; i = i + 1) last_code[i] = 4'd0;
@@ -145,12 +149,27 @@ module tr_strat_stub (
                                   (m[15:8] == "B") ? pos[s] + m[159:128] : pos[s] - m[159:128], m);
                     st <= ST_OUT;
                 end else if (from_pw | is_q) begin
+                    r_bv <= t_bv;  r_av <= t_av;  r_bpx <= t_bpx;  r_bq <= t_bq;  r_apx <= t_apx;  r_aq <= t_aq;
+                    r_known <= t_known;  r_dis <= !p_en[s] || clip == 32'd0;  r_kill <= p_kill;
+                    r_fv <= fv;  r_edg <= edg;  r_clip <= clip;  r_rb <= room_b;  r_rs <= room_s;  r_s <= s;
+                    st <= ST_EV2;
+                end else st <= ST_IDLE;
+            end
+            ST_EV2: begin
+                k_buy  <= r_av && ({1'b0, r_apx} + {1'b0, r_edg} <= {1'b0, r_fv});
+                k_sell <= r_bv && ({1'b0, r_bpx} >= {1'b0, r_fv} + {1'b0, r_edg});
+                k_qb   <= min3(r_aq, r_clip, r_rb);
+                k_qs   <= min3(r_bq, r_clip, r_rs);
+                st <= ST_EV3;
+            end
+            ST_EV3: begin
+                begin
                     // a decision is logged when it fires or its reason differs from the last
                     // one logged for this symbol; every evaluation is counted (ev_v / ev_code)
                     ev_v <= 1'b1;  ev_code <= code[3:0];
-                    l_valid <= (code == D_FIRED) || (code[3:0] != last_code[s]);
-                    last_code[s] <= code[3:0];
-                    l_rec <= lrec(64'd0, K_DECISION, code, from_pw ? 16'd0 : tg[15:0], {30'd0, s}, 16'd0,
+                    l_valid <= (code == D_FIRED) || (code[3:0] != last_code[r_s]);
+                    last_code[r_s] <= code[3:0];
+                    l_rec <= lrec(64'd0, K_DECISION, code, from_pw ? 16'd0 : tg[15:0], {30'd0, r_s}, 16'd0,
                                   qty, code == D_FIRED ? order : m);
                     if (code == D_FIRED) begin
                         o_valid <= 1'b1;  o_msg <= order;
@@ -158,7 +177,7 @@ module tr_strat_stub (
                         token <= token + 1'b1;
                     end
                     st <= ST_OUT;
-                end else st <= ST_IDLE;
+                end
             end
             ST_OUT: if (~(o_valid & ~o_ready) & ~(l_valid & ~l_ready)) st <= ST_IDLE;
             default: st <= ST_IDLE;

@@ -62,6 +62,11 @@ module tr_rx #(
     reg  [31:0] src_ip = 32'd0;
     reg  [15:0] dst_ip_hi = 16'd0;
     reg  [15:0] sport = 16'd0, ulen = 16'd0;
+    reg  [15:0] need = 16'd0;                // frame bytes needed: 34 + ulen
+    reg         ulen_ok = 1'b0;
+    reg         fe_v = 1'b0;                 // error record pending (built the cycle after the frame end)
+    reg  [15:0] fe_code = 16'd0;
+    reg  [127:0] fe_hdr = 128'd0;
     reg         cand = 1'b0, is_md = 1'b0;   // UDP to us, port 9100 (MD) or 9200 (OE)
     reg         hdr_bad = 1'b0;
     reg  [15:0] err = 16'd0;              // first reason this datagram is dropped
@@ -163,6 +168,7 @@ module tr_rx #(
                         if (used == D) ovf <= 1'b1; else wp <= wp + 1'b1;
                     end
                 end
+                11'd5: need <= 16'd34 + ulen;
                 default: ;
             endcase
 
@@ -171,6 +177,7 @@ module tr_rx #(
                 if (k == 11'd0) begin
                     hdr[63:0] <= aw;
                     count <= h_count[5:0];
+                    ulen_ok <= ulen == 16'd24 + {h_count[5:0], 5'd0};
                     if (err == 16'd0) begin
                         if (h_magic != magic_want)  err <= E_MAGIC;
                         else if (h_ver != 8'd2)      err <= E_VERSION;
@@ -197,17 +204,13 @@ module tr_rx #(
                 e = err;
                 if (s_user)                                           e = E_BAD_FCS;
                 else if (e == 16'd0 && b < 11'd7)                     e = E_LENGTH;   // header incomplete
-                else if (e == 16'd0 && (ulen != 16'd24 + {count, 5'd0} ||
-                         nbytes < 15'd34 + ulen))                     e = E_LENGTH;
+                else if (e == 16'd0 && (~ulen_ok || {1'b0, nbytes} < need)) e = E_LENGTH;
                 else if (e == 16'd0 && ovf)                           e = E_RX_OVF;
                 if (e != 16'd0) begin
                     wp <= hp;
                     ev_drop <= 1'b1;
-                    if (lg_room) begin
-                        lg_push <= 1'b1;
-                        lg_rec  <= lrec(now_ns, K_ERROR, e, 16'd0, src_ip, sport, {16'd0, ulen},
-                                        {128'd0, (b == 11'd7) ? {aw, hdr[63:0]} : hdr});
-                    end
+                    fe_v <= 1'b1;  fe_code <= e;
+                    fe_hdr <= (b == 11'd7) ? {aw, hdr[63:0]} : hdr;
                 end else begin
                     cm <= 1'b1;  cm_md <= is_md;
                     cm_wp <= wp + mw_now;
@@ -218,6 +221,13 @@ module tr_rx #(
             end
         end
 
+        if (fe_v) begin
+            fe_v <= 1'b0;
+            if (lg_room) begin
+                lg_push <= 1'b1;
+                lg_rec  <= lrec(now_ns, K_ERROR, fe_code, 16'd0, src_ip, sport, {16'd0, ulen}, {128'd0, fe_hdr});
+            end
+        end
         // commit: header entry into its reserved slot, then release
         if (cm) begin
             mwe <= 1'b1;  mwa <= hp;

@@ -11,7 +11,7 @@ module tr_shell #(
     parameter [31:0] LOCAL_IP  = {8'd10, 8'd20, 8'd0, 8'd1},
     parameter integer STATS_PERIOD = 15_625_000      // clk cycles (100 ms)
 ) (
-    input  wire         clk, rst,
+    input  wire         clk, rst_i,
     // RX beats from trader_port
     input  wire         rb_valid,
     input  wire [63:0]  rb_data,
@@ -33,6 +33,10 @@ module tr_shell #(
     output wire [31:0]  rdata                // valid the cycle after req
 );
     `include "tr_defs.vh"
+
+    // local copy of the reset (the PCS reset net has a large fanout already); replicated by Vivado
+    (* max_fanout = 64 *) reg rst = 1'b1;
+    always @(posedge clk) rst <= rst_i;
 
     // ---------------- protocol clock ----------------
     reg [63:0] now_cyc = 64'd0, now_ns = 64'd0;

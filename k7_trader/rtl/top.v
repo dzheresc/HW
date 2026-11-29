@@ -237,7 +237,7 @@ module top (
 
   wire [31:0] rdata_tr;
   tr_shell #(.LOCAL_MAC(MAC_A), .LOCAL_IP(IP_A)) trader (
-    .clk(tx_pcs_clk), .rst(tx_pcs_rst),
+    .clk(tx_pcs_clk), .rst_i(tx_pcs_rst),
     .rb_valid(rb_valid), .rb_data(rb_data), .rb_keep(rb_keep), .rb_last(rb_last), .rb_user(rb_user),
     .ot_valid(ot_valid), .ot_ready(ot_ready), .ot_data(ot_data), .ot_keep(ot_keep), .ot_last(ot_last),
     .link(eth_link[0]),

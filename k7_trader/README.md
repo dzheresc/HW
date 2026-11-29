@@ -54,8 +54,8 @@ progress.
 
 **Tick-to-trade** is counted in cycles. It runs from the cycle the MD frame's first beat leaves
 the RX clock crossing to the cycle the order frame's first beat is handed to the TX MAC. MAC and
-PCS are not included (k7_echo measured those). In simulation, with the stub: 19 cycles (122 ns)
-for a 1-message `'Q'` datagram, 31 for a 4-message snapshot. Most of it is the hold until the FCS.
+PCS are not included (k7_echo measured those). In simulation, with the stub: 21 cycles (134 ns)
+for a 1-message `'Q'` datagram, 33 for a 4-message snapshot. Most of it is the hold until the FCS.
 
 ## Strategy core interface
 
@@ -77,7 +77,7 @@ kill switch" itself.
 The stub implements the rule in `architecture.md` with `clip` and `max_pos`, keeps the position
 from `'E'` responses, and treats tops as unknown after a gap or epoch change. It does not
 implement the rate limit, the one-outstanding-order limit or the ack timeout; the HLS core does. The stub
-handles one message at a time, with at least 3 cycles per message.
+handles one message at a time, with at least 5 cycles per message (3 of them pipeline for timing).
 
 ## Logging
 

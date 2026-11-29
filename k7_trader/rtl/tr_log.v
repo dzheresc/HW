@@ -131,22 +131,33 @@ module tr_log #(
     wire         empty, rd_busy;
     wire [12:0]  rcount;
     reg          rd_en = 1'b0;
-    xpm_fifo_async #(
-        .FIFO_MEMORY_TYPE("block"), .FIFO_WRITE_DEPTH(4096), .WRITE_DATA_WIDTH(512),
-        .READ_DATA_WIDTH(512), .READ_MODE("fwft"), .FIFO_READ_LATENCY(0),
-        .RD_DATA_COUNT_WIDTH(13), .WR_DATA_COUNT_WIDTH(13), .USE_ADV_FEATURES("0400"),
-        .CDC_SYNC_STAGES(2), .ECC_MODE("no_ecc"), .RELATED_CLOCKS(0), .DOUT_RESET_VALUE("0"),
-        .FULL_RESET_VALUE(0), .PROG_EMPTY_THRESH(10), .PROG_FULL_THRESH(10), .SIM_ASSERT_CHK(0),
-        .WAKEUP_TIME(0)
-    ) fifo (
-        .wr_clk(clk), .rst(rst), .wr_en(w_en & ~full & ~wr_busy), .din(w_d), .full(full),
-        .wr_rst_busy(wr_busy),
-        .rd_clk(uclk), .rd_en(rd_en), .dout(dout), .empty(empty), .rd_rst_busy(rd_busy),
-        .rd_data_count(rcount),
-        .sleep(1'b0), .injectsbiterr(1'b0), .injectdbiterr(1'b0),
-        .overflow(), .prog_full(), .wr_data_count(), .almost_full(), .wr_ack(),
-        .underflow(), .prog_empty(), .almost_empty(), .data_valid(), .sbiterr(), .dbiterr()
-    );
+    // two 256-bit halves in lockstep (half the address fanout of one 512-bit FIFO)
+    wire [1:0]  full_h, wrb_h, empty_h, rdb_h;
+    wire [25:0] rcount_h;
+    genvar h;
+    generate for (h = 0; h < 2; h = h + 1) begin : half
+        xpm_fifo_async #(
+            .FIFO_MEMORY_TYPE("block"), .FIFO_WRITE_DEPTH(4096), .WRITE_DATA_WIDTH(256),
+            .READ_DATA_WIDTH(256), .READ_MODE("fwft"), .FIFO_READ_LATENCY(0),
+            .RD_DATA_COUNT_WIDTH(13), .WR_DATA_COUNT_WIDTH(13), .USE_ADV_FEATURES("0400"),
+            .CDC_SYNC_STAGES(2), .ECC_MODE("no_ecc"), .RELATED_CLOCKS(0), .DOUT_RESET_VALUE("0"),
+            .FULL_RESET_VALUE(0), .PROG_EMPTY_THRESH(10), .PROG_FULL_THRESH(10), .SIM_ASSERT_CHK(0),
+            .WAKEUP_TIME(0)
+        ) fifo (
+            .wr_clk(clk), .rst(rst), .wr_en(w_en & ~full & ~wr_busy), .din(w_d[256*h +: 256]),
+            .full(full_h[h]), .wr_rst_busy(wrb_h[h]),
+            .rd_clk(uclk), .rd_en(rd_en), .dout(dout[256*h +: 256]), .empty(empty_h[h]),
+            .rd_rst_busy(rdb_h[h]), .rd_data_count(rcount_h[13*h +: 13]),
+            .sleep(1'b0), .injectsbiterr(1'b0), .injectdbiterr(1'b0),
+            .overflow(), .prog_full(), .wr_data_count(), .almost_full(), .wr_ack(),
+            .underflow(), .prog_empty(), .almost_empty(), .data_valid(), .sbiterr(), .dbiterr()
+        );
+    end endgenerate
+    assign full    = |full_h;
+    assign wr_busy = |wrb_h;
+    assign empty   = |empty_h;
+    assign rd_busy = |rdb_h;
+    assign rcount  = rcount_h[12:0];
 
     // user side
     reg [3:0]  widx = 4'd0;

@@ -35,7 +35,7 @@ module tb_trader;
     reg  [31:0] wdata = 0;
     wire [31:0] rdata;
     tr_shell #(.LOCAL_MAC(K7_MAC), .LOCAL_IP(K7_IP), .STATS_PERIOD(20000)) shell (
-        .clk(tx_clk), .rst(tx_rst),
+        .clk(tx_clk), .rst_i(tx_rst),
         .rb_valid(rb_valid), .rb_data(rb_data), .rb_keep(rb_keep), .rb_last(rb_last), .rb_user(rb_user),
         .ot_valid(ot_valid), .ot_ready(ot_ready), .ot_data(ot_data), .ot_keep(ot_keep), .ot_last(ot_last),
         .link(1'b1), .uclk(uclk), .urst(urst), .req(req), .we(we), .addr(addr), .wdata(wdata),
