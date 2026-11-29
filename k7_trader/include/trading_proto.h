@@ -23,7 +23,8 @@ constexpr int kOrderSlots = 16384;            // shared by all symbols
 constexpr int kSlotBits = 14;                 // order ref = generation << 14 | slot
 constexpr uint32_t kGenMax = (1u << 18) - 1;  // generation wraps kGenMax -> 1; +1 per allocation, not reset by CLEAR
 constexpr int kSessions = 16;
-constexpr uint16_t kClientSrcPortBase = 9000;  // oec binds 9000 + user by default
+constexpr uint16_t kClientSrcPortBase = 9000;  // oec binds 9000 + user (users 1..99) by default
+constexpr uint16_t kTraderSrcPort = 9200;      // k7_trader's fixed OE source port
 constexpr uint32_t kDefaultBandBase = 10000;
 constexpr uint8_t kFlagSnapshot = 1;          // Header.flags bit 0 (MD heartbeat / snapshot)
 

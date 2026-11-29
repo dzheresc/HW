@@ -257,8 +257,8 @@ cumulative executed qty reaches its qty. `'X'` is for cancels; in v1 there is no
 
 ### Sessions
 - A session is keyed by **(lane, source IPv4, source UDP port)**. Clients must use a **fixed source
-  port** (`order_client`: 9000 + user id by default, `--src-port` to override), so repeated CLI runs
-  reuse one session; the exchange keeps that plus the
+  port** (`order_client`: 9000 + user id for users 1..99, `--src-port` to override; `k7_trader`: 9200),
+  so repeated CLI runs reuse one session; 9100 is never used as a source port (it is the MD port); the exchange keeps that plus the
   source MAC. The table has **16 entries**; an entry is created by the first valid OE datagram
   (including `count = 0`) from a new key. Entries are only removed by `CLEAR`. If the table is full,
   datagrams from a new key are dropped and logged (kind 0x30). Every resting order stores its
