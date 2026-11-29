@@ -239,6 +239,10 @@ cumulative executed qty reaches its qty. `'X'` is for cancels; in v1 there is no
   allowed if it is in the band. Changing `base` is only applied while both books of the symbol are
   empty and `base + 4095 ≤ 2^32-1`; otherwise it is ignored and logged (kind 0x30).
 - A halted symbol rejects new orders with `'H'`, still accepts cancels, and still sends `'Q'`.
+- Band, halt, `CLEAR` and the 1 ms snapshot reach the engine as CTRL messages in its input stream,
+  ordered with the orders (encoding: `ku5p_exchange/hls/match_engine/README.md`). In a halt CTRL,
+  any nonzero halt byte means halted, 0 means running. A band base with `base + 4095 > 2^32-1` is
+  ignored and logged like a write on a non-empty book.
 
 ### Validation order (bit-exact: the first failing check wins)
 - `'O'`: `T` (unknown type) → `S` (symbol ≥ NSYM) → `D` (side not B/S or tif not 0/1) →
