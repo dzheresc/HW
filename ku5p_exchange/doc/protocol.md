@@ -368,7 +368,11 @@ behaviour (band, halt, `CLEAR`, MD destinations, trader parameters, log control)
 PCIe/register block as kind 0x20 **code 0x0100 "register write"** with `peer_ip` = BAR0 offset and
 `aux` = value written. This is separate from the engine's own state records (kind 0x20 codes
 1..0xFF, e.g. "band base set" when the engine applies it), so one band write produces a 0x0100
-record when it is written and a code-2 record when the engine applies it. Replay is only exact when there is
+record when it is written and a code-2 record when the engine applies it. Register-write records are
+**always** logged, independent of `LOG_CTRL`. The logged writes are exactly the trading registers in
+0xE00–0xFFC (log control included); SPI-flash, REBOOT and the other pre-existing registers are
+**not** logged, so `fpgaflash` cannot flood the log. A `LOG_CTRL` / `LOG_CLEAR` write is logged
+**after** it takes effect, so the record of a `LOG_CLEAR` follows the gap it explains. Replay is only exact when there is
 no log sequence gap; replay tools must refuse or warn on gaps.
 
 Required coverage, all enabled by default:
@@ -400,7 +404,7 @@ Required coverage, all enabled by default:
   | offset | name | access | meaning |
   |---|---|---|---|
   | 0xE00 | `LOG_COUNT` | RO | complete records waiting, including the head record while it is partly read; reading it restarts the head at word 0 |
-  | 0xE04 | `LOG_DATA` | RO | next 32-bit word of the head record (little-endian word order); the record pops on its 16th word; 0 and no advance when empty |
+  | 0xE04 | `LOG_DATA` | RO | (32-bit reads only) next 32-bit word of the head record (little-endian word order); the record pops on its 16th word; 0 and no advance when empty |
   | 0xE08 | `LOG_DROPS` | RO | records dropped because the FIFO was full, cumulative since reset or `LOG_CLEAR` |
   | 0xE0C | `LOG_CTRL` | RW | bits 0..8 enable kinds 0x01, 0x02, 0x03, 0x04, 0x05, 0x10, 0x20, 0x30, 0x40 (reset 0x1FF); bit 31 `LOG_CLEAR` (write 1, self-clearing: drops the records queued at that moment and zeroes `LOG_DROPS`; `log_seq` is not reset) |
   | 0xE28 | `MAGIC` | RO | 0x45584348 "EXCH" (exchange), 0x54524452 "TRDR" (trader) |
