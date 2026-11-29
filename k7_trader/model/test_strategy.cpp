@@ -207,9 +207,10 @@ static void test_position_limit() {
   CHECK_EQ(h.out.orders[0].enter.qty, 3u);                  // max_pos + pos = 1 + 2
   h.E(2, 3, 1100, 0);
   CHECK_EQ(h.st.position(2), -1);
-  h.P(kPClip, 2, 0);                                        // clip 0: nothing to send
+  h.P(kPClip, 2, 0);                                        // clip 0 counts as disabled
+  CHECK_EQ(h.last_dec(), kDecDisabled);
   h.P(kPMaxPos, 2, 100);
-  CHECK_EQ(h.last_dec(), kDecPositionLimit);
+  CHECK_EQ(h.last_dec(), kDecDisabled);
   h.P(kPClip, 2, 0xFFFFFFFF);                               // clamped to 2^20-1
   CHECK_EQ(h.st.params(2).clip, tp::kMaxQty);
   CHECK_EQ(h.out.log[0].aux, tp::kMaxQty);
@@ -339,7 +340,81 @@ static void test_log_options() {
   CHECK_EQ(h.out.log[0].ts, h.now);
 }
 
+static void test_timeout_and_late() {
+  g_test = "timeout";
+  H h;
+  CHECK_EQ(h.st.ack_timeout_us(), 1000u);                   // default (BAR0 E3C reset value)
+  h.setup(0, 1000, 0, 5, 100);
+  h.setup(1, 1000, 0, 5, 100);
+  h.P(kPRate, 0, 10);
+  h.Q(0, 900, 5, 990, 5);                                   // fires at t0
+  const uint32_t tok = h.tok(0);
+  h.A(0);
+  h.now += 1000000;                                         // exactly the timeout: not yet
+  h.Q(1, 900, 5, 1100, 5);
+  CHECK(h.st.outstanding(0).active);
+  h.now += 1;                                               // past it: the next input times it out
+  h.Q(1, 900, 5, 1100, 5);
+  CHECK(!h.st.outstanding(0).active);
+  CHECK(h.st.timed_out(0));
+  CHECK_EQ(h.out.log[1].kind, tp::kLogError); CHECK_EQ(h.out.log[1].code, kErrTimeout);  // before the input's own records
+  CHECK_EQ(h.out.log[1].peer_ip, tok); CHECK_EQ(h.out.log[1].peer_port, 0);
+  CHECK_EQ(h.st.stats().timeouts, 1u);
+  h.Q(0, 900, 5, 990, 5);                                   // symbol 0 now disabled
+  CHECK_EQ(h.last_dec(), kDecDisabled);
+  CHECK(h.out.orders.empty());
+  // a late fill still moves the position, logged as late; its final response ends it
+  tp::Msg e{}; e.executed.type = 'E'; e.executed.symbol = 0; e.executed.token = tok; e.executed.qty = 2;
+  e.executed.price = 990; e.executed.leaves = 3;
+  h.st.on_oe(e, h.now, h.out);
+  CHECK_EQ(h.st.position(0), 2);
+  CHECK_EQ(h.st.edge_buy(0), 20);
+  CHECK_EQ(h.out.log[1].kind, tp::kLogError); CHECK_EQ(h.out.log[1].code, kErrLate); CHECK_EQ(h.out.log[1].aux, 2u);
+  CHECK_EQ(h.out.log.back().code, kStPosition);
+  tp::Msg c{}; c.canceled.type = 'C'; c.canceled.symbol = 0; c.canceled.token = tok; c.canceled.qty = 3;
+  h.st.on_oe(c, h.now, h.out);
+  CHECK_EQ(h.out.log.back().code, kErrLate);
+  h.st.on_oe(c, h.now, h.out);                              // after the final one it's just unmatched
+  CHECK_EQ(h.out.log.back().code, kErrUnmatched);
+  CHECK_EQ(h.st.stats().late, 2u);
+  // the operator's enable write clears the timeout
+  h.P(kPEnable, 0, 1);
+  CHECK(!h.st.timed_out(0));
+  CHECK_EQ(h.out.orders.size(), 1u);                        // and re-evaluates: fires
+  CHECK_EQ(h.out.aux.size(), 1u); CHECK_EQ(h.out.aux[0], 0u);  // fired by a param write: no t2t start
+  // ack_timeout 0 = never
+  h.P(kPAckTimeout, 0, 0);
+  CHECK_EQ(h.out.log[0].code, kStParam); CHECK_EQ(h.out.log[0].peer_ip, uint32_t(kPAckTimeout));
+  h.now += 100 * MS;
+  h.Q(0, 900, 5, 990, 5);
+  CHECK(h.st.outstanding(0).active); CHECK_EQ(h.last_dec(), kDecOutstanding);
+}
+
+static void test_core_flags() {
+  g_test = "core flags";
+  H h;
+  h.setup(2, 1000, 0, 5, 100);
+  tp::Msg q{};
+  q.md_top.type = 'Q'; q.md_top.symbol = 2; q.md_top.flags = 3;
+  q.md_top.bid_px = 900; q.md_top.bid_qty = 5; q.md_top.ask_px = 990; q.md_top.ask_qty = 5;
+  h.st.on_word(q, kInMd | kInFirst | kInLast | kInSnapshot | (7 << 8), h.now, h.out, 0x123456789ull);
+  CHECK_EQ(h.out.orders.size(), 1u);
+  CHECK_EQ(h.out.aux[0], 0x23456789u);                      // low 32 bits of the rx ts
+  CHECK_EQ(h.out.log[0].kind, tp::kLogMdIn);
+  tp::Msg j{}; j.rejected.type = 'J'; j.rejected.symbol = 2; j.rejected.token = h.tok(2);
+  h.st.on_word(j, 0, h.now, h.out);                         // flags bit 0 clear: an OE response
+  CHECK(!h.st.outstanding(2).active);
+  CHECK_EQ(h.out.log[0].kind, tp::kLogOeIn);
+  h.st.on_word(q, kInMd | kInFirst | kInGap, h.now, h.out); // gap flag
+  CHECK_EQ(h.out.log[1].code, kStTopsUnknown); CHECK_EQ(h.out.log[1].aux, 1u);
+  h.st.on_word(q, kInMd | kInFirst | kInEpoch | (8 << 8), h.now, h.out);
+  CHECK_EQ(h.out.log[1].aux, 2u);
+  CHECK_EQ(h.st.stats().gaps, 1u); CHECK_EQ(h.st.stats().epochs, 1u);
+}
+
 int main() {
+  test_timeout_and_late();
+  test_core_flags();
   test_unknown_disabled();
   test_fire_and_respond();
   test_edge_boundaries();

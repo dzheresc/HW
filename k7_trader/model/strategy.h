@@ -7,9 +7,10 @@
 //   st.on_param(tr::kPFv, sym, 12060, now, out);     // parameter write (param_wr)
 //   st.on_md(msg, {gap, epoch_change, snapshot}, now, out);  // one MD message (flags: first message of its datagram)
 //   st.on_oe(msg, now, out);                          // one OE response to the trader's own orders
+//   st.on_word(msg, flags16, now, out, rx_ts);        // the same, with the core's input flags (architecture.md)
 // `out` is cleared, then filled with the orders to send (IOC 'O' messages) and the log records (component 2;
-// log_seq, dgram_id, peer address and tick-to-trade aux are the transport's). MODEL-CHOICE marks behaviour the
-// spec leaves open; see model/README.md.
+// log_seq, dgram_id, peer address and tick-to-trade aux are the transport's). The rules are architecture.md
+// "k7_trader" (strategy core).
 #pragma once
 #include <cstdint>
 #include <vector>
@@ -20,8 +21,12 @@ namespace tr {
 // Parameter ids (param_wr). Per-symbol ids take a symbol; global ids ignore it.
 enum : uint8_t {
   kPFv = 1, kPEdge = 2, kPClip = 3, kPMaxPos = 4, kPEnable = 5,  // per symbol
-  kPKill = 16, kPUser = 17, kPRate = 18,                         // global
+  kPKill = 16, kPUser = 17, kPRate = 18, kPAckTimeout = 19,      // global (ack timeout: BAR0 E3C, us)
 };
+
+// Core input flags (architecture.md "k7_trader", core interface): [0] MD (else OE), [1] first in datagram,
+// [2] last, [3] seq gap before this datagram, [4] epoch change, [5] snapshot, [15:8] epoch.
+enum : uint16_t { kInMd = 1, kInFirst = 2, kInLast = 4, kInGap = 8, kInEpoch = 16, kInSnapshot = 32 };
 
 struct MdFlags {
   bool gap = false;           // MD seq gap before this datagram: every top is unknown
@@ -29,7 +34,7 @@ struct MdFlags {
   bool snapshot = false;      // SNAPSHOT datagram (its 'Q's refresh the tops like sequenced ones)
 };
 
-// Log codes (component 2), proposal: k7_trader/model/README.md
+// Log codes (component 2; the core's codes are 1..0xFF, 0x0100+ are the shell's). Table: k7_trader/model/README.md
 enum : uint16_t {
   // kind 0x10: one record per evaluation; peer_port = symbol, peer_ip = fv, aux = order qty (fired) or 0,
   // rsvd0 (byte 11) = side considered ('B' / 'S' / 0), msg = the order (fired) or the top used (else 0)
@@ -37,12 +42,16 @@ enum : uint16_t {
   kDecKill = 6, kDecDisabled = 7, kDecTopUnknown = 8,
   // kind 0x20 state change
   kStParam = 1,        // peer_ip = param id, peer_port = symbol, aux = value written (after clamping)
-  kStPosition = 2,     // peer_ip = new position (two's complement), peer_port = symbol, aux = fill qty, msg = the 'E'
-  kStTopsUnknown = 3,  // aux = 1 gap / 2 epoch change / 3 both
+  kStTopsUnknown = 2,  // aux = 1 gap / 2 epoch change / 3 both
+  kStPosition = 3,     // peer_ip = new position (two's complement), peer_port = symbol, aux = fill qty, msg = the 'E'
   kStOrderDone = 4,    // peer_ip = token, peer_port = symbol, aux = filled qty, msg = the final response
   // kind 0x30 error
   kErrUnmatched = 1,   // OE response for no outstanding order (symbol / token): peer_ip = token, peer_port = symbol
   kErrBadParam = 2,    // unknown param id or symbol >= NSYM: peer_ip = id, peer_port = symbol, aux = value
+  kErrTimeout = 3,     // no final response within ack_timeout_us: peer_ip = token, peer_port = symbol, aux = filled
+                       //   qty so far; the symbol is disabled until the next enable write
+  kErrLate = 4,        // response to a timed-out order (position still updated): peer_ip = token, peer_port = symbol,
+                       //   aux = fill qty (0 if not an 'E'), msg = the response
 };
 
 struct LogOptions {
@@ -51,8 +60,10 @@ struct LogOptions {
 
 struct Output {
   std::vector<tp::Msg> orders;
+  std::vector<uint32_t> aux;  // per order: the tick-to-trade start (low 32 bits of the triggering input's rx ts;
+                              // 0 for an order fired by a parameter write)
   std::vector<tp::LogRecord> log;
-  void clear() { orders.clear(); log.clear(); }
+  void clear() { orders.clear(); aux.clear(); log.clear(); }
 };
 
 struct SymParams {
@@ -61,7 +72,8 @@ struct SymParams {
 };
 
 struct Stats {
-  uint32_t orders = 0, fills = 0, filled_qty = 0, rejects = 0, gaps = 0, epochs = 0, unmatched = 0;
+  uint32_t orders = 0, fills = 0, filled_qty = 0, rejects = 0, gaps = 0, epochs = 0, unmatched = 0, timeouts = 0,
+           late = 0;
   uint32_t decisions[9] = {};  // by decision code
 };
 
@@ -69,8 +81,12 @@ class Strategy {
  public:
   Strategy() = default;
 
-  void on_md(const tp::Msg& m, MdFlags f, uint64_t now, Output& out);
+  void on_md(const tp::Msg& m, MdFlags f, uint64_t now, Output& out, uint64_t rx_ts = ~0ull);
   void on_oe(const tp::Msg& m, uint64_t now, Output& out);
+  void on_word(const tp::Msg& m, uint16_t flags, uint64_t now, Output& out, uint64_t rx_ts = ~0ull) {
+    if (flags & kInMd) on_md(m, {(flags & kInGap) != 0, (flags & kInEpoch) != 0, (flags & kInSnapshot) != 0}, now, out, rx_ts);
+    else on_oe(m, now, out);
+  }
   void on_param(uint8_t id, uint16_t sym, uint32_t value, uint64_t now, Output& out);
 
   LogOptions log_opts;
@@ -80,6 +96,7 @@ class Strategy {
     bool active = false;
     uint32_t token = 0, qty = 0, price = 0, fv = 0, filled = 0, ref = 0;
     uint8_t side = 0;
+    uint64_t sent = 0;  // fire time
   };
   int64_t position(uint16_t s) const { return pos_[s]; }
   const Outstanding& outstanding(uint16_t s) const { return out_[s]; }
@@ -89,21 +106,28 @@ class Strategy {
   bool kill() const { return kill_; }
   uint16_t user() const { return user_; }
   uint32_t rate() const { return rate_; }
+  uint32_t ack_timeout_us() const { return ack_to_us_; }
+  bool timed_out(uint16_t s) const { return tdis_[s]; }  // disabled by an order timeout until the next enable write
   int64_t edge_buy(uint16_t s) const { return edge_buy_[s]; }
   int64_t edge_sell(uint16_t s) const { return edge_sell_[s]; }
   const Stats& stats() const { return st_; }
 
  private:
-  void evaluate(uint16_t s, uint64_t now, Output& out);
+  void evaluate(uint16_t s, uint64_t now, Output& out, uint32_t aux);
+  void check_timeouts(uint64_t now, Output& out);
   void log(uint8_t kind, uint16_t code, uint64_t now, uint32_t w20, uint16_t w24, uint32_t aux, const void* msg,
            Output& out, uint8_t b11 = 0);
   void copy(uint8_t kind, const tp::Msg& m, uint64_t now, Output& out);
   void done(uint16_t s, const tp::Msg& m, uint64_t now, Output& out);
+  void fill(uint16_t s, Outstanding& o, const tp::Executed& e, uint64_t now, Output& out, const tp::Msg& m);
 
   SymParams p_[tp::kNumSymbols];
   bool kill_ = false;
   uint16_t user_ = 100;
   uint32_t rate_ = 1;  // orders per 1 ms window
+  uint32_t ack_to_us_ = 1000;
+  bool tdis_[tp::kNumSymbols] = {};
+  Outstanding late_[tp::kNumSymbols];  // the last timed-out order per symbol (its late responses still count)
   tp::MdTop top_[tp::kNumSymbols] = {};
   bool known_[tp::kNumSymbols] = {};
   int64_t pos_[tp::kNumSymbols] = {};

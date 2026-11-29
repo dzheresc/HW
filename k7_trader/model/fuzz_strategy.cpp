@@ -9,6 +9,7 @@
 //  - never more than one outstanding order per symbol; nothing fires on an unknown top, under kill, or disabled
 //  - orders per 1 ms window <= rate; every trigger yields exactly one decision per evaluated symbol
 //  - position and realised edge equal the shadow's, which are computed from the fills it generated
+//  - order timeouts (ack_timeout_us, incl. 0 = never) and late responses: answers can be slow or lost
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -31,11 +32,19 @@ struct Shadow {
   uint32_t fv[NS] = {}, edge[NS] = {}, clip[NS] = {}, maxpos[NS] = {};
   bool en[NS] = {}, kill = false;
   uint16_t user = 100;
-  uint32_t rate = 1;
+  uint32_t rate = 1, ack_us = 1000;
+  bool tdis[NS] = {};  // disabled by a timeout until the next enable write
   bool known[NS] = {};
   tp::MdTop top[NS] = {};
   int64_t pos[NS] = {}, eb[NS] = {}, es[NS] = {};
-  struct O { bool on = false; uint32_t token = 0, qty = 0, fv = 0; uint8_t side = 0; } o[NS];
+  struct O { bool on = false; uint32_t token = 0, qty = 0, fv = 0; uint8_t side = 0; uint64_t sent = 0; } o[NS], late[NS];
+  uint64_t n_timeout = 0, late_qty = 0;
+  // at the start of every input: an order older than ack_us without a final answer is dropped, its symbol disabled
+  void timeouts(uint64_t now) {
+    if (!ack_us) return;
+    for (int s = 0; s < NS; s++)
+      if (o[s].on && now - o[s].sent > uint64_t(ack_us) * 1000) { late[s] = o[s]; o[s].on = false; tdis[s] = true; n_timeout++; }
+  }
   uint64_t win = ~0ull;
   uint32_t used = 0, token = 1;
 
@@ -44,7 +53,7 @@ struct Shadow {
   Expect eval(int s, uint64_t now) {
     if (!known[s]) return {kDecTopUnknown, 0, 0, 0};
     if (kill) return {kDecKill, 0, 0, 0};
-    if (!en[s]) return {kDecDisabled, 0, 0, 0};
+    if (!en[s] || clip[s] == 0 || tdis[s]) return {kDecDisabled, 0, 0, 0};
     if (o[s].on) return {kDecOutstanding, 0, 0, 0};
     const tp::MdTop& t = top[s];
     bool ask_ok = (t.flags & 2) != 0, bid_ok = (t.flags & 1) != 0;
@@ -59,7 +68,7 @@ struct Shadow {
     if (now / 1000000 != win) { win = now / 1000000; used = 0; }
     if (used >= rate) return {kDecRateLimit, side, (uint32_t)q, 0};
     used++;
-    o[s].on = true; o[s].token = token++; o[s].qty = (uint32_t)q; o[s].fv = fv[s]; o[s].side = side;
+    o[s].on = true; o[s].token = token++; o[s].qty = (uint32_t)q; o[s].fv = fv[s]; o[s].side = side; o[s].sent = now;
     if (token == 0) token = 1;
     return {kDecFired, side, (uint32_t)q, b ? t.ask_px : t.bid_px};
   }
@@ -130,7 +139,10 @@ struct Fuzz {
     for (int s = 0; s < NS; s++) {
       if (st.position(s) != sh.pos[s]) return fail("position %d: model %lld shadow %lld", s, (long long)st.position(s), (long long)sh.pos[s]);
       if (st.outstanding(s).active != sh.o[s].on) return fail("outstanding %d differs", s);
-      if (!shrink && (sh.pos[s] > int64_t(sh.maxpos[s]) || sh.pos[s] < -int64_t(sh.maxpos[s]))) return fail("|pos| > max_pos");
+      // a late fill (after a timeout) can push |pos| past max_pos once the operator re-enabled: allowed by the spec
+      const int64_t slack = int64_t(sh.late_qty);
+      if (!shrink && (sh.pos[s] > int64_t(sh.maxpos[s]) + slack || sh.pos[s] < -int64_t(sh.maxpos[s]) - slack))
+        return fail("|pos| > max_pos");
       if (st.edge_buy(s) != sh.eb[s] || st.edge_sell(s) != sh.es[s]) return fail("realised edge %d differs", s);
       uint64_t ap = uint64_t(sh.pos[s] < 0 ? -sh.pos[s] : sh.pos[s]);
       if (ap > max_abs_pos) max_abs_pos = ap;
@@ -142,6 +154,8 @@ struct Fuzz {
   // and a 'C' for the rest unless fully filled. Delivered later, in order.
   void schedule(int s, const tp::Enter& o) {
     uint64_t t = now + 2000 + r(200000);
+    if (chance(20)) t = now + 1000000 + r(5000000);  // slow: past the default timeout
+    if (chance(10)) return;                           // lost: never answered
     tp::Msg m{};
     if (chance(50)) {
       m.rejected.type = 'J'; m.rejected.reason = "PHF"[r(3)]; m.rejected.symbol = o.symbol; m.rejected.token = o.token;
@@ -173,17 +187,22 @@ struct Fuzz {
   void deliver(int s) {
     tp::Msg m = pending[s].front().m;
     pending[s].pop_front();
-    // shadow: apply the response
-    Shadow::O& o = sh.o[s];
-    if (m.type == 'E') {
+    // shadow: timeouts first, then the response applies to the live order or the timed-out one with its token
+    sh.timeouts(now);
+    uint32_t tok;
+    std::memcpy(&tok, m.raw + 8, 4);
+    Shadow::O* o = sh.o[s].on && sh.o[s].token == tok ? &sh.o[s] : sh.late[s].on && sh.late[s].token == tok ? &sh.late[s] : nullptr;
+    const bool late = o == &sh.late[s];
+    if (o && m.type == 'E') {
       int64_t q = m.executed.qty;
-      sh.pos[s] += o.side == 'B' ? q : -q;
-      if (o.side == 'B') sh.eb[s] += (int64_t(o.fv) - int64_t(m.executed.price)) * q;
-      else sh.es[s] += (int64_t(m.executed.price) - int64_t(o.fv)) * q;
+      sh.pos[s] += o->side == 'B' ? q : -q;
+      if (o->side == 'B') sh.eb[s] += (int64_t(o->fv) - int64_t(m.executed.price)) * q;
+      else sh.es[s] += (int64_t(m.executed.price) - int64_t(o->fv)) * q;
       n_fill++;
-      if (m.executed.leaves == 0) o.on = false;
-    } else if (m.type == 'C' || m.type == 'J') {
-      o.on = false;
+      if (late) sh.late_qty += m.executed.qty;
+      if (m.executed.leaves == 0) o->on = false;
+    } else if (o && (m.type == 'C' || m.type == 'J')) {
+      o->on = false;
       n_j += m.type == 'J';
     }
     st.on_oe(m, now, out);
@@ -221,25 +240,28 @@ struct Fuzz {
     else if (k < 84) { id = kPEnable; v = chance(800) ? 1 : 0; }
     else if (k < 88) { id = kPKill; v = sh.kill ? 0 : (chance(300) ? 1 : 0); }
     else if (k < 94) { id = kPRate; v = uint32_t("\x00\x01\x01\x02\x03\x05\x64"[r(7)]); }
-    else if (k < 97) { id = kPUser; v = 100 + uint32_t(r(10)); }
+    else if (k < 96) { id = kPUser; v = 100 + uint32_t(r(10)); }
+    else if (k < 97) { id = kPAckTimeout; v = uint32_t("\x00\x01\x04\x14"[r(4)]) * 50 * (chance(500) ? 1 : 100); }
     else { id = uint8_t(chance(500) ? 6 + r(10) : 200); v = 1; s = uint16_t(r(8)); }  // bad id
     if (chance(20)) s = uint16_t(NS + r(4));                                            // bad symbol
     // shadow
-    const bool per = id >= kPFv && id <= kPEnable, glob = id == kPKill || id == kPUser || id == kPRate;
+    const bool per = id >= kPFv && id <= kPEnable, glob = id == kPKill || id == kPUser || id == kPRate || id == kPAckTimeout;
     std::vector<int> syms;
+    sh.timeouts(now);
     if (per && s < NS) {
       switch (id) {
         case kPFv: sh.fv[s] = v; break;
         case kPEdge: sh.edge[s] = v; break;
         case kPClip: sh.clip[s] = std::min<uint32_t>(v, tp::kMaxQty); break;
         case kPMaxPos: sh.maxpos[s] = std::min<uint32_t>(v, 0x7FFFFFFF); break;
-        case kPEnable: sh.en[s] = v != 0; break;
+        case kPEnable: sh.en[s] = v != 0; sh.tdis[s] = false; break;
       }
       syms = {s};
     } else if (glob) {
       if (id == kPKill) sh.kill = v != 0;
       if (id == kPUser) sh.user = uint16_t(v);
       if (id == kPRate) sh.rate = v;
+      if (id == kPAckTimeout) sh.ack_us = v;
       syms = {0, 1, 2, 3};
     }
     st.on_param(id, s, v, now, out);
@@ -265,10 +287,12 @@ struct Fuzz {
       if (k < 23) {  // an unmatched response
         tp::Msg m{};
         m.executed.type = 'E'; m.executed.symbol = uint16_t(r(NS + 2)); m.executed.token = uint32_t(rng()); m.executed.qty = 1;
+        sh.timeouts(now);
         st.on_oe(m, now, out);
         check_call({});
         continue;
       }
+      sh.timeouts(now);
       MdFlags f;
       f.gap = chance(3);
       f.epoch_change = chance(1);
@@ -309,10 +333,10 @@ int main(int argc, char** argv) {
   std::string d;
   for (auto& kv : f.by_code) d += std::string(names[kv.first]) + "=" + std::to_string(kv.second) + " ";
   std::printf("%s seed %llu shrink %d: %llu events; orders %llu, fills %llu, rejects %llu, gaps %llu, epochs %llu, "
-              "param writes %llu, max |pos| %llu; decisions %s\n",
+              "param writes %llu, timeouts %llu, late qty %llu, max |pos| %llu; decisions %s\n",
               ok ? "PASS" : "FAIL", (unsigned long long)seed, shrink, (unsigned long long)(ok ? n : f.step),
               (unsigned long long)f.n_fired, (unsigned long long)f.n_fill, (unsigned long long)f.n_j,
               (unsigned long long)f.n_gap, (unsigned long long)f.n_epoch, (unsigned long long)f.n_par,
-              (unsigned long long)f.max_abs_pos, d.c_str());
+              (unsigned long long)f.sh.n_timeout, (unsigned long long)f.sh.late_qty, (unsigned long long)f.max_abs_pos, d.c_str());
   return ok ? 0 : 1;
 }

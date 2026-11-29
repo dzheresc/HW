@@ -68,8 +68,50 @@ Three new projects, each a self-contained folder in HW (protocol: `doc/protocol.
   - at most **one outstanding order per symbol** (until its final `'C'`/`'J'` or a full fill), plus
     the rate limit and the kill switch.
 - Position from `'E'` responses. Counters: orders, fills, filled qty, rejects, position, realised
-  edge `Σ (fv − px) × qty` per side, MD seq gaps; **tick-to-trade** latency (MD datagram first beat
+  edge per side, MD seq gaps; **tick-to-trade** latency (MD datagram first beat
   in → order first beat out, in cycles) per order in the log and as a min/max/histogram register set.
+
+### Strategy core: interface and exact rules (bit-exact against `k7_trader/model`)
+
+- **Core interface** (the RTL shell is R3's):
+  - in: `msg[255:0]`, `tag[127:0]` = `{rx_ts_cycles[63:0], peer_ip[31:0], peer_port[15:0], dgram_id[15:0]}`,
+    `flags[15:0]` = `[0]` MD (else OE), `[1]` first in datagram, `[2]` last, `[3]` seq gap before this
+    datagram, `[4]` epoch change, `[5]` snapshot, `[15:8]` epoch. The shell tracks MD seq/epoch and
+    validates datagrams; the gap/epoch flags come with the first message of a datagram.
+  - out: order `msg[255:0]` + `aux[31:0]` = the tick-to-trade start (low 32 bits of the triggering
+    input's `rx_ts_cycles`; 0 when a parameter write fired it).
+  - out: 512-bit log records; the core sets kind/code/words, the shell fills `ts`, `log_seq`,
+    `component` and the message copies.
+  - params: a read-only bus (per symbol `fv`, `edge`, `clip`, `max_pos`, `enable`; global `kill`,
+    `user`, `rate`, `ack_timeout_us` at BAR0 E3C) and a `param_wr` pulse with the symbol index.
+- **Triggers:** every `'Q'` (sequenced or snapshot) evaluates its symbol; a per-symbol parameter write
+  evaluates that symbol, a global write every symbol in ascending order. An order completing does not
+  trigger an evaluation (the next snapshot does, within 1 ms).
+- **Tops:** unknown at reset; a gap or epoch flag makes every top unknown before that datagram's
+  messages apply; a `'Q'` makes its symbol's top known. Position and the outstanding order survive gaps
+  and epochs.
+- **Evaluation**, one decision record per evaluation, first failing check wins:
+  1. top unknown, 2. kill, 3. disabled (`enable` = 0, `clip` = 0, or the symbol timed out),
+  4. order outstanding, 5. edge not met, 6. position limit (`q ≤ 0`), 7. rate limit, 8. fired.
+  Edge: buy if ask valid and `ask_px ≤ fv − edge`, else sell if bid valid and `bid_px ≥ fv + edge`
+  (signed 64-bit arithmetic, buy first). `q = min(touch qty, clip, max_pos − pos)` for a buy,
+  `min(touch qty, clip, max_pos + pos)` for a sell; the order is an IOC at the touch price.
+- **Rate:** fixed 1 ms windows of the trader clock (`floor(t / 1 ms)`), at most `rate` orders per
+  window; `rate` = 0 blocks everything; reset value 1.
+- **Outstanding order:** at most one per symbol, from the order until its `'C'`, its `'J'` or an `'E'`
+  with leaves 0. Responses are matched by (symbol, token); the token is a counter from 1 (wrapping
+  past 0). Anything else is logged (0x30 "unmatched") and ignored.
+- **Ack timeout:** if the outstanding order has no final response within `ack_timeout_us` (reset 1000;
+  0 = no timeout; checked at every input, so the 1 ms snapshots bound the delay), the outstanding state
+  is cleared, 0x30 "order timeout" is logged, and the symbol counts as **disabled** until the operator's
+  next `enable` write for it (the core can't write the register; it keeps a timed-out latch that the
+  `param_wr` of `enable` clears). Responses to that order that arrive later still update the position
+  (logged 0x30 "late response"); its final response ends it.
+- **Position and edge:** every `'E'` moves the position (+ buy, − sell). Realised edge is kept per side,
+  positive = good, against the `fv` stored with the order: buy `(fv − px)·q`, sell `(px − fv)·q`.
+- **Defaults after reset:** every symbol disabled, `fv`/`edge`/`clip`/`max_pos` 0, `kill` 0, `user`
+  100, `rate` 1, `ack_timeout_us` 1000. `clip` is clamped to 2^20−1, `max_pos` to 2^31−1.
+- Log codes (core range 1..0xFF): `k7_trader/model/README.md`.
 - HLS `strategy` core; RTL as for the exchange (from k7_link, PCIe Gen2 x4 from k7_cap).
 - The K7 card is shared with the R3 session (work-3-e5): warn it before any JTAG load / reflash.
 

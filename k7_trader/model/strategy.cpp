@@ -33,12 +33,29 @@ void Strategy::copy(uint8_t kind, const tp::Msg& m, uint64_t now, Output& out) {
   if (log_opts.copies) log(kind, 0, now, 0, 0, 0, m.raw, out);
 }
 
-void Strategy::on_md(const tp::Msg& m, MdFlags f, uint64_t now, Output& out) {
+// Order timeout (architecture.md): an outstanding order without a final response for more than ack_timeout_us
+// is dropped, logged 0x30/3, and its symbol is disabled until the next enable write (the core cannot write the
+// enable register, so it keeps a timed-out latch). Checked at the start of every input; ack_timeout_us = 0 means
+// no timeout.
+void Strategy::check_timeouts(uint64_t now, Output& out) {
+  if (!ack_to_us_) return;
+  for (uint16_t s = 0; s < tp::kNumSymbols; s++) {
+    Outstanding& o = out_[s];
+    if (!o.active || now - o.sent <= uint64_t(ack_to_us_) * 1000ull) continue;
+    st_.timeouts++;
+    log(tp::kLogError, kErrTimeout, now, o.token, s, o.filled, nullptr, out);
+    late_[s] = o;
+    o.active = false;
+    tdis_[s] = true;
+  }
+}
+
+void Strategy::on_md(const tp::Msg& m, MdFlags f, uint64_t now, Output& out, uint64_t rx_ts) {
   out.clear();
   copy(tp::kLogMdIn, m, now, out);
+  check_timeouts(now, out);
   if (f.gap || f.epoch_change) {
-    // MODEL-CHOICE: every top becomes unknown, then this datagram's messages apply. Position and outstanding
-    // orders are kept.
+    // every top becomes unknown, then this datagram's messages apply; position and outstanding orders are kept
     for (bool& k : known_) k = false;
     st_.gaps += f.gap;
     st_.epochs += f.epoch_change;
@@ -48,13 +65,13 @@ void Strategy::on_md(const tp::Msg& m, MdFlags f, uint64_t now, Output& out) {
   const uint16_t s = m.md_top.symbol;
   top_[s] = m.md_top;
   known_[s] = true;
-  evaluate(s, now, out);
+  evaluate(s, now, out, uint32_t(rx_ts == ~0ull ? now : rx_ts));
 }
 
 // One evaluation of symbol s against its last known top; one 0x10 record with the outcome.
-// MODEL-CHOICE: check order (first failing wins): top unknown, kill, disabled, order outstanding, edge not met,
-// position limit, rate limit, then fired. Buy is considered before sell.
-void Strategy::evaluate(uint16_t s, uint64_t now, Output& out) {
+// Check order (architecture.md, first failing wins): top unknown, kill, disabled (enable 0, clip 0, or timed out),
+// order outstanding, edge not met, position limit, rate limit, then fired. Buy is considered before sell.
+void Strategy::evaluate(uint16_t s, uint64_t now, Output& out, uint32_t aux) {
   const SymParams& p = p_[s];
   auto decide = [&](uint16_t code, uint8_t side, uint32_t qty, const void* msg) {
     st_.decisions[code]++;
@@ -63,7 +80,7 @@ void Strategy::evaluate(uint16_t s, uint64_t now, Output& out) {
   if (!known_[s]) return decide(kDecTopUnknown, 0, 0, nullptr);
   const tp::MdTop& t = top_[s];
   if (kill_) return decide(kDecKill, 0, 0, &t);
-  if (!p.enable) return decide(kDecDisabled, 0, 0, &t);
+  if (!p.enable || p.clip == 0 || tdis_[s]) return decide(kDecDisabled, 0, 0, &t);
   if (out_[s].active) return decide(kDecOutstanding, 0, 0, &t);
   const int64_t fv = p.fv, edge = p.edge;
   const bool buy = (t.flags & tp::kTopAskValid) && int64_t(t.ask_px) <= fv - edge;
@@ -74,9 +91,8 @@ void Strategy::evaluate(uint16_t s, uint64_t now, Output& out) {
   if (int64_t(p.clip) < q) q = p.clip;
   const int64_t room = buy ? int64_t(p.max_pos) - pos_[s] : int64_t(p.max_pos) + pos_[s];
   if (room < q) q = room;
-  // MODEL-CHOICE: clip = 0 also lands here (q = 0)
   if (q <= 0) return decide(kDecPositionLimit, side, 0, &t);
-  // MODEL-CHOICE: fixed 1 ms windows of the injected clock; at most rate_ orders per window; rate 0 blocks.
+  // fixed 1 ms windows of the injected clock; at most rate_ orders per window; rate 0 blocks
   const uint64_t w = now / 1000000ull;
   if (w != window_) { window_ = w; in_window_ = 0; }
   if (in_window_ >= rate_) return decide(kDecRateLimit, side, uint32_t(q), &t);
@@ -101,9 +117,11 @@ void Strategy::evaluate(uint16_t s, uint64_t now, Output& out) {
   os.price = o.enter.price;
   os.fv = p.fv;
   os.side = side;
+  os.sent = now;
   st_.orders++;
   decide(kDecFired, side, uint32_t(q), o.raw);
   out.orders.push_back(o);
+  out.aux.push_back(aux);
   copy(tp::kLogOeOut, o, now, out);
 }
 
@@ -112,13 +130,37 @@ void Strategy::done(uint16_t s, const tp::Msg& m, uint64_t now, Output& out) {
   out_[s].active = false;
 }
 
+void Strategy::fill(uint16_t s, Outstanding& os, const tp::Executed& e, uint64_t now, Output& out, const tp::Msg& m) {
+  const int64_t q = e.qty;
+  pos_[s] += os.side == tp::kBuy ? q : -q;
+  // realised edge per side, positive = good, against the fv at order time
+  if (os.side == tp::kBuy) edge_buy_[s] += (int64_t(os.fv) - int64_t(e.price)) * q;
+  else edge_sell_[s] += (int64_t(e.price) - int64_t(os.fv)) * q;
+  os.filled += e.qty;
+  st_.fills++;
+  st_.filled_qty += e.qty;
+  log(tp::kLogState, kStPosition, now, uint32_t(int32_t(pos_[s])), s, e.qty, m.raw, out);
+}
+
 void Strategy::on_oe(const tp::Msg& m, uint64_t now, Output& out) {
   out.clear();
   copy(tp::kLogOeIn, m, now, out);
+  check_timeouts(now, out);
   uint16_t s;
   uint32_t token;
   std::memcpy(&s, m.raw + 4, 2);  // symbol and token sit at offsets 4 and 8 in every OE response
   std::memcpy(&token, m.raw + 8, 4);
+  if (s < tp::kNumSymbols && late_[s].active && late_[s].token == token &&
+      (m.type == tp::kAccepted || m.type == tp::kExecuted || m.type == tp::kCanceled || m.type == tp::kRejected)) {
+    // a response to a timed-out order: the position still moves; a final response ends it
+    Outstanding& lo = late_[s];
+    st_.late++;
+    log(tp::kLogError, kErrLate, now, token, s, m.type == tp::kExecuted ? m.executed.qty : 0, m.raw, out);
+    if (m.type == tp::kExecuted) fill(s, lo, m.executed, now, out, m);
+    if (m.type == tp::kCanceled || m.type == tp::kRejected || (m.type == tp::kExecuted && m.executed.leaves == 0))
+      lo.active = false;
+    return;
+  }
   if (s >= tp::kNumSymbols || !out_[s].active || out_[s].token != token) {
     st_.unmatched++;
     log(tp::kLogError, kErrUnmatched, now, token, s, 0, m.raw, out);
@@ -127,20 +169,10 @@ void Strategy::on_oe(const tp::Msg& m, uint64_t now, Output& out) {
   Outstanding& os = out_[s];
   switch (m.type) {
     case tp::kAccepted: os.ref = m.accepted.order_ref; break;
-    case tp::kExecuted: {
-      const auto& e = m.executed;
-      const int64_t q = e.qty;
-      pos_[s] += os.side == tp::kBuy ? q : -q;
-      // MODEL-CHOICE: realised edge per side, positive = good, against the fv at order time
-      if (os.side == tp::kBuy) edge_buy_[s] += (int64_t(os.fv) - int64_t(e.price)) * q;
-      else edge_sell_[s] += (int64_t(e.price) - int64_t(os.fv)) * q;
-      os.filled += e.qty;
-      st_.fills++;
-      st_.filled_qty += e.qty;
-      log(tp::kLogState, kStPosition, now, uint32_t(int32_t(pos_[s])), s, e.qty, m.raw, out);
-      if (e.leaves == 0) done(s, m, now, out);
+    case tp::kExecuted:
+      fill(s, os, m.executed, now, out, m);
+      if (m.executed.leaves == 0) done(s, m, now, out);
       break;
-    }
     case tp::kCanceled: done(s, m, now, out); break;
     case tp::kRejected: st_.rejects++; done(s, m, now, out); break;
     default:
@@ -151,8 +183,9 @@ void Strategy::on_oe(const tp::Msg& m, uint64_t now, Output& out) {
 
 void Strategy::on_param(uint8_t id, uint16_t sym, uint32_t value, uint64_t now, Output& out) {
   out.clear();
+  check_timeouts(now, out);
   const bool per_sym = id >= kPFv && id <= kPEnable;
-  const bool global = id == kPKill || id == kPUser || id == kPRate;
+  const bool global = id == kPKill || id == kPUser || id == kPRate || id == kPAckTimeout;
   if ((!per_sym && !global) || (per_sym && sym >= tp::kNumSymbols)) {
     log(tp::kLogError, kErrBadParam, now, id, sym, value, nullptr, out);
     return;
@@ -164,19 +197,20 @@ void Strategy::on_param(uint8_t id, uint16_t sym, uint32_t value, uint64_t now, 
       case kPEdge: p.edge = value; break;
       case kPClip: p.clip = value > tp::kMaxQty ? tp::kMaxQty : value; value = p.clip; break;
       case kPMaxPos: p.max_pos = value > 0x7FFFFFFFu ? 0x7FFFFFFFu : value; value = p.max_pos; break;
-      case kPEnable: p.enable = value != 0; value = p.enable; break;
+      case kPEnable: p.enable = value != 0; value = p.enable; tdis_[sym] = false; break;  // clears a timeout
     }
   } else {
     switch (id) {
       case kPKill: kill_ = value != 0; value = kill_; break;
       case kPUser: user_ = uint16_t(value); value = user_; break;
       case kPRate: rate_ = value; break;
+      case kPAckTimeout: ack_to_us_ = value; break;
     }
   }
   log(tp::kLogState, kStParam, now, id, per_sym ? sym : 0, value, nullptr, out);
-  // MODEL-CHOICE: a per-symbol write re-evaluates that symbol; a global write every symbol, ascending
-  if (per_sym) evaluate(sym, now, out);
-  else for (uint16_t s = 0; s < tp::kNumSymbols; s++) evaluate(s, now, out);
+  // a per-symbol write re-evaluates that symbol; a global write every symbol, ascending (aux 0: no market input)
+  if (per_sym) evaluate(sym, now, out, 0);
+  else for (uint16_t s = 0; s < tp::kNumSymbols; s++) evaluate(s, now, out, 0);
 }
 
 }  // namespace tr

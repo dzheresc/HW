@@ -2,11 +2,12 @@
 // single-threaded, poll() loop.
 //
 //   trsim [--host IP] [--port 9000] [--bind IP] [--src-port 9200] [--md-bind IP:PORT] [--log FILE | --no-log]
-//         [--user N] [--rate N] [--kill] [--sym S:fv=F,edge=E,clip=C,max_pos=M,enable=0|1]... [--stats-ms 100]
+//         [--user N] [--rate N] [--ack-timeout US] [--kill] [--sym S:fv=F,edge=E,clip=C,max_pos=M,enable=0|1]... [--stats-ms 100]
 //         [-v] [--quiet]
 //
 // Defaults: exchange 127.0.0.1:9000, OE source 127.0.0.1:9200, MD on 127.0.0.1:9100, log trsim-<date>.log.
-// stdin: fv S V | edge S V | clip S V | maxpos S V | enable S 0|1 | kill 0|1 | user N | rate N | stats | quit
+// stdin: fv S V | edge S V | clip S V | maxpos S V | enable S 0|1 | kill 0|1 | user N | rate N | acktimeout US |
+//        stats | quit
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -223,14 +224,14 @@ struct TrSim {
   void stats(bool print) {
     const Stats& s = st.stats();
     tp::LogRecord r = rec(tp::kLogStats, kEvStats, now_ns());
-    const uint32_t w[8] = {s.orders, s.fills, s.filled_qty, s.rejects, s.gaps, s.epochs, s.unmatched, md_dgrams};
+    const uint32_t w[8] = {s.orders, s.fills, s.filled_qty, s.rejects, s.gaps, s.epochs, s.timeouts, md_dgrams};
     std::memcpy(r.msg, w, sizeof w);
     r.peer_ip = oe_rx; r.peer_port = uint16_t(drops); r.aux = tx;
     write(r);
     if (log) fflush(log);
     if (print) {
-      std::printf("stats: orders %u fills %u qty %u rejects %u gaps %u epochs %u unmatched %u md %u drops %u |", s.orders,
-                  s.fills, s.filled_qty, s.rejects, s.gaps, s.epochs, s.unmatched, md_dgrams, drops);
+      std::printf("stats: orders %u fills %u qty %u rejects %u gaps %u epochs %u timeouts %u late %u unmatched %u md %u drops %u |",
+                  s.orders, s.fills, s.filled_qty, s.rejects, s.gaps, s.epochs, s.timeouts, s.late, s.unmatched, md_dgrams, drops);
       for (uint16_t k = 0; k < tp::kNumSymbols; k++)
         std::printf(" s%u pos %lld edge %lld/%lld", k, (long long)st.position(k), (long long)st.edge_buy(k), (long long)st.edge_sell(k));
       std::printf("\n");
@@ -252,9 +253,10 @@ struct TrSim {
     else if (cmd == "kill" && n == 2) param(kPKill, 0, a);
     else if (cmd == "user" && n == 2) param(kPUser, 0, a);
     else if (cmd == "rate" && n == 2) param(kPRate, 0, a);
+    else if (cmd == "acktimeout" && n == 2) param(kPAckTimeout, 0, a);
     else if (cmd == "stats") stats(true);
     else if (cmd == "quit" || cmd == "exit") g_stop = 1;
-    else std::printf("commands: fv S V | edge S V | clip S V | maxpos S V | enable S 0|1 | kill 0|1 | user N | rate N | stats | quit\n");
+    else std::printf("commands: fv S V | edge S V | clip S V | maxpos S V | enable S 0|1 | kill 0|1 | user N | rate N | acktimeout US | stats | quit\n");
   }
 
   int run() {
@@ -289,9 +291,9 @@ struct TrSim {
       log_hdr(h, kEvHdrOut, next_dgram(), ex_ip, ex_port, now_ns());
     }
     if (!quiet) {
-      std::printf("trsim: exchange %s:%u from %s:%u, MD on %s:%u, user %u, rate %u/ms%s, log %s\n", ip_str(ex_ip).c_str(),
-                  ex_port, ip_str(bind_ip).c_str(), src_port, ip_str(md_ip).c_str(), md_port, st.user(), st.rate(),
-                  st.kill() ? ", KILL" : "", no_log ? "(off)" : log_path.c_str());
+      std::printf("trsim: exchange %s:%u from %s:%u, MD on %s:%u, user %u, rate %u/ms, ack timeout %u us%s, log %s\n",
+                  ip_str(ex_ip).c_str(), ex_port, ip_str(bind_ip).c_str(), src_port, ip_str(md_ip).c_str(), md_port, st.user(),
+                  st.rate(), st.ack_timeout_us(), st.kill() ? ", KILL" : "", no_log ? "(off)" : log_path.c_str());
       for (uint16_t s = 0; s < tp::kNumSymbols; s++) {
         const auto& p = st.params(s);
         if (p.enable || p.fv) std::printf("  sym %u: fv %u edge %u clip %u max_pos %u %s\n", s, p.fv, p.edge, p.clip, p.max_pos, p.enable ? "enabled" : "disabled");
@@ -365,7 +367,7 @@ bool parse_sym(const std::string& s, std::vector<TrSim::PW>& v) {
 void usage() {
   std::fprintf(stderr,
                "usage: trsim [--host IP] [--port 9000] [--bind IP] [--src-port 9200] [--md-bind IP:PORT]\n"
-               "             [--log FILE | --no-log] [--user N] [--rate N] [--kill]\n"
+               "             [--log FILE | --no-log] [--user N] [--rate N] [--ack-timeout US] [--kill]\n"
                "             [--sym S:fv=F,edge=E,clip=C,max_pos=M,enable=0|1]... [--stats-ms 100] [-v] [--quiet]\n"
                "stdin: fv S V | edge S V | clip S V | maxpos S V | enable S 0|1 | kill 0|1 | user N | rate N | stats | quit\n");
 }
@@ -387,6 +389,7 @@ int main(int argc, char** argv) {
     else if (a == "--no-log") x.no_log = true;
     else if (a == "--user") globals.push_back({kPUser, 0, uint32_t(std::strtoul(val().c_str(), nullptr, 0))});
     else if (a == "--rate") globals.push_back({kPRate, 0, uint32_t(std::strtoul(val().c_str(), nullptr, 0))});
+    else if (a == "--ack-timeout") globals.push_back({kPAckTimeout, 0, uint32_t(std::strtoul(val().c_str(), nullptr, 0))});
     else if (a == "--kill") globals.push_back({kPKill, 0, 1});
     else if (a == "--sym") { if (!parse_sym(val(), syms)) { usage(); return 2; } }
     else if (a == "--stats-ms") x.stats_ms = uint32_t(std::max(1ul, std::strtoul(val().c_str(), nullptr, 0)));
