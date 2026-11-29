@@ -2,7 +2,7 @@
 // Build (on the build VM): see Makefile.  Run on oldgamer as root: trlog -o tr.log [--decode] [--follow]
 #include "fpgalog.h"
 
-// k7_trader identity (R3's K7 shell, k7_trader/README.md on tx-k7-shell 58ed5f2): VERSION 0x0011xxxx, MAGIC "TRDR".
+// k7_trader identity (R3's K7 shell, k7_trader/README.md on tx-k7-shell 4645433): VERSION 0x0011xxxx, MAGIC "TRDR".
 constexpr uint16_t kTraderVerMajor = 0x0011;
 constexpr uint32_t kTraderMagic = 0x54524452;  // "TRDR"
 
@@ -41,14 +41,19 @@ static std::string trader_describe(const tp::LogRecord& r) {
     std::snprintf(b, sizeof b, "md-epoch %u -> %u", r.peer_ip, r.aux);
     return b;
   }
-  if (r.kind == tp::kLogState && r.code == 3) {
-    std::snprintf(b, sizeof b, "position sym %u = %d", r.peer_ip, int32_t(r.aux));
+  if (r.kind == tp::kLogState && r.code == 3) {  // peer_ip = new position (s32), peer_port = symbol, aux = fill qty
+    std::snprintf(b, sizeof b, "position sym %u = %d (fill qty %u)", r.peer_port, int32_t(r.peer_ip), r.aux);
     return b;
   }
   if (r.kind == tp::kLogDecision && r.code >= 1 && r.code <= 8) {
+    // architecture.md: peer_ip = fv, peer_port = side << 8 | symbol (fired, position limit, rate limit)
+    // or symbol, aux = qty.
     static const char* d[] = {nullptr, "fired", "edge-not-met", "position-limit", "rate-limit", "order-outstanding",
                               "kill-switch", "disabled", "top-unknown"};
-    std::snprintf(b, sizeof b, "eval sym %u %s qty %u", r.peer_ip, d[r.code], r.aux);
+    uint8_t side = uint8_t(r.peer_port >> 8);
+    char sd[8] = "";
+    if (side) std::snprintf(sd, sizeof sd, " %c", side >= 32 && side < 127 ? char(side) : '?');
+    std::snprintf(b, sizeof b, "eval sym %u%s %s fv %u qty %u", r.peer_port & 0xFF, sd, d[r.code], r.peer_ip, r.aux);
     return b;
   }
   if (r.kind == tp::kLogError) {
@@ -76,6 +81,12 @@ static std::string trader_describe(const tp::LogRecord& r) {
       case 0x011E:
         std::snprintf(b, sizeof b, "kill-gate-drop aux %u", r.aux);
         return b;
+      case 0x0120: {  // register write lost (write queue full): peer_ip = offset, aux = last lost value
+        std::string n = trader_reg(r.peer_ip);
+        std::snprintf(b, sizeof b, "reg-write-LOST 0x%03X%s%s = 0x%X (lost total %u)", r.peer_ip, n.empty() ? "" : " ",
+                      n.c_str(), r.aux, w[0]);
+        return b;
+      }
     }
   }
   if (r.kind == tp::kLogStats && r.code == 1) {
@@ -101,9 +112,10 @@ static void trader_stats(fpgalog::Bar& b) {
   static const R cnt[] = {{0xEC0, "MD_DGRAMS"}, {0xEC4, "MD_MSGS"}, {0xEC8, "OE_DGRAMS"}, {0xECC, "OE_MSGS"},
                           {0xED0, "ORDERS"}, {0xED4, "KILL_DROPS"}, {0xED8, "RX_DROPS"}, {0xEDC, "SEQ_GAPS"},
                           {0xEE0, "EPOCH_CHANGES"}, {0xEE4, "FILLS"}, {0xEE8, "REJECTS"}, {0xEEC, "FILLED_QTY"}};
-  std::printf("STATUS        0x%x (SFP A link %s)\nKILL          %u\nUSER          %u\nRATE          %u\n"
+  std::printf("STATUS        0x%x (SFP A link %s%s)\nWR_LOST       %u\nKILL          %u\nUSER          %u\nRATE          %u\n"
               "LOG_SEQ       %u\nLOG_DROPS     %u\n",
-              b.rd(0xE2C), (b.rd(0xE2C) & 1) ? "up" : "down", b.rd(0xE10) & 1, b.rd(0xE14) & 0xFFFF, b.rd(0xE18),
+              b.rd(0xE2C), (b.rd(0xE2C) & 1) ? "up" : "down", (b.rd(0xE2C) & 2) ? ", WRITE LOST (sticky)" : "",
+              b.rd(0xFD0), b.rd(0xE10) & 1, b.rd(0xE14) & 0xFFFF, b.rd(0xE18),
               b.rd(fpgalog::R_LOG_SEQ), b.rd(fpgalog::R_LOG_DROPS));
   for (auto& r : cnt) std::printf("%-13s %u\n", r.name, b.rd(r.off));
   // Per symbol: parameters (E40 + 0x20 s), position POS (F80 + 4 s, s32), realised edge EDGE_BUY /

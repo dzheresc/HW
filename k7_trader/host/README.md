@@ -25,8 +25,8 @@ This produces `build/trlog`, a static binary; copy it to oldgamer. Don't build o
 Options:
 - `-d BDF`: pick the device when there are several.
 - `--clear`, `--enable K,...`: see Safety.
-- `--stats`: print the trader's BAR0 state and exit. Read-only: no FIFO access, no writes. Map: R3's `k7_trader/README.md`, tx-k7-shell 58ed5f2. It shows:
-  - STATUS, KILL, USER and RATE;
+- `--stats`: print the trader's BAR0 state and exit. Read-only: no FIFO access, no writes. Map: R3's `k7_trader/README.md`, tx-k7-shell 4645433. It shows:
+  - STATUS (bit 1 is the sticky "write lost"), WR_LOST, KILL, USER and RATE;
   - the counters at EC0..EEC;
   - per symbol: FV/EDGE/CLIP/MAX_POS/ENABLE (stride 0x20), POS (F80 + 4s, s32), and the realised EDGE_BUY / EDGE_SELL (F90 / FB0 + 8s, s64);
   - tick-to-trade count/min/max/mean in cycles and ns (6.4 ns per counted cycle);
