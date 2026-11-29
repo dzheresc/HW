@@ -1,7 +1,8 @@
 // tb_match_engine.cpp - randomized C-sim / co-sim testbench for match_engine.
-// Every input message goes to the DUT and to ref_lite (and to verif's golden model once it is
-// wired in, model_adapter.h). All three output streams are compared word by word, sideband bits
-// included. Exits nonzero on the first mismatch.
+// Every input message goes to the DUT and to verif's golden model (ku5p_exchange/model, through
+// model_adapter.h). All three output streams are compared word by word, sideband bits and ts
+// included (the model takes the same now_ns), and every input's outputs must share one ts.
+// Exits nonzero on the first mismatch.
 // Environment: ME_N (messages, default 300000), ME_SEED (default 1).
 #include <cstdio>
 #include <cstdlib>
@@ -12,11 +13,11 @@
 #include <vector>
 #include "../me_types.h"
 #include "model_adapter.h"
-#include "ref_lite.h"
 
 using namespace me;
 
-static ref_lite::Engine REF;  // large: keep off the stack
+struct Owner { int sym, sess, user; };
+static std::map<uint32_t, Owner> OWNERS;  // ref -> owner, learned from the DUT's 'A' responses
 
 struct Gen {
   std::mt19937_64 rng;
@@ -87,7 +88,8 @@ struct Gen {
       size_t i = r(refs.size());
       uint32_t ref = refs[i];
       int rs = ref & (NSLOT - 1);
-      const ref_lite::Ord& o = REF.ord[rs];
+      (void)rs;
+      Owner o = OWNERS.count(ref) ? OWNERS[ref] : Owner{0, 0, 0};
       msg_t m = 0;
       int csym = o.sym, csess = o.sess, user = o.user;
       if (p(0.02)) csym = (csym + 1) % NSYM;      // symbol mismatch -> 'R'
@@ -156,7 +158,7 @@ int main() {
   long N = getenv("ME_N") ? atol(getenv("ME_N")) : 300000;
   uint64_t seed = getenv("ME_SEED") ? strtoull(getenv("ME_SEED"), 0, 0) : 1;
   Gen g(seed);
-  Golden golden;
+  static Golden golden;  // large: keep off the stack
   hls::stream<in_word> in;
   hls::stream<oe_word> oe;
   hls::stream<md_word> md;
@@ -187,9 +189,11 @@ int main() {
       w = g.ctrl(CTL_CLEAR);
     } else if (n % 50000 == 25001) {  // book empty right after CLEAR: move one band (applied)
       int s = g.r(NSYM);
-      uint32_t b = g.p(0.3) ? 0 : 5000 + g.r(100000);
+      uint32_t b = g.p(0.3) ? 0 : g.p(0.2) ? 0xFFFFF000u : 5000 + g.r(100000);  // 0xFFFFF000: top edge
       g.base[s] = b; g.mid[s] = b + 2048;
       w = g.ctrl(CTL_BAND, s, b);
+    } else if (n % 50000 == 25002) {  // band whose top would pass 2^32-1: ignored (books are empty)
+      w = g.ctrl(CTL_BAND, g.r(NSYM), 0xFFFFF001u + g.r(4000));
     } else if (n % 7919 == 7000) {  // band change with orders resting (ignored), or bad symbol
       w = g.ctrl(CTL_BAND, g.p(0.8) ? g.r(NSYM) : NSYM + 3, 77777);
     } else if (n % 9973 == 5000 || n % 9973 == 5300) {  // halt one symbol for 300 inputs
@@ -212,19 +216,20 @@ int main() {
     while (!md.empty()) dmd.push_back(md.read());
     while (!lg.empty()) dlg.push_back(lg.read());
 
-    ref_lite::Out ro;
-    REF.process(w, now, ro);
+    GoldenOut ro;
+    golden.process(w, now, ro);
     bool ok = cmp<280>("oe_out", n, doe, ro.oe) & cmp<264>("md_out", n, dmd, ro.md) &
               cmp<512>("log_out", n, dlg, ro.log) & ts_ok(n, now, doe, dmd, dlg);
     if (!ok) {
       printf("input %ld: %s\nTEST FAILED\n", n, hex(ap_uint<512>(w), 36).c_str());
       return 1;
     }
-    if (golden.available()) { GoldenOut go; golden.process(w, now, go); /* compare, ts masked */ }
 
     // stats and generator feedback
     for (auto& x : ro.oe) {
       if (x[261]) { st["epoch"]++; continue; }
+      if ((unsigned)x(7, 0) == 'A')
+        OWNERS[(uint32_t)x(191, 160)] = Owner{(int)(unsigned)x(47, 32), (int)(unsigned)x(259, 256), (int)(unsigned)x(63, 48)};
       char t = (char)(unsigned)x(7, 0);
       std::string k = std::string("oe ") + t;
       if (t == 'J' || t == 'C') k += (char)(unsigned)x(15, 8);
@@ -238,11 +243,12 @@ int main() {
       if (t == 'A') { if (g.refs.size() < 20000) g.refs.push_back((uint32_t)x(95, 64)); else g.refs[g.r(g.refs.size())] = (uint32_t)x(95, 64); }
     }
     for (auto& x : ro.log) st["log " + std::to_string((unsigned)x(79, 72)) + "/" + std::to_string((unsigned)x(111, 96))]++;
-    if (REF.resting() > max_rest) max_rest = REF.resting();
+    if ((int)golden.model().live() > max_rest) max_rest = golden.model().live();
+    if (OWNERS.size() > 200000) OWNERS.clear();  // refs of long-gone orders; cancels then just get 'R'
   }
   printf("%ld inputs, seed %llu, max resting %d\n", N, (unsigned long long)seed, max_rest);
   for (auto& kv : st) printf("  %-12s %ld\n", kv.first.c_str(), kv.second);
-  printf("golden model: %s\n", golden.available() ? "compared" : "not wired in yet (ref_lite only)");
+  printf("golden model: tx::MatchEngine (ku5p_exchange/model), bit-exact\n");
   printf("TEST PASSED\n");
   return 0;
 }
