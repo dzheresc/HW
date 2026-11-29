@@ -237,8 +237,12 @@ cumulative executed qty reaches its qty. `'X'` is for cancels; in v1 there is no
   order's price. Self-matching is allowed (it's a sim). No market orders (send IOC at an extreme price).
 - Each symbol has a price band `[base, base + 4095]` ticks (PCIe; default base 10000). Price 0 is
   allowed if it is in the band. Changing `base` is only applied while both books of the symbol are
-  empty; otherwise it is ignored and logged (kind 0x30).
+  empty and `base + 4095 ≤ 2^32-1`; otherwise it is ignored and logged (kind 0x30).
 - A halted symbol rejects new orders with `'H'`, still accepts cancels, and still sends `'Q'`.
+- Band, halt, `CLEAR` and the 1 ms snapshot reach the engine as CTRL messages in its input stream,
+  ordered with the orders (encoding: `ku5p_exchange/hls/match_engine/README.md`). In a halt CTRL,
+  any nonzero halt byte means halted, 0 means running. A band base with `base + 4095 > 2^32-1` is
+  ignored and logged like a write on a non-empty book.
 
 ### Validation order (bit-exact: the first failing check wins)
 - `'O'`: `T` (unknown type) → `S` (symbol ≥ NSYM) → `D` (side not B/S or tif not 0/1) →
@@ -250,10 +254,15 @@ cumulative executed qty reaches its qty. `'X'` is for cancels; in v1 there is no
 - Book capacity is **16384 order slots** shared by all symbols. Every `'O'` that passes the checks
   above takes a slot at arrival, IOC included, so `'F'` is decided before matching; the slot is
   freed when the order is fully filled, canceled or the IOC remainder is canceled.
+- Release order within one input message: each resting order's slot is released when a fill empties
+  it, in matching order; the aggressor's slot is released after matching (its IOC remainder
+  canceled, or fully filled). So when one fill empties both orders, the aggressor's slot is on top of
+  the LIFO and is the next one allocated.
 - Slot allocation: a LIFO free list of released slots; when it is empty, the next never-used slot
   (0, 1, 2, …). Each slot has a generation counter (18 bits) that is incremented on **every**
-  allocation of that slot (first allocation after power-up / reset = 1, wrapping 2^18-1 → 1) and is
-  **not** reset by `CLEAR`, so refs stay unique across epochs. **order ref = generation << 14 | slot**
+  allocation of that slot (first allocation after power-up / configuration = 1, wrapping 2^18-1 → 1;
+  a logic reset without reconfiguration may continue the generations) and is **not** reset by
+  `CLEAR`, so refs stay unique across epochs. Bit-exact model comparisons start from the power-up state. **order ref = generation << 14 | slot**
   (never 0). Refs are opaque to clients.
 - Match id: +1 per fill, starting at 1 in each epoch.
 
