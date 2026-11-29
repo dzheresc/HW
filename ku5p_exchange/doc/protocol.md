@@ -372,7 +372,15 @@ record when it is written and a code-2 record when the engine applies it. Regist
 **always** logged, independent of `LOG_CTRL`. The logged writes are exactly the trading registers in
 0xE00–0xFFC (log control included); SPI-flash, REBOOT and the other pre-existing registers are
 **not** logged, so `fpgaflash` cannot flood the log. A `LOG_CTRL` / `LOG_CLEAR` write is logged
-**after** it takes effect, so the record of a `LOG_CLEAR` follows the gap it explains. Replay is only exact when there is
+**after** it takes effect, so the record of a `LOG_CLEAR` follows the gap it explains.
+
+Event code ranges **on the FPGAs** (ku5p_exchange, k7_trader): **1..0xFF** come from the HLS core
+(engine or strategy; tables in each component's README); **0x0100..0xFFFF** come from the RTL shell
+(front end, back end, registers, logger). Shell codes: kind 0x20 code 0x0100 register write (above);
+kind 0x20 code 0x0101 MD epoch change seen by a receiver (`peer_ip` = old epoch, `aux` = new epoch);
+kind 0x30 codes 0x0110..0x0117 transport drops (ku5p_exchange/README.md table). The software
+components keep their own tables but mirror the FPGA they stand in for: `exsim` uses the exchange's
+codes (core and shell), `trsim` the trader's; `order_client` has its own table in its README. Replay is only exact when there is
 no log sequence gap; replay tools must refuse or warn on gaps.
 
 Required coverage, all enabled by default:
