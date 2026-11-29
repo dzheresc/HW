@@ -43,6 +43,8 @@ module example_tb #(
     $display("%s (%0d failing modes)", fails ? "TEST FAILED" : "TEST PASSED", fails);
     $finish;
   end
+  // watchdog: a normal run (calibration + 3 modes) ends at ~16 us; a calibration or memtest hang stops here
+  initial begin #200_000_000; $display("TEST FAILED (timeout at 200 us, calib %b)", init_calib_complete); $finish; end
   // log the first few read words
   integer nrd = 0;
   always @(posedge clk) if (app_rd_data_valid && sel && nrd < 4) begin

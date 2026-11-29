@@ -13,11 +13,19 @@ numactl --cpunodebind=$N --membind=$N $V/bin/vivado -mode batch -nojournal -nolo
 P=$(cd ../.. && pwd)   # project folder: the sim reads ../../rtl
 S=$(sed -n 's/^SIMDIR //p' setup.out)
 [ -d "$S" ] || { tail -30 setup.out; echo FAIL; exit 1; }
-docker run --rm --cpuset-cpus=$CPUS --cpuset-mems=$N -u $(id -u):$(id -g) -e HOME=/tmp \
+# wall-clock backstop for the xsim step (MIG_SIM_TIMEOUT s, default 1800; a normal run takes ~50 s, the 200 us
+# sim-time watchdog in example_tb.sv ~10 min). On expiry the container is killed and the run fails.
+C=ku5p_ddr_mig_sim_$$
+rc=0; timeout ${MIG_SIM_TIMEOUT:-1800} docker run --rm --name $C --cpuset-cpus=$CPUS --cpuset-mems=$N -u $(id -u):$(id -g) -e HOME=/tmp \
   -v /usr/lib/locale/locale-archive:/usr/lib/locale/locale-archive:ro -v /opt/Xilinx:/opt/Xilinx:ro \
   -v "$P":"$P" -w "$S" node:22-bookworm bash -c \
   "mkdir -p /tmp/lib && ln -sf /usr/lib/x86_64-linux-gnu/libtinfo.so.6 /tmp/lib/libtinfo.so.5 &&
    export LD_LIBRARY_PATH=/tmp/lib PATH=$V/bin:\$PATH && ./compile.sh && ./elaborate.sh && ./simulate.sh" \
-  > sim.out 2>&1 || true
-grep "MT \|TEST \|ERROR" sim.out || tail -30 sim.out
-if grep -q "TEST PASSED" sim.out; then echo PASS; else echo FAIL; exit 1; fi
+  > sim.out 2>&1 || rc=$?
+[ $rc -eq 124 ] && { docker kill $C > /dev/null 2>&1 || true; echo "wall-clock timeout (${MIG_SIM_TIMEOUT:-1800} s)" >> sim.out; }
+grep "MT \|TEST \|ERROR\|timeout" sim.out || tail -30 sim.out
+if [ $rc -eq 0 ] && grep -q "TEST PASSED" sim.out && ! grep -q "TEST FAILED" sim.out; then
+  echo PASS
+else
+  echo "FAIL (rc $rc)"; exit 1
+fi
