@@ -231,12 +231,22 @@ int OeSession::recv(std::vector<tp::Msg>& out, int64_t timeout_ns) {
   rx_dgrams++;
   // Per-session response numbering: seq = number of the first message; restarts at 1 per epoch.
   // The first datagram of a run only syncs (the session may have existed before this process).
+  // Behind the expected seq in the same epoch = duplicate or replay: dropped (logged, not applied).
+  // Ahead = gap: logged, then processed.
+  if (rx_next_ && h.epoch == rx_epoch_ && h.seq < rx_next_) {
+    rx_dups++;
+    uint32_t w[4];
+    memcpy(w, &h, sizeof h);
+    g_log.event(tp::kLogError, kErrOeDup, rx_next_, h.count, h.seq, w, 4);
+    if (!g_stop) fprintf(stderr, "oec: duplicate OE response datagram dropped: seq %u count %u, expected %u\n", h.seq,
+                         h.count, rx_next_);
+    return 0;
+  }
   if (rx_next_ && h.epoch == rx_epoch_ && h.seq != rx_next_) {
     uint32_t w[3] = {rx_next_, h.seq, h.epoch};
-    if (h.seq > rx_next_) rx_gaps++, rx_lost += h.seq - rx_next_;
-    g_log.event(tp::kLogError, kErrOeGap, rx_next_, h.seq > rx_next_ ? 0 : 1, h.seq - rx_next_, w, 3);
-    fprintf(stderr, "oec: OE response seq %s: expected %u, got %u\n", h.seq > rx_next_ ? "gap" : "went back",
-            rx_next_, h.seq);
+    rx_gaps++, rx_lost += h.seq - rx_next_;
+    g_log.event(tp::kLogError, kErrOeGap, rx_next_, 0, h.seq - rx_next_, w, 3);
+    fprintf(stderr, "oec: OE response seq gap: expected %u, got %u (%u lost)\n", rx_next_, h.seq, h.seq - rx_next_);
   } else if (rx_next_ && h.epoch != rx_epoch_ && !g_stop) {
     fprintf(stderr, "oec: exchange epoch %u -> %u (CLEAR): session restarted\n", rx_epoch_, h.epoch);
   }
@@ -519,7 +529,7 @@ std::string fmt_log(const tp::LogRecord& r) {
                : r.code == kErrBookCheck ? "book-check" : r.code == kErrUnmatched ? "unmatched-response"
                : r.code == kErrOeGap ? "oe-seq-gap" : r.code == kErrCancelRej ? "cancel-rejected"
                : r.code == kErrCleanup ? "cleanup-incomplete" : r.code == kErrNotMd ? "not-md"
-               : r.code == kErrSockDrop ? "socket-drop" : "";
+               : r.code == kErrSockDrop ? "socket-drop" : r.code == kErrOeDup ? "oe-duplicate-dropped" : "";
         else if (r.kind == tp::kLogStats) name = r.code == kStatFlow ? "flow" : r.code == kStatMd ? "md" : "";
       }
       uint32_t w[8];

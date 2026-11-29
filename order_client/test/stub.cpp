@@ -6,7 +6,8 @@
 // responses (--delay-every N --delay-ms D), rejected cancels ('J' 'W': --reject-first-cancel N = the first cancel of every Nth ref,
 // --reject-all-cancels), and
 // an event's MD split around a snapshot (--split-md), and silence (--no-respond: orders are
-// processed but no OE response is sent). On SIGINT/SIGTERM it prints the orders still resting
+// processed but no OE response is sent), duplicates (--dup-every N: every Nth OE response datagram
+// is sent twice). On SIGINT/SIGTERM it prints the orders still resting
 // ("resting N") and the kernel's drop count on its OE socket ("rx_dropped N"), and exits.
 #include "../include/trading_proto.h"
 #include <arpa/inet.h>
@@ -43,7 +44,7 @@ static uint32_t drop_every = 0, md_dgrams = 0, clear_after = 0, n_in = 0;
 static bool fill_ioc = false, split_md = false;
 static uint32_t delay_every = 0, delay_ms = 0, reject_first = 0, n_orders = 0;
 static bool reject_all = false, no_respond = false;
-static uint32_t rx_drops = 0;
+static uint32_t rx_drops = 0, dup_every = 0, n_resp_dgrams = 0;
 static std::map<uint32_t, bool> rejected_once;
 static volatile sig_atomic_t g_quit = 0;
 struct Delayed { uint64_t due; std::tuple<uint32_t, uint16_t> sess; std::vector<tp::Msg> msgs; };
@@ -115,9 +116,10 @@ int main(int argc, char** argv) {
     else if (a == "--reject-first-cancel") reject_first = uint32_t(val());
     else if (a == "--reject-all-cancels") reject_all = true;
     else if (a == "--no-respond") no_respond = true;
+    else if (a == "--dup-every") dup_every = uint32_t(val());
     else {
       fprintf(stderr, "usage: oec-stub [--port 9000] [--md-port 9100] [--drop-md N] [--clear-after N] [--fill-ioc]\n"
-                      "                [--delay-every N --delay-ms D] [--reject-first-cancel N] [--reject-all-cancels] [--no-respond] [--split-md]\n");
+                      "                [--delay-every N --delay-ms D] [--reject-first-cancel N] [--reject-all-cancels] [--no-respond] [--dup-every N] [--split-md]\n");
       return 2;
     }
   }
@@ -145,6 +147,8 @@ int main(int argc, char** argv) {
     to.sin_addr.s_addr = htonl(std::get<0>(k));
     to.sin_port = htons(std::get<1>(k));
     send_dgram(oe_fd, to, tp::kMagicOE, se.next, 0, msgs);  // seq assigned at send time
+    if (dup_every && ++n_resp_dgrams % dup_every == 0)
+      send_dgram(oe_fd, to, tp::kMagicOE, se.next, 0, msgs);  // injected duplicate (same seq)
     se.next += uint32_t(msgs.size());
   };
   uint64_t last_md = now_ns();

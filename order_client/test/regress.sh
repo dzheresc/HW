@@ -43,6 +43,13 @@ stop_stub() {
   wait "$SPID" 2>/dev/null
   REST=$(sed -n 's/^resting //p' stub.out)
 }
+# wait_ready FILE: until oec md has bound its socket (its "md: listening" line), max 5 s.
+wait_ready() {
+  local i
+  for i in $(seq 1 100); do grep -q '^md: listening' "$1" 2>/dev/null && return 0; sleep 0.05; done
+  echo "note: md did not report listening in $1" >&2
+  return 1
+}
 oec() { timeout 30 "$OEC" --host 127.0.0.1 --port "$OP" --md-port "$MP" --src-port "$SRCP" --log "${LOG:-cl.log}" "$@"; }
 
 # 1. Numbers are decimal: a leading zero is not octal (review MEDIUM 1).
@@ -91,7 +98,7 @@ else fail "stuck cancels" "rc $rc, resting $rest; $(tail -2 <<< "$out")"; fi
 start_stub
 oec md --duration 2 --quiet > md1.out 2>&1 &
 M1=$!
-sleep 0.3
+wait_ready md1.out
 out=$(oec md --duration 1 --quiet 2>&1); rc=$?
 wait $M1
 stop_stub > /dev/null
@@ -121,7 +128,7 @@ else fail "batch pacing" "$ms ms, A $nA timeouts $nT, socket drops stub $sdrop o
 start_stub --split-md
 oec md --check --duration 2.5 --quiet > md.out 2>&1 &
 M1=$!
-sleep 0.3
+wait_ready md.out
 oec flow --rate 300 --duration 1.5 --seed 5 --quiet > /dev/null 2>&1
 wait $M1; mrc=$?
 stop_stub > /dev/null
@@ -164,10 +171,10 @@ else fail "aux latency" "$("$OEC" log-dump lat.log 2>/dev/null | grep 'OE-in' | 
 #     Run with OEC_MD=build/oec-asan (inside hw-cxx:1) to have ASan check the read.
 start_stub
 MDBIN=${OEC_MD:-$OEC}
-timeout 10 "$MDBIN" --md-port "$((MP + 100))" --log md0.log md --check --duration 1.2 > md0.out 2>&1 &
+timeout 10 "$MDBIN" --md-port "$((BASE + 90))" --log md0.log md --check --duration 1.2 > md0.out 2>&1 &
 M1=$!
-sleep 0.3
-python3 - "$((MP + 100))" <<'PY'
+wait_ready md0.out
+python3 - "$((BASE + 90))" <<'PY'
 import socket, struct, sys, time
 port = int(sys.argv[1])
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -200,13 +207,27 @@ start_stub
 oec buy 0 5@10100 > /dev/null 2>&1     # MD seq 1-2 go out before md listens
 oec md --check --duration 1.5 --quiet > mj.out 2>&1 &
 M1=$!
-sleep 0.4
+wait_ready mj.out
 ref=$("$OEC" log-dump cl.log 2>/dev/null | sed -n 's/.*A accept  sym 0 B DAY 5@10100.* ref \([0-9]*\) .*/\1/p' | tail -1)
 oec cancel 0 "$ref" > /dev/null 2>&1   # MD 'X' for an order md never saw
 wait $M1; mrc=$?
 stop_stub > /dev/null
 if grep -q 'joined mid-stream at seq 3' mj.out && grep -q 'L3 mismatches 0' mj.out && [ "$mrc" = 0 ]; then pass "md joined mid-stream: L3 check off, no false mismatch"
 else fail "md mid-stream" "rc $mrc: $(cat mj.out | head -3)"; fi
+
+# 14. Duplicate OE response datagrams (seq behind the expected one) are dropped and logged; a gap is
+#     logged and still processed.
+start_stub --dup-every 3
+python3 -c "
+print('side,symbol,qty,price,tif')
+for i in range(30): print('B,%d,1,%d,IOC' % (i % 4, 10000 + i))" > dup.csv
+out=$(oec batch dup.csv --quiet 2>&1); rc=$?
+stop_stub > /dev/null
+nd=$(sed -n 's/.*duplicate responses dropped \([0-9]*\)$/\1/p' <<< "$out")
+logged=$("$OEC" log-dump cl.log 2>/dev/null | grep -c 'oe-duplicate-dropped')
+if [ $rc = 0 ] && grep -q 'responses: A 30 E 0 C 30 J 0, filled qty 0, unmatched 0, timeouts 0' <<< "$out" && [ "${nd:-0}" -ge 9 ] && [ "$logged" -ge "$nd" ]; then
+  pass "duplicate response datagrams dropped ($nd) and logged; each order answered once"
+else fail "duplicates" "rc $rc, dropped ${nd:-?}, logged $logged: $(grep -E 'responses|batch' <<< "$out")"; fi
 
 echo "$fails failed"
 exit $fails

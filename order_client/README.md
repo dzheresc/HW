@@ -22,6 +22,7 @@ This produces `build/oec` and `build/oec-stub`, both static, so they run on zlab
   - `--reject-first-cancel N`: `'J'` `'W'` to the first cancel of every Nth ref;
   - `--reject-all-cancels`;
   - `--no-respond`: orders are processed but never answered;
+  - `--dup-every N`: every Nth OE response datagram is sent twice;
   - `--split-md`: a snapshot between an event's L3 and its `'Q'`.
 
   On SIGTERM the stub prints `resting N` and `rx_dropped N` (kernel drops on its OE socket).
@@ -53,6 +54,7 @@ Common options: `--host IP` (10.30.0.1), `--port N` (9000), `--md-port N` (9100)
   - **Busy port:** a second oec for the same user at the same time fails with "source port in use"; give it another `--src-port`. The socket deliberately has no `SO_REUSEADDR`: on Linux that would let the second process bind the same UDP port silently and take some of the responses.
   - **Heartbeat:** every OE command first sends a `count = 0` heartbeat, which creates the session before the first order.
   - **Late fills:** responses to orders entered by an earlier run show as `(unmatched)`.
+- **Response order:** OE responses carry a per-session seq. A datagram behind the expected seq in the same epoch is a duplicate or replay: it is dropped and logged (0x30 code 13). One ahead of it is a gap: logged (code 8) and processed. An epoch change resets the expectation.
 - **Receive checks:** every datagram must have the right magic, `version` = 2, `count` ≤ 40 and a UDP payload of exactly `16 + 32 × count` bytes. Anything else is dropped and logged (0x30 code 4). Ethernet padding never reaches a host socket.
 
 ### flow
@@ -130,17 +132,18 @@ Event codes:
 | 0x30 | 5 | MD epoch change | expected / old epoch / new epoch / old, new, seq |
 | 0x30 | 6 | L3 / snapshot check mismatch | seq / sym / ref or 1 |
 | 0x30 | 7 | unmatched OE response | type |
-| 0x30 | 8 | OE response seq gap | expected / 0 gap, 1 backwards / difference / expected, got, epoch |
+| 0x30 | 8 | OE response seq gap (the datagram is still processed) | expected / 0 / lost / expected, got, epoch |
 | 0x30 | 9 | cancel rejected (not `'R'`), order kept | token / sym / rejects so far / reason, J symbol, ref |
 | 0x30 | 10 | flow cleanup incomplete | open orders / 0 / 0 / never acked, cancel pending, rejected 3x, other |
 | 0x30 | 11 | non-MD datagram on the MD port | bytes / count / src ip / magic, version |
 | 0x30 | 12 | receive socket dropped datagrams (kernel, buffer full) | new drops / 0 / total |
+| 0x30 | 13 | duplicate OE response datagram dropped (seq behind the expected one) | expected / count / seq / header words |
 | 0x40 | 1 | flow stats (every --stats-ms) | open / 0 / elapsed ms / O, X, A, E, C, J, fill qty, timeouts |
 | 0x40 | 2 | md stats (1 s, and final with w24 = 1) | next seq / 0 or 1 / 0 / dgrams, msgs, snapshots, gaps, lost, resets, malformed, mismatches |
 
 ## Status
 
-- `test/regress.sh`: 14 cases against `oec-stub` (fault injection), all pass.
+- `test/regress.sh`: 17 cases against `oec-stub` (fault injection), all pass; 10 runs in a row clean on node 0.
 - `test/e2e-exsim.sh EXSIM [OUT] [SECONDS]`: end to end against `exsim` (ku5p_exchange/model, tx-model e3bc3e6) on localhost ports 29000/29100. All 22 checks pass (2026-11-29, node 0):
   - every command: DAY rest, IOC full fill (no `'C'`), IOC partial (`'E'` then `'C'` `'I'`), rejects P/S/Q/H/W/R, cancel `'C'` `'U'`, halt/resume, batch, replay, and CLEAR (`'C'` `'K'` to the live session, MD epoch change);
   - flow for 60 s at 1000 msg/s on 4 symbols, with an IOC taker (user 3, 20/s): 30168 O and 29716 X at 994 msg/s, 1047 fills, 0 timeouts, nothing open after cleanup, exsim `live 0` and `drops 0`. The 3 `'J'` `'R'` were cancels racing a full fill;
