@@ -244,7 +244,7 @@ Run the trader's drainer next to exlog. The two use separate per-card locks, so 
 
 Everything is in one session dir `$R` ("Session name" at the top), and every process has its own log. The prerequisites are merged: exctl/trctl (#39), trlog's trader map (#36) and simcheck (trading_sim, #38). The lead and R3 are told before step 1.
 
-Steps 3-4 expect the K7 to run R3's **strategy core**. With the stub core of the first shell build (k7_trader/README.md), evaluations and orders follow the stub's rule instead. Check with R3 which core is loaded, and treat the expectations below as those of the fair-value rule (architecture.md "k7_trader").
+Steps 3-4 expect the K7 build to carry the **HLS strategy core** (hls's `k7_trader/hls/strategy`, in progress). R3's shell (PR #31) currently carries a **stub core**, whose evaluations and orders follow the stub's rule instead. Check which core the loaded build has, the stub (R3's shell, PR #31) or the HLS strategy core, and treat the expectations below as those of the fair-value rule (architecture.md "k7_trader").
 
 1. **Exchange up:**
    - check with `exctl show` (bands 10000.., no halts, MD lanes 1+2 on, SNAP_MS 1) and `exlog --stats > stats-before.txt`;
@@ -271,10 +271,10 @@ Steps 3-4 expect the K7 to run R3's **strategy core**. With the stub core of the
 7. **Collect** both session dirs on the VM (section 5), then:
 
        cd ~/tsim
-       simcheck --t2t-scale 6.2 oldgamer-$S/ex.log oldgamer-$S/tr.log zlab-$S/flow.log zlab-$S/md.log > simcheck-$S.txt; echo rc=$?
+       simcheck --t2t-scale 6.4 oldgamer-$S/ex.log oldgamer-$S/tr.log zlab-$S/flow.log zlab-$S/md.log > simcheck-$S.txt; echo rc=$?
        oec log-dump zlab-$S/flow.log zlab-$S/md.log --offset $OFF_EX oldgamer-$S/ex.log --offset $OFF_TR oldgamer-$S/tr.log --rel > merged-$S.txt
 
    - **simcheck invariants:** no crossed book, |pos| ≤ max_pos, trader fills = the exchange's fills to port 9200, final position = the signed sum of those fills, MD seq consecutive, the L3 replay matches every `'Q'`, no log_seq gaps, no transport drops, and every trader order IOC.
    - **What to report:** exit 0 means a clean run. Put the summary (fills, position, realised edge, t2t p50/p99) in `notes.txt` with any violation.
-   - **`--t2t-scale 6.2`:** converts the K7's counted cycles (6.206 ns) to ns.
+   - **`--t2t-scale 6.4`:** converts the K7's counted cycles to ns: 6.4 ns per counted edge (32/5, protocol.md), the same scale as the exchange's 156.25 MHz count, although the K7 clock is gated.
    - **Offsets:** `OFF_EX` and `OFF_TR` come from one token or order each, as in section 5; the trader's ts is its card's own clock.
