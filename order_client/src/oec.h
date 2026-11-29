@@ -82,7 +82,7 @@ class OeSession {
   int recv(std::vector<tp::Msg>& out, int64_t timeout_ns);
   int fd() const { return fd_; }
   uint32_t tx_seq() const { return tx_seq_; }
-  uint64_t tx_dgrams = 0, rx_dgrams = 0, rx_bad = 0;
+  uint64_t tx_dgrams = 0, tx_heartbeats = 0, rx_dgrams = 0, rx_bad = 0;  // tx_dgrams: count > 0 only
  private:
   int fd_ = -1;
   uint32_t peer_ip_ = 0;

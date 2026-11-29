@@ -100,7 +100,7 @@ Binds `--md-port` and decodes every MD datagram. It prints one line per message,
 
 ### log-dump
 
-Reads 64-byte records from any component (oec, exlog, trlog) and merges them by timestamp; the sort is stable, so equal timestamps keep file and log order. `--offset NS` applies to the next file, because the component clocks are not synchronised. `--rel` prints seconds from the first record. With several files, each line is prefixed with `[file index]`. Each file's `log_seq` gaps are reported on stderr, since a gap means replay is not exact. A log appended by several runs restarts `log_seq` at 1 at each run; that is not counted as a gap.
+Reads 64-byte records from any component (oec, exlog, trlog) and merges them by timestamp; the sort is stable, so equal timestamps keep file and log order. `--offset NS` applies to the next file, because the component clocks are not synchronised. `--rel` prints seconds from the first record. With several files, each line is prefixed with `[file index]`. Each file's `log_seq` gaps are reported on stderr, since a gap means replay is not exact. A log appended by several runs restarts `log_seq` at 1 at each run; that is not counted as a gap. Give processes that run **at the same time** separate `--log` files: their record streams would interleave in a shared file and look like gaps.
 
 ## Log (component 3)
 
@@ -135,6 +135,10 @@ Event codes:
 
 ## Status
 
-- Tested against `oec-stub` on localhost: every command, flow at 500 msg/s with MD loss and CLEAR injected, replay, log-dump merging, and `test/regress.sh` (14 cases).
-- End to end against `exsim`: pending.
+- `test/regress.sh`: 14 cases against `oec-stub` (fault injection), all pass.
+- `test/e2e-exsim.sh EXSIM [OUT] [SECONDS]`: end to end against `exsim` (ku5p_exchange/model, tx-model e3bc3e6) on localhost ports 29000/29100. All 22 checks pass (2026-11-29, node 0):
+  - every command: DAY rest, IOC full fill (no `'C'`), IOC partial (`'E'` then `'C'` `'I'`), rejects P/S/Q/H/W/R, cancel `'C'` `'U'`, halt/resume, batch, replay, and CLEAR (`'C'` `'K'` to the live session, MD epoch change);
+  - flow for 60 s at 1000 msg/s on 4 symbols, with an IOC taker (user 3, 20/s): 30168 O and 29716 X at 994 msg/s, 1047 fills, 0 timeouts, nothing open after cleanup, exsim `live 0` and `drops 0`. The 3 `'J'` `'R'` were cancels racing a full fill;
+  - `oec md --check` over the whole run: 142929 datagrams, 0 gaps, 0 L3 mismatches, 1 epoch change;
+  - `log-dump` of the 4 client logs and `ex.log` merged: 1.9 M records, no log_seq gaps.
 - Not deployed to zlab yet.

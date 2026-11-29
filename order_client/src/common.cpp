@@ -182,7 +182,8 @@ bool OeSession::send(const tp::Msg* msgs, int n) {
     g_log.event(tp::kLogError, kErrSocket, uint32_t(errno), 0, 0);
     return false;
   }
-  tx_dgrams++;
+  if (n) tx_dgrams++;
+  else tx_heartbeats++;
   return true;
 }
 
