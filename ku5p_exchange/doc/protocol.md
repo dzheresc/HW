@@ -259,7 +259,8 @@ cumulative executed qty reaches its qty. `'X'` is for cancels; in v1 there is no
 
 ### Sessions
 - A session is keyed by **(lane, source IPv4, source UDP port)**. Clients must use a **fixed source
-  port** (`order_client`: 9000 + user id for users 1..99, `--src-port` to override; `k7_trader`: 9200),
+  port** (`order_client`: 9000 + user id for users 1..99, `--src-port` required for users ≥ 100;
+  `k7_trader`: 9200),
   so repeated CLI runs reuse one session; 9100 is never used as a source port (it is the MD port),
   and two `oec` processes for the same user need different `--src-port`s; the exchange keeps that plus the
   source MAC. The table has **16 entries**; an entry is created by the first valid OE datagram
@@ -301,13 +302,17 @@ restart.
 - Log `aux` latency (counted cycles of the component's core clock): from the RX first beat of the
   datagram that carried the input message to the TX first beat of the datagram that carries the
   first output it caused (exchange: first OE response; trader: the order). 0 when not applicable.
-- **Trader specifics:** a received datagram's messages are released to the core only after its
-  frame FCS is checked (hold until frame end; a 1-message `'Q'` datagram costs ~2 beats). Tick-to-trade
+- **FCS hold (exchange and trader):** a received datagram's messages are released to the core only
+  after its frame FCS is checked, since a core cannot undo a message from a bad frame (the receive
+  buffer holds at least two maximum datagrams).
+- **Trader specifics:** messages are released to the core only after the frame FCS is checked (hold until frame end; a 1-message `'Q'` datagram costs ~2 beats). Tick-to-trade
   = from the cycle the first beat of the MD frame leaves the RX MAC (after the clock-domain crossing)
   to the cycle the first beat of the OE frame enters the TX MAC; MAC and PCS are excluded.
 
 ### Received market data (trader, `oec md`)
-Accept only UDP to 9100 with `magic` = MD and `version` = 2; drop anything else with a log record.
+On the MD port 9100, accept only `magic` = MD and `version` = 2; drop anything else arriving on 9100
+with a log record. (OE responses arrive on the receiver's own OE source port: 9200 on the trader,
+9000 + user on `oec`, and are validated as OE.)
 Track `epoch` (a change: all tops unknown, expect `seq` 1) and `seq` (gap: tops unknown, log 0x30).
 `SNAPSHOT` datagrams don't advance `seq`; their `'Q'`s refresh the tops.
 
