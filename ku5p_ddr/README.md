@@ -64,6 +64,11 @@ DDR4 model from the MIG example design. Run it natively on the build VM. Vivado 
 `sim/mig/example_tb.sv` and writes the xsim scripts. xsim then runs in Docker pinned to the same node. Prints PASS or FAIL.
 Result 2026-11-29 (2024.2, 833 ps): PASS, calibration done, memtest modes 0-2 with 0 errors, 16 us
 simulated, 160 s wall (about 110 s of it is IP and example-project generation).
+A watchdog in `example_tb.sv` ends a hung run at 200 us sim time with TEST FAILED (timeout); `MIG_SIM_TIMEOUT`
+(default 1800 s) bounds the xsim step in wall time. PASS needs exit 0, TEST PASSED, no TEST FAILED and no
+`ERROR`/`FATAL`/`Error`/`Fatal` line; the node argument must be 0 or 1 (else exit 2). Checked 2026-11-29: a forced
+hang (TB waiting on a calibration value that never comes) gives FAIL, exit 1, after 260 s, and `MIG_SIM_TIMEOUT=90`
+gives FAIL, exit 1, with the container killed.
 
 ## Status (2026-11-21)
 - Latest build, in 2024.2 with the die temperature register (0xC74): timing met, WNS +0.221 ns,

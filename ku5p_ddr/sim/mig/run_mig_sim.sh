@@ -6,7 +6,11 @@
 set -e
 cd "$(dirname "$0")"
 N=${1:-0}; TCK=${2:-833}
-CPUS=$([ "$N" = 1 ] && echo 14-27 || echo 0-13)
+case "$N" in
+  0) CPUS=0-13 ;;
+  1) CPUS=14-27 ;;
+  *) echo "usage: $0 [numa node 0|1] [DDR_PERIOD_PS]  (got node '$N')" >&2; exit 2 ;;
+esac
 V=/opt/Xilinx/Vivado/2024.2
 numactl --cpunodebind=$N --membind=$N $V/bin/vivado -mode batch -nojournal -nolog -source run_mig_sim.tcl \
   -tclargs $TCK > setup.out 2>&1 || { tail -30 setup.out; echo FAIL; exit 1; }
@@ -24,7 +28,9 @@ rc=0; timeout ${MIG_SIM_TIMEOUT:-1800} docker run --rm --name $C --cpuset-cpus=$
   > sim.out 2>&1 || rc=$?
 [ $rc -eq 124 ] && { docker kill $C > /dev/null 2>&1 || true; echo "wall-clock timeout (${MIG_SIM_TIMEOUT:-1800} s)" >> sim.out; }
 grep "MT \|TEST \|ERROR\|timeout" sim.out || tail -30 sim.out
-if [ $rc -eq 0 ] && grep -q "TEST PASSED" sim.out && ! grep -q "TEST FAILED" sim.out; then
+# PASS needs: exit 0, the TB's TEST PASSED line, no TEST FAILED and no simulator/model error line
+if [ $rc -eq 0 ] && grep -q "TEST PASSED" sim.out && ! grep -q "TEST FAILED" sim.out \
+   && ! grep -Eq "^(ERROR|FATAL|Fatal|Error)" sim.out; then
   echo PASS
 else
   echo "FAIL (rc $rc)"; exit 1
