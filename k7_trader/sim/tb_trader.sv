@@ -122,10 +122,10 @@ module tb_trader;
     endfunction
 
     function automatic bq_t hdr(input [15:0] magic, input int count, input [31:0] seq, input [7:0] epoch,
-                                input [7:0] flags, input [7:0] ver = 2);
+                                input [7:0] flags, input [7:0] ver = 2, input [47:0] ts = 48'h1122_3344_5566);
         bq_t h;
         putle(h, magic, 2); h.push_back(count); h.push_back(ver); putle(h, seq, 4);
-        h.push_back(epoch); h.push_back(flags); putle(h, 64'h0000_1122_3344_5566, 6);
+        h.push_back(epoch); h.push_back(flags); putle(h, ts, 6);
         return h;
     endfunction
 
@@ -288,9 +288,11 @@ module tb_trader;
             foreach (j[i]) pl.push_back(j[i]);
             send(udp_frame(16'd9000, 16'd9200, pl));
             #2000;
-            pl = hdr(16'h454F, 1, 32'd1, 1, 0);
+            pl = hdr(16'h454F, 1, 32'd1, 1, 0, 2, 48'h99);
             foreach (j[i]) pl.push_back(j[i]);
-            send(udp_frame(16'd9000, 16'd9200, pl));     // 4999 behind: restart, delivered
+            send(udp_frame(16'd9000, 16'd9200, pl));     // seq 1, 4999 behind, new ts48: restart, delivered
+            #2000;
+            send(udp_frame(16'd9000, 16'd9200, pl));     // the same seq-1 datagram again: duplicate, dropped
         end
         #2000;
         // 5. position 10, max 50: buy min(30, 10, 40) = 10
@@ -358,7 +360,7 @@ module tb_trader;
         rd(12'hEC8, v);  if (v != 4) fail($sformatf("OE_DGRAMS %0d", v));
         rd(12'hEE8, v);  if (v != 3) fail($sformatf("REJECTS %0d", v));
         rd(12'hED0, v);  if (v != n_orders) fail($sformatf("ORDERS %0d", v));
-        rd(12'hED8, v);  if (v != 5) fail($sformatf("RX_DROPS %0d", v));
+        rd(12'hED8, v);  if (v != 6) fail($sformatf("RX_DROPS %0d", v));
         rd(12'hEDC, v);  if (v != 1) fail($sformatf("SEQ_GAPS %0d", v));   // seq 7
         rd(12'hEE0, v);  if (v != 2) fail($sformatf("EPOCH_CHANGES %0d", v));
         rd(12'hEE4, v);  if (v != 1) fail($sformatf("FILLS %0d", v));
@@ -456,6 +458,24 @@ module tb_trader;
                 if (lost_rec == 0) fail("no 0x30/0x0120 write-lost record");
             end
             wr(12'hE10, 0);
+            #20000;
+            // KILL release is ordered: KILL=1, a backlog of an fv change, KILL=0. While the fv
+            // write is still queued, a 'Q' that fires on the old fv must not send an order.
+            wr(par(0, 3), 50);  #5000;          // room to buy again (pos 10)
+            rxq = {};
+            wr(12'hE10, 1);  #2000;
+            force shell.w_pop = 1'b0;
+            wr(par(0, 0), 10092);               // new fv: no edge on ask 10094 / bid 10090
+            wr(12'hE10, 0);
+            #2000;
+            if (shell.p_kill !== 1'b1) fail("KILL released ahead of a queued write");
+            begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(4, 2, m)); end
+            expect_none("KILL release overtaking a queued fv write");
+            release shell.w_pop;
+            #5000;
+            if (shell.p_kill !== 1'b0) fail("KILL not released after the queue drained");
+            begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(5, 2, m)); end
+            expect_none("new fv applied before the release");
         end
 
         if (errors == 0) $display("TEST PASSED");

@@ -220,13 +220,16 @@ module tr_shell #(
     wire [31:0] wv = w_d[31:0];
     wire [6:0]  wo = wa - 7'h10;           // parameter word: symbol wo[4:3], field wo[2:0]
 
-    // KILL is never lost: the clk side follows the uclk register's level (2-flop sync), whatever
-    // happens to the write FIFO, and sends the core a param beat (id 16) on each change.
+    // KILL: engaging is immediate and never lost, releasing is in order. p_kill = level | fifo:
+    // the level (2-flop sync of the uclk register) engages it within 2 cycles, ahead of queued
+    // writes, whatever happens to the write FIFO; kill_fifo is set / cleared by the KILL writes as
+    // they are applied in order, so a release takes effect (and its id-16 beat reaches the core)
+    // only after every write queued before it. A lost KILL=0 leaves the kill engaged (fail safe).
     // A write that finds the FIFO full is counted (WR_LOST, STATUS[1] sticky) and logged here as
     // 0x30 code 0x0120 (peer_ip = offset, aux = value of the last one lost, msg word 0 = total).
     reg  [31:0] u_kill = 32'd0;
     (* ASYNC_REG = "TRUE" *) reg [1:0] kill_s = 2'b00;
-    reg         kill_pend = 1'b0;
+    reg         kill_pend = 1'b0, kill_fifo = 1'b0;
     reg  [31:0] u_lost = 32'd0;
     reg  [6:0]  u_lost_a = 7'd0;
     reg  [31:0] u_lost_v = 32'd0;
@@ -249,7 +252,7 @@ module tr_shell #(
     reg        m_push = 1'b0;
     reg [512:0] m_rec = 513'd0;
     assign     w_pop = w_v & lp_room[5] & ~kill_drop & ~clr_busy & pf_room;
-    wire       pf_push_w = w_pop & ((wa >= 7'h05 && wa <= 7'h06) || wa == 7'h0F || (wa >= 7'h10 && wa < 7'h30));
+    wire       pf_push_w = w_pop & ((wa >= 7'h04 && wa <= 7'h06) || wa == 7'h0F || (wa >= 7'h10 && wa < 7'h30));
     wire [31:0] log_drops, log_seq;
     always @(posedge clk) begin
         pf_push <= 1'b0;  t2t_clear <= 1'b0;  clr_v <= 1'b0;
@@ -274,7 +277,10 @@ module tr_shell #(
             case (wa)
                 7'h03: p_kind_en <= wv[8:0];
                 7'h0F: begin p_ack_to <= wv;  pf_push <= 1'b1;  pf_d <= {8'd19, 8'd0, wv}; end
-                7'h04: ;                   // applied from the level (kill_s), logged here
+                7'h04: begin               // in order: release only here, and its beat here
+                    kill_fifo <= wv[0];  p_kill <= kill_s[1] | wv[0];
+                    pf_push <= 1'b1;  pf_d <= {8'd16, 8'd0, 31'd0, kill_s[1] | wv[0]};
+                end
                 7'h05: begin p_user <= wv[15:0];  pf_push <= 1'b1;  pf_d <= {8'd17, 8'd0, wv}; end
                 7'h06: begin p_rate <= wv;  pf_push <= 1'b1;  pf_d <= {8'd18, 8'd0, wv}; end
                 7'h07: p_exmac[31:0] <= wv;
@@ -320,14 +326,14 @@ module tr_shell #(
         if (ev_epoch) n_epoch <= n_epoch + 1'b1;
         // KILL level and its param beat (lower priority than a write's beat)
         kill_s <= {kill_s[0], u_kill[0]};
-        if (kill_s[1] != p_kill) begin p_kill <= kill_s[1];  kill_pend <= 1'b1; end
+        if (kill_s[1] & ~p_kill) begin p_kill <= 1'b1;  kill_pend <= 1'b1; end   // engage now
         else if (kill_pend && !pf_push_w && pf_room) begin
             kill_pend <= 1'b0;  pf_push <= 1'b1;  pf_d <= {8'd16, 8'd0, 31'd0, p_kill};
         end
         lost_s <= {lost_s[1:0], u_lost_t};
         if (lost_s[2] != lost_s[1]) lost_pend <= 1'b1;
         if (rst) begin
-            p_en <= 4'd0;  p_kill <= 1'b0;  kill_pend <= 1'b0;  p_kind_en <= 9'h1FF;  st_pend <= 1'b0;  st_cnt <= 32'd0;
+            p_en <= 4'd0;  p_kill <= 1'b0;  kill_pend <= 1'b0;  kill_fifo <= 1'b0;  p_kind_en <= 9'h1FF;  st_pend <= 1'b0;  st_cnt <= 32'd0;
         end
     end
 

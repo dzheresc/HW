@@ -136,9 +136,13 @@ module tr_rx #(
     wire [31:0] o_diff  = c_seq - o_exp;
     // behind by 1..1024: duplicate / replay, dropped; further behind: the exchange restarted on
     // the same epoch value, resync and deliver; ahead: gap, delivered
-    // (seq 1 while behind is always a restart, also within the first 1024 messages)
-    wire        o_dup   = ~cm_md & o_diff[31] & (o_diff >= 32'hFFFF_FC00) & (c_seq != 32'd1);
-    wire        o_rst   = ~cm_md & o_diff[31] & ((o_diff < 32'hFFFF_FC00) | (c_seq == 32'd1));
+    // seq 1 while behind: a duplicate if its ts48 equals that of the session's last seq-1
+    // datagram, else a restart (also within the first 1024 messages)
+    reg  [47:0] oe_ts1 = 48'd0;
+    wire        o_s1    = c_seq == 32'd1;
+    wire        o_s1dup = o_s1 & (cm_hdr[127:80] == oe_ts1);
+    wire        o_dup   = ~cm_md & o_diff[31] & (o_s1 ? o_s1dup : (o_diff >= 32'hFFFF_FC00));
+    wire        o_rst   = ~cm_md & o_diff[31] & ~o_dup;
     wire        o_gap   = ~cm_md & ~o_diff[31] & (o_diff != 32'd0);
 
     always @(posedge clk) begin
@@ -254,6 +258,7 @@ module tr_rx #(
         end else if (cm) begin
             if (~cm_md) begin
                 have_oe <= 1'b1;  oe_ep <= c_ep;  oe_exp <= c_seq + cm_n;
+                if (o_s1) oe_ts1 <= cm_hdr[127:80];
                 if (o_gap | o_rst) begin
                     lg_push <= 1'b1;
                     lg_rec  <= lrec(now_ns, K_ERROR, o_rst ? E_OE_RESTART : E_OE_GAP, id_in, c_seq, o_exp[15:0],

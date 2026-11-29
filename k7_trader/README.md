@@ -52,7 +52,8 @@ advance seq. The datagram's first message carries the gap / epoch flags; the cor
 all tops as unknown. OE responses: the header seq is the session's message count of its first
 message, and an epoch change (or the first response) expects 1. A datagram 1..1024 behind the
 expected seq is a duplicate or replay: dropped before the core sees it (0x30 code 0x0119), so a
-fill is never counted twice. Further behind, or seq 1 while behind, means the exchange restarted on the same epoch value:
+fill is never counted twice. Seq 1 while behind is a duplicate if its header ts48 equals that of
+the session's last seq-1 datagram. Otherwise it, or a datagram more than 1024 behind, means the exchange restarted on the same epoch value:
 logged (0x011F), the expected seq resyncs to it, and it is delivered. Ahead is a gap (0x011A),
 delivered.
 
@@ -89,7 +90,9 @@ kill switch" itself.
 
 The stub implements the rule in `architecture.md` with `clip` and `max_pos`, keeps the position
 and realised edge from `'E'` responses, and treats tops as unknown after a gap or epoch change. It does not
-implement the rate limit, the one-outstanding-order limit or the ack timeout; the HLS core does. The stub
+implement the rate limit, the one-outstanding-order limit or the ack timeout; the HLS core does,
+and follows the model there (e.g. a rate-limit decision carries the side, like fired and
+position limit). The stub
 handles one message at a time, with at least 5 cycles per message (3 of them pipeline for timing).
 
 ## Logging
@@ -97,7 +100,10 @@ handles one message at a time, with at least 5 cycles per message (3 of them pip
 Records follow `protocol.md` "Logging", with component 2 and port 0. Input message copies
 (0x04 MD in, 0x01 OE in) are taken when the core accepts the message. A datagram's header
 record (0x05 code 1) immediately precedes the record of its first message. Records of a kind
-disabled in LOG_CTRL are not generated and take no log seq (register writes always are). Order copies
+disabled in LOG_CTRL are not generated and take no log seq (register writes always are). A shell
+record that finds its source queue full is counted in LOG_DROPS but takes no log seq, so it
+leaves no gap (the exception to "drops leave a gap"); a nonzero LOG_DROPS marks the drain as
+inexact. Order copies
 (0x02, `aux` = tick-to-trade cycles) are taken at the first TX beat, followed by the output
 header record (0x05 code 2).
 
@@ -112,7 +118,7 @@ header record (0x05 code 2).
 | 0x30 | 0x0119 | shell | OE response duplicate / replay (seq behind), dropped | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = expected |
 | 0x30 | 0x011A | shell | OE response seq gap (ahead), delivered | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = messages missing |
 | 0x30 | 0x011F | shell | OE response seq restart (more than 1024 behind), resynced and delivered | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = expected |
-| 0x30 | 0x0120 | shell | register write lost (write queue full) | `peer_ip` = BAR0 offset, `aux` = value of the last one lost, `msg` word 0 = WR_LOST total |
+| 0x30 | 0x0120 | shell | register write lost (write queue full) | `peer_ip` / `aux` = offset / value of a recent lost write (several losses in quick succession give one record), `msg` word 0 = a recent WR_LOST total (the register is exact) |
 | 0x30 | 0x011E | shell | order dropped by the kill gate | `aux` = `aux` of the order, `msg` = the order |
 | 0x40 | 1 | shell | stats every 100 ms (layout as trsim) | `peer_ip` = OE datagrams in, `peer_port` = RX drops, `aux` = order datagrams out; `msg` u32 0..7 = orders, fills, filled qty, rejects, MD gaps, epoch changes, timeouts (from the core), MD datagrams |
 | 0x40 | 2 | shell | right after code 1 | `peer_ip` = late responses, `aux` = unmatched (both from the core); `msg` u32 0..7 = evaluations per decision code 1..8 (all of them, logged or not) |
@@ -124,9 +130,13 @@ port B 0x240). Reads are answered by the shell's own registers, so a hung core n
 PIO read. Counters are snapshots taken every 26 µs; LOG_COUNT, LOG_DATA, LOG_SEQ and
 LOG_DROPS are live. RW registers read back the value the protocol side has **applied**, at most
 about 0.2 µs after it was applied, so a lost write never reads back as written. Values read back
-raw: the core clamps clip to 2^20 − 1 and max_pos to 2^31 − 1 in its own copy. KILL is never
-lost: the protocol side follows the KILL register's level directly, even when the write queue is
-full. Every write in this range is logged as
+raw: the core clamps clip to 2^20 − 1 and max_pos to 2^31 − 1 in its own copy. Until a posted
+write has crossed the write queue and been applied, a read returns the previous value (about
+0.2 µs, more with a backlog): to verify a write, poll until it matches, or check WR_LOST.
+KILL engages at once and is never lost: KILL = 1 takes effect from the register's level within
+2 cycles, ahead of queued writes and even when the write queue is full. A release (KILL = 0)
+takes effect in order, only after every write queued before it has been applied, and its param
+beat reaches the core after theirs. If a KILL = 0 write is lost, the kill stays engaged. Every write in this range is logged as
 kind 0x20 code 0x0100, but only for RW / W registers: writes to RO or reserved offsets are
 ignored and not logged, nor are writes to the k7_link registers below 0xE00 (flash, REBOOT).
 LOG_DATA takes 32-bit reads only.
