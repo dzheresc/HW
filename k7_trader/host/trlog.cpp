@@ -2,7 +2,7 @@
 // Build (on the build VM): see Makefile.  Run on oldgamer as root: trlog -o tr.log [--decode] [--follow]
 #include "fpgalog.h"
 
-// k7_trader identity (R3's K7 shell, k7_trader/README.md): VERSION 0x0011xxxx, MAGIC "TRDR".
+// k7_trader identity (R3's K7 shell, k7_trader/README.md on tx-k7-shell 58ed5f2): VERSION 0x0011xxxx, MAGIC "TRDR".
 constexpr uint16_t kTraderVerMajor = 0x0011;
 constexpr uint32_t kTraderMagic = 0x54524452;  // "TRDR"
 
@@ -51,28 +51,45 @@ static std::string trader_describe(const tp::LogRecord& r) {
     std::snprintf(b, sizeof b, "eval sym %u %s qty %u", r.peer_ip, d[r.code], r.aux);
     return b;
   }
-  if (r.kind == tp::kLogError && r.code >= 1 && r.code <= 9) {
-    static const char* d[] = {nullptr, "bad-fcs", "ip-fragment", "bad-magic", "bad-version", "count>40",
-                              "bad-length", "buffer-full", "md-seq-gap", "kill-gate-drop"};
-    if (r.code == 8) std::snprintf(b, sizeof b, "md-seq-gap expected %u got %u", r.peer_ip, r.aux);
-    else if (r.code == 9) std::snprintf(b, sizeof b, "kill-gate-drop aux %u", r.aux);
-    else
-      std::snprintf(b, sizeof b, "drop %s from %s:%u udp-len %u", d[r.code], fpgalog::ip_str(r.peer_ip).c_str(),
-                    r.peer_port, r.aux);
-    return b;
+  if (r.kind == tp::kLogError) {
+    switch (r.code) {
+      case 0x0110: case 0x0111: case 0x0112: case 0x0113: case 0x011B: case 0x011C: case 0x011D: {
+        const char* d = r.code == 0x0110 ? "bad-magic" : r.code == 0x0111 ? "bad-version" : r.code == 0x0112 ? "bad-length"
+                      : r.code == 0x0113 ? "count>40" : r.code == 0x011B ? "bad-fcs" : r.code == 0x011C ? "ip-fragment"
+                      : "buffer-full";
+        std::snprintf(b, sizeof b, "drop %s from %s:%u udp-len %u", d, fpgalog::ip_str(r.peer_ip).c_str(), r.peer_port,
+                      r.aux);
+        return b;
+      }
+      case 0x0118:
+        std::snprintf(b, sizeof b, "md-seq-gap got %u expected(lo16) %u lost %u", r.peer_ip, r.peer_port, r.aux);
+        return b;
+      case 0x0119:
+        std::snprintf(b, sizeof b, "oe-duplicate-dropped got %u expected %u", r.peer_ip, r.aux);
+        return b;
+      case 0x011A:
+        std::snprintf(b, sizeof b, "oe-seq-gap got %u expected(lo16) %u missing %u", r.peer_ip, r.peer_port, r.aux);
+        return b;
+      case 0x011F:
+        std::snprintf(b, sizeof b, "oe-seq-restart got %u expected %u (resynced)", r.peer_ip, r.aux);
+        return b;
+      case 0x011E:
+        std::snprintf(b, sizeof b, "kill-gate-drop aux %u", r.aux);
+        return b;
+    }
   }
   if (r.kind == tp::kLogStats && r.code == 1) {
     std::snprintf(b, sizeof b,
-                  "stats fills %u rejects %u | md-dgrams %u md-msgs %u oe-dgrams %u oe-msgs %u orders %u rx-drops %u "
-                  "seq-gaps %u log-drops %u",
-                  r.peer_ip, r.aux, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+                  "stats oe-dgrams-in %u rx-drops %u order-dgrams-out %u | orders %u fills %u filled-qty %u rejects %u "
+                  "md-gaps %u epoch-changes %u timeouts %u md-dgrams %u",
+                  r.peer_ip, r.peer_port, r.aux, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
     return b;
   }
   if (r.kind == tp::kLogStats && r.code == 2) {
     std::snprintf(b, sizeof b,
-                  "evals fired %u edge-not-met %u position-limit %u rate-limit %u order-outstanding %u kill %u "
-                  "disabled %u top-unknown %u",
-                  w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+                  "evals late %u unmatched %u | fired %u edge-not-met %u position-limit %u rate-limit %u "
+                  "order-outstanding %u kill %u disabled %u top-unknown %u",
+                  r.peer_ip, r.aux, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
     return b;
   }
   return "";
@@ -89,11 +106,15 @@ static void trader_stats(fpgalog::Bar& b) {
               b.rd(0xE2C), (b.rd(0xE2C) & 1) ? "up" : "down", b.rd(0xE10) & 1, b.rd(0xE14) & 0xFFFF, b.rd(0xE18),
               b.rd(fpgalog::R_LOG_SEQ), b.rd(fpgalog::R_LOG_DROPS));
   for (auto& r : cnt) std::printf("%-13s %u\n", r.name, b.rd(r.off));
-  std::printf("sym        fv   edge   clip max_pos enable\n");
+  // Per symbol: parameters (E40 + 0x20 s), position POS (F80 + 4 s, s32), realised edge EDGE_BUY /
+  // EDGE_SELL (F90 / FB0 + 8 s, s64 lo then hi).
+  auto s64 = [&](uint32_t off) { return int64_t((uint64_t(b.rd(off + 4)) << 32) | b.rd(off)); };
+  std::printf("sym        fv   edge   clip max_pos enable        pos       edge_buy      edge_sell\n");
   for (uint32_t s = 0; s < 4; s++) {
     uint32_t base = 0xE40 + 0x20 * s;
-    std::printf("%3u %9u %6u %6u %7u %6u\n", s, b.rd(base), b.rd(base + 4), b.rd(base + 8), b.rd(base + 0xC),
-                b.rd(base + 0x10) & 1);
+    std::printf("%3u %9u %6u %6u %7u %6u %10d %14lld %14lld\n", s, b.rd(base), b.rd(base + 4), b.rd(base + 8),
+                b.rd(base + 0xC), b.rd(base + 0x10) & 1, int32_t(b.rd(0xF80 + 4 * s)), (long long)s64(0xF90 + 8 * s),
+                (long long)s64(0xFB0 + 8 * s));
   }
   uint32_t n = b.rd(0xEF8), mn = b.rd(0xEF0), mx = b.rd(0xEF4);
   uint64_t sum = (uint64_t(b.rd(0xE30)) << 32) | b.rd(0xEFC);
@@ -105,10 +126,10 @@ static void trader_stats(fpgalog::Bar& b) {
   std::printf("T2T cycles    count %u min %u max %u mean %.2f  (ns: min %.1f max %.1f mean %.1f)\n", n, mn, mx,
               double(sum) / n, mn * 6.4, mx * 6.4, double(sum) / n * 6.4);
   std::printf("T2T histogram (4-cycle bins, non-zero):");
-  for (uint32_t i = 0; i < 64; i++) {
+  for (uint32_t i = 0; i < 32; i++) {  // T2T_HIST: 32 bins at F00..F7C, bin 31 = >= 124 cycles
     uint32_t c = b.rd(0xF00 + 4 * i);
     if (c) {
-      if (i == 63) std::printf(" >=252:%u", c);
+      if (i == 31) std::printf(" >=124:%u", c);
       else std::printf(" %u-%u:%u", 4 * i, 4 * i + 3, c);
     }
   }
