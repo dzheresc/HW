@@ -1,0 +1,198 @@
+# strategy (HLS): design note
+
+Status (2026-11-29): v0 implemented against the final model (main, PR #30) and R3's final shell
+interface (tx-k7-shell 58ed5f2).
+- C-sim and co-sim are bit-exact against `tr::Strategy`.
+- `'Q'` in → order out takes about 7 cycles.
+- csynth meets 6.2 ns (est.).
+
+The design note below predates the interface decisions. The "v0 as built" section at the end is
+authoritative.
+
+This is the k7_trader fair-value strategy core, in Vitis HLS 2024.2 C++ and free-running
+(`ap_ctrl_none`).
+- Part: **xc7k325t-ffg676-2**, the part k7_link's build.tcl uses.
+- Clock: **6.2 ns**, the K7 core clock, a gated 161.13 MHz.
+- Rules: `../../../ku5p_exchange/doc/architecture.md` "Strategy core: interface and exact rules".
+- Golden model: `../../model` (`tr::Strategy`, verif), compared bit for bit.
+
+## Interface
+
+| port | dir | type | content |
+|---|---|---|---|
+| `in` | in | `hls::stream<ap_uint<400>>` | `[255:0]` msg, `[383:256]` tag `{rx_ts_cycles[63:0], peer_ip, peer_port, dgram_id}`, `[399:384]` flags (`[0]` MD, `[1]` first, `[2]` last, `[3]` gap, `[4]` epoch change, `[5]` snapshot, `[15:8]` epoch) |
+| `prm` | in | `hls::stream<ap_uint<64>>` | parameter write `{value[31:0], sym[15:0], id[7:0]}`, one beat per BAR0 write (**see the proposal below**) |
+| `orders` | out | `hls::stream<ap_uint<288>>` | `[255:0]` IOC `'O'` message, `[287:256]` aux = t2t start (low 32 bits of the triggering input's `rx_ts_cycles`, 0 for a parameter write) |
+| `log` | out | `hls::stream<ap_uint<512>>` | 64-byte record with kind, code, byte 11 and words set. `ts`, `component`, `log_seq` and `dgram_id` are 0, for the shell to fill |
+| `now_ns` | in (ap_none) | 64 | trader clock in ns, sampled once per event |
+
+**Proposal: parameter writes as a stream, not a pulse.** The core is not II=1 for every event (a
+global write evaluates 4 symbols). A one-cycle `param_wr` pulse sampled by `ap_none` could
+therefore be missed while the core is busy. A 1-deep stream (`prm`) is the same 6 wires plus a
+valid/ready pair, and the shell turns each BAR0 write into one beat. The read-only register file
+stays in the shell for BAR0 reads.
+- The core keeps its own, clamped copy of each value. That copy is what the model uses: `clip`
+  clamped to 2^20-1, `max_pos` to 2^31-1, the timed-out latch.
+- If `prm` and `in` both have data, the parameter goes first. The two sources have no defined
+  order in hardware anyway.
+
+## State (all registers / LUTRAM; the K7 has no URAM and the state is tiny)
+
+| per symbol (×4) | bits |
+|---|---|
+| params: fv 32, edge 32, clip 20, max_pos 31, enable 1 | 116 |
+| last top: flags 2, bid px/qty, ask px/qty (4 × 32), known 1 | 131 |
+| position (int64), timed-out latch | 65 |
+| outstanding: active, token 32, side 1, fv 32, filled 32, sent_ns 64 | 162 |
+| late (last timed-out order): active, token, side, fv, filled | 98 |
+
+Global state:
+- `kill`, `user` 16, `rate` 32, and `ack_ns` = ack_timeout_us × 1000 (computed at the write, so
+  the per-event check is a subtract and compare);
+- the rate window index, the count within the window, and `next_token` 32.
+
+That is about 2.3k FF in total. The realised edge per side is not in the core interface, so v0
+leaves it out; it can come back as ap_none outputs if R3's shell wants the registers.
+
+## Processing (one event per call)
+
+1. **Timeouts:** 4 parallel `now - sent > ack_ns` checks (skipped if ack_ns = 0). In symbol order,
+   each hit logs 0x30/3, moves the order to `late`, and sets the latch.
+2. **Event:**
+   - parameter: clamp, store, log 0x20/1, then evaluate (one symbol, or 0..3);
+   - MD: gap/epoch → all tops unknown + 0x20/2; a `'Q'` for a symbol below NSYM → store the top and
+     evaluate;
+   - OE: match by (symbol, token) against `late`, then the outstanding order. `'E'` moves the
+     position (0x20/3) and a final response ends the order (0x20/4); otherwise 0x30/1 or 0x30/4.
+3. **Evaluate:** the checks run in parallel, and a priority encoder picks the first failing one:
+   top unknown, kill, disabled, outstanding, edge, position (`q ≤ 0`), rate, fired.
+   - Edge uses 34-bit signed `fv ± edge`, buy first.
+   - `q = min(touch, clip, max_pos ∓ pos)` in 65-bit signed.
+   - Rate: `w = floor(now / 1e6)`, computed from `now_ns` at event start by an exact reciprocal
+     multiply (`(now >> 6) × ceil(2^72 / 15625) >> 72`, 58×59 bits, about 12 DSP48, 3-4 pipeline
+     stages). It runs in parallel with decode, so it adds no latency to the `'Q'` path. A
+     **simpler option** for the shell: pass `now_ms` = floor(now_ns / 1e6) next to `now_ns`. An RTL
+     counter makes that trivially and bit-exactly, and saves the DSPs.
+   - Fired: one 0x10/1 record and the order beat. Every other outcome writes one 0x10 record.
+
+## Expected latency and throughput
+
+- **`'Q'` in → order out: about 6-8 cycles** (≈ 37-50 ns at 6.2 ns). That covers the stream read,
+  decode, the timeout compares, the edge/min/room logic over 2 stages, rate, and the order write.
+  It is single digit.
+- **Throughput: about 6-8 cycles per message in v0** (one event at a time). Inputs arrive at most
+  one 32-byte message per **4 beats** (64-bit AXIS), so 4 cycles per message is the line-rate
+  bound. Strict II = 1 is not needed.
+  - Most MD messages are L3 `'A'`/`'E'`/`'X'`, which the core just ignores. That path is about 3
+    cycles, so the shell's input FIFO keeps up, and v0 is fine for a 1-`'Q'` datagram.
+  - If cosim shows the Q path above 4 cycles per message, v1 pipelines the event path to II = 4.
+    Only the per-symbol state feeds back across events.
+- A global parameter write takes about 4 × 2 cycles more (4 evaluations, each with a log record).
+
+## Resources (estimate, xc7k325t: 203k LUT, 407k FF, 445 BRAM36, 840 DSP)
+
+- LUT 3-5k, FF 3k, BRAM 0, DSP about 12 (the rate divider; 0 with `now_ms`).
+- The timing risk at 6.2 ns is the edge/min/room chain (34-bit compares, 65-bit adds). It gets
+  split over 2 stages.
+
+## Verification plan (same pattern as match_engine)
+
+- The TB drives a random stream:
+  - `'Q'`s, both sequenced and snapshot, and L3 noise;
+  - gaps and epochs;
+  - parameter writes, including bad ids/symbols and the clamp edges;
+  - exchange responses to the core's own orders: A/E/C/J with random delays, timeouts, late
+    responses and unmatched responses.
+- Each event goes to the DUT and to `tr::Strategy` (copies off), with ts/component zeroed in the
+  model's records. Orders + aux and log words are compared bit for bit.
+- Mutation checks and a `run.sh regress` (seeds + co-sim), and the TB reports the cycles from `'Q'`
+  to order in co-sim.
+
+## v0 as built
+
+Files:
+- `st_types.h`: stream words and codes.
+- `strategy.cpp`: the core.
+- `tb/tb_strategy.cpp`: random events, comparison, the TB exchange.
+- `tb/model_adapter.h`: `tr::Strategy` producing the core's exact words.
+- `tb/golden_model.cpp`: compiles the model's `strategy.cpp` under another name.
+- `hls_config.cfg`, `hls_config_cosim.cfg`, `run.sh` (`./run.sh regress`).
+
+Interface, as R3's shell expects it (`k7_trader/README.md` "Strategy core interface"):
+
+| port | HLS | content |
+|---|---|---|
+| `in` | axis 400 | msg, tag `{rx_ts_cycles, peer_ip, peer_port, dgram_id}`, flags |
+| `prm` | axis 48 | `[7:0]` id, `[15:8]` sym, `[47:16]` raw value (the core clamps). The shell's FIFO is 8 deep. A parameter write goes before a waiting input |
+| `orders` | axis 289 | `'O'` message, `[287:256]` aux, `[288]` auxv (1 when a market input fired it) |
+| `log` | axis 512 | record with ts, component and log_seq left 0 |
+| `ev` | **ap_fifo** 4 | one beat per evaluation. The shell's `ev_v` is `ev_write` and `ev_code` is `ev_din`; tie `ev_full_n` high |
+| `now_ns`, `now_ms` | ap_none 64 | levels, latched once per event. `now_ms` is the shell's exact counter, so no divider is needed |
+| `pos_o` / `eb_o` / `es_o` | ap_none 128 / 256 / 256 | position (s32 per symbol) and realised edge of buys / sells (s64 per symbol) |
+| `n_timeouts` / `n_late` / `n_unmatched` | ap_none 32 | the model's `Stats::timeouts` / `late` / `unmatched` (an unmatched `'E'`, 0x30/5, is not counted in `n_unmatched`) |
+
+Rules follow the model on main:
+- now_ns and now_ms are latched per event.
+- The strict timeout is checked before the input is applied.
+- Every `'E'` moves the position. An unmatched `'E'` uses its own side and the current fv; a side
+  other than B/S moves nothing.
+- 0x10 records are deduplicated: written when the order fires or the reason changes for that
+  symbol. Every evaluation gives an `ev` beat.
+- Log fields: side in `peer_port` bits 15:8, byte 11 reserved.
+
+Assumptions:
+- `now_ns` never goes backwards, which is true for a free-running counter.
+- The shell drops duplicate or replayed OE response datagrams (per-session seq not ahead of the
+  last one seen) before the core sees them. So a duplicate cannot double-count fills, and the core
+  does not check this.
+
+Co-sim:
+- It needs `ap_ctrl_hs` (Vitis rejects co-sim of `ap_ctrl_none` with scalar ports).
+- It also needs a different event selection. The real core waits until `prm` or `in` has data
+  and takes `prm` first. The co-sim stream feeder never presents data to a core that polls
+  `empty()` before reading: it hung at transaction 0. So the co-sim build (`-DST_CTRL_HS`) gets a
+  `cosim_prm` argument that says which stream holds the call's event, and reads it blocking.
+- Everything after that choice is the same code. C-sim runs the real polling version.
+
+### Results (2026-11-29, agentic VM node 1, xc7k325t-ffg676-2, 6.2 ns)
+
+| step | result |
+|---|---|
+| `./run.sh regress` (429 s) | PASS |
+| C-sim, ST_N=300000, seeds 1, 2, 3 | bit-exact on orders + aux/auxv and the log words, plus ev counts per code, pos/edge outputs and the 3 counters after every event; now_ms checked equal to floor(now_ns/1e6) |
+| C-sim, seed 7, now starting at 2^60 | PASS |
+| Co-sim, ST_N=3000 (mixed) | PASS |
+| Co-sim, ST_QLAT=1 (every `'Q'` fires, each order canceled right away) | PASS. Per-transaction latency: **11 cycles per firing `'Q'` event**, 5 per `'C'` response, about 9-12 per parameter write (24 for a global write, which evaluates 4 symbols) |
+| C-synth | slack +0.03 ns (est., clock uncertainty 12 %), Fmax est. 184 MHz; 16.4k LUT (8 %), 19.1k FF (4 %), 4 DSP (the realised-edge multiply), 0 BRAM |
+
+Coverage, seed 1:
+- every decision code, deduplicated and counted;
+- every log code (0x20/1-4, 0x30/1-5);
+- about 4.5k orders, with responses: `'A'`, partial `'E'`s, `'C'`, `'J'`;
+- 5 % of orders never answered, so the timeout fires, and late answers arrive after it;
+- stray responses, including unmatched fills with B / S / other sides;
+- bad parameters and the clamp edges;
+- timeouts landing exactly on the `now - sent = ack` boundary and 1 ns after it.
+
+Mutation checks (each must fail; all six do):
+- rate `>=` → `>`;
+- timeout `>` → `>=`;
+- edge `<=` → `<`;
+- dedup off for one code;
+- unmatched-fill side check removed;
+- late fill using the current fv instead of the order's.
+
+**Latency.** The order beat is written about **7 cycles after the input is read** (≈ 43 ns). That
+comes from the HLS schedule of the `'Q'` path: input read → timeout compares → decode → 3 rule
+stages → order write. The rest of the 11-cycle event is the deduplicated 0x10 record and the
+status outputs, written after the order. The rule takes 3 stages, as R3 found it needs.
+
+**Throughput.** One event at a time:
+- 11 cycles per firing `'Q'`;
+- about 5 for ignored L3 messages and responses.
+
+A `'Q'`-only datagram therefore runs below one message per 4 beats while it fires. The shell's
+input FIFO absorbs this; pipelining across events is a v1 item if needed.
+
+**Resources** are higher than the note's estimate (3-5k LUT). The causes are the 4 unrolled
+evaluations of a global write and the 512-bit log record muxes. It is still 8 % of the K7.

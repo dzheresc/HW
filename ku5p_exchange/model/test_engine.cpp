@@ -171,7 +171,7 @@ static void test_refs_and_slots() {
   h.X(0, R(0));
   h.O(tp::kSell, 1, 1300, 1);  CHECK_EQ(h.ref(), R(0, 2));      // last released first
   h.O(tp::kSell, 1, 1300, 1);  CHECK_EQ(h.ref(), R(1, 2));
-  // one fill that empties both orders: the resting slot is released first, then the aggressor's (MODEL-CHOICE)
+  // one fill that empties both orders: the resting slot is released first, then the aggressor's (protocol.md)
   h.X(0, R(3));                                                  // free list: [3]
   h.O(tp::kBuy, 1, 1300, 1, tp::kIoc);  CHECK_EQ(h.ref(), R(3, 2));  // takes 3; frees resting 0, then 3
   h.O(tp::kBuy, 2, 1100, 1);  CHECK_EQ(h.ref(), R(3, 3));
@@ -543,6 +543,12 @@ static void test_ctrl() {
   CHECK(std::memcmp(rec().msg, c.raw, 32) == 0); CHECK_EQ(rec().component, tp::kCompExchange);
   ctrl(kCtrlHalt, 1, 0);
   CHECK(!h.me.halted(1)); CHECK_EQ(rec().peer_ip, 0u);
+  for (uint8_t b : {0x02, 0x80, 0xFF}) {                   // any nonzero halt byte means halted (protocol.md)
+    ctrl(kCtrlHalt, 1, b);
+    CHECK(h.me.halted(1)); CHECK_EQ(rec().peer_ip, 1u);
+  }
+  ctrl(kCtrlHalt, 1, 0);
+  CHECK(!h.me.halted(1)); CHECK_EQ(rec().peer_ip, 0u);
   ctrl(kCtrlHalt, 4, 1);                                   // symbol >= NSYM
   CHECK_EQ(rec().kind, tp::kLogError); CHECK_EQ(rec().code, kEvBadCtrl); CHECK_EQ(rec().peer_ip, uint32_t('H'));
   CHECK_EQ(rec().peer_port, 4);
@@ -553,6 +559,14 @@ static void test_ctrl() {
   CHECK_EQ(h.me.band_base(2), 3000u);
   CHECK_EQ(rec().kind, tp::kLogState); CHECK_EQ(rec().code, kEvBand); CHECK_EQ(rec().peer_ip, 3000u);
   CHECK_EQ(rec().peer_port, 2);
+  // the method wrappers take the same path: symbol >= NSYM never indexes a book
+  CHECK(!h.me.set_band(tp::kNumSymbols, 3000, h.now, h.out));
+  CHECK_EQ(h.out.log.size(), 1u); CHECK_EQ(h.out.log[0].kind, tp::kLogError); CHECK_EQ(h.out.log[0].code, kEvBandIgnored);
+  CHECK_EQ(h.out.log[0].peer_port, tp::kNumSymbols);
+  h.me.set_halt(0xFFFF, true, h.now, h.out);
+  CHECK_EQ(h.out.log.size(), 1u); CHECK_EQ(h.out.log[0].kind, tp::kLogError); CHECK_EQ(h.out.log[0].code, kEvBadCtrl);
+  CHECK_EQ(h.out.log[0].peer_port, 0xFFFF);
+  for (uint16_t s = 0; s < tp::kNumSymbols; s++) CHECK(!h.me.halted(s) || s == 1);
   ctrl(kCtrlBand, 7, 0, 3000);                             // symbol >= NSYM: ignored
   CHECK_EQ(rec().kind, tp::kLogError); CHECK_EQ(rec().code, kEvBandIgnored); CHECK_EQ(rec().peer_port, 7);
   h.O(tp::kSell, 2, 3100, 4);
@@ -565,12 +579,16 @@ static void test_ctrl() {
   CHECK_EQ(h.out.md[2].md_top.flags, tp::kTopAskValid);
   CHECK_EQ(h.out.md[2].md_top.ask_px, 3100u); CHECK_EQ(h.out.md[2].md_top.ask_qty, 4u);
   CHECK_EQ(h.out.md[0].md_top.flags, 0); CHECK_EQ(h.out.md[0].md_top.ts, h.now);
+  ctrl(kCtrlHalt, 3, 1);
   ctrl(kCtrlClear);
   CHECK(h.out.new_epoch); CHECK(!h.out.snapshot);
+  CHECK_EQ(h.me.band_base(2), 3000u);                      // CLEAR leaves band bases and halt states alone
+  CHECK(h.me.halted(3));
   CHECK_EQ(h.md_types(), std::string("XQ"));
   CHECK_EQ(h.out.log.back().kind, tp::kLogState); CHECK_EQ(h.out.log.back().code, kEvClear);
   CHECK_EQ(h.out.log.back().peer_ip, 1u); CHECK_EQ(h.out.log.back().aux, 1u); CHECK_EQ(h.out.log.back().port, 2);
   CHECK_EQ(h.out.log.back().msg[0], 'K');
+  ctrl(kCtrlHalt, 3, 0);
   // LogOptions off: only the engine's state / error events, as the HLS core's log_out
   h.me.log_opts.copies = false;
   h.me.log_opts.decisions = false;

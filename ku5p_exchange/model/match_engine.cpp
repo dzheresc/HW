@@ -1,5 +1,5 @@
 // match_engine.cpp - see match_engine.h. Rules: doc/protocol.md "Matching rules", "Validation order",
-// "Order refs, slots and match ids", "CLEAR". MODEL-CHOICE marks points the spec does not pin down yet.
+// "Order refs, slots and match ids", "CLEAR".
 #include "match_engine.h"
 
 #include <cstring>
@@ -266,8 +266,8 @@ void MatchEngine::enter(const tp::Enter& o, Tag tag, uint64_t now, Output& out) 
     emit_oe(rs.tag, as_msg(er), now, out);
     emit_oe(tag, as_msg(ea), now, out);
     emit_md(as_msg(me), now, out);
-    // MODEL-CHOICE: a resting order emptied by a fill releases its slot right away (in matching order); the
-    // aggressor's slot is released after matching. This fixes the LIFO free-list order.
+    // protocol.md "Order refs, slots and match ids": a resting order emptied by a fill releases its slot right
+    // away (in matching order); the aggressor's slot is released after matching.
     if (rs.qty == 0) {
       unlink(opp, lvl, rsi, !buy);
       release(rsi);
@@ -411,8 +411,8 @@ void MatchEngine::process_ctrl(const tp::Msg& in, uint8_t lane, uint64_t now, Ou
   switch (in.type) {
     case kCtrlClear: do_clear(in, now, out); break;
     case kCtrlBand: {
-      // Applied only while both books of the symbol are empty; otherwise ignored and logged (kind 0x30).
-      // MODEL-CHOICE: a base whose band would pass 2^32-1 is ignored the same way.
+      // Applied only while both books of the symbol are empty and base + 4095 <= 2^32-1; otherwise ignored
+      // and logged (kind 0x30).
       if (sym >= tp::kNumSymbols || sym_[sym].bid.count || sym_[sym].ask.count ||
           base > 0xFFFFFFFFu - (tp::kBandTicks - 1)) {
         log_event(tp::kLogError, kEvBandIgnored, now, base, 0, in.raw, out, sym);

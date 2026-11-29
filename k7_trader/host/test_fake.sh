@@ -1,0 +1,268 @@
+#!/bin/bash
+# test_fake.sh - tests exlog / trlog against a fake BAR (no hardware). Byte-identical copies in
+# ku5p_exchange/host/ and k7_trader/host/.
+# Usage: ./test_fake.sh build/exlog|build/trlog [REAL_LOG]
+#   REAL_LOG (optional): a real log of this component (e.g. exsim's ex.log) to push through the fake
+#   FIFO as well. Exit code: number of failed checks.
+TOOL=$(readlink -f "${1:?usage: test_fake.sh build/TOOL [REAL_LOG]}")
+REAL=${2:-}
+case "$(basename "$TOOL")" in
+  exlog) ID=0x4B555043; MAJOR=0x0010; MAGIC=0x45584348; COMP=1 ;;
+  trlog) ID=0x4B375043; MAJOR=0x0011; MAGIC=0x54524452; COMP=2 ;;
+  *) echo "unknown tool $TOOL"; exit 1 ;;
+esac
+W=$(mktemp -d "${TMPDIR:-/tmp}/fpgalog-test.XXXXXX")
+trap 'rm -rf "$W"' EXIT
+cd "$W" || exit 1
+fails=0
+pass() { echo "PASS  $1"; }
+fail() { echo "FAIL  $1: $2"; fails=$((fails + 1)); }
+
+# mkbar FILE ID VERSION [MAGIC [DROPS]]: a 4 KB fake BAR0 (LOG_CTRL = 0x1ff).
+mkbar() {
+  python3 - "$@" "$MAGIC" <<'PY'
+import struct, sys
+f, ident, ver = sys.argv[1], int(sys.argv[2], 0), int(sys.argv[3], 0)
+magic = int(sys.argv[4], 0)
+drops = int(sys.argv[5], 0) if len(sys.argv) > 6 else 0
+b = bytearray(4096)
+struct.pack_into('<II', b, 0, ident, ver)
+struct.pack_into('<II', b, 0xE08, drops, 0x1FF)
+struct.pack_into('<I', b, 0xE28, magic)
+open(f, 'wb').write(b)
+PY
+}
+reg() { python3 -c "import struct,sys; print(hex(struct.unpack_from('<I', open(sys.argv[1],'rb').read(), int(sys.argv[2],0))[0]))" "$@"; }
+# mkrecs FILE N COMP: N records, log_seq 1..N, a mix of OE 'O' copies, headers and stats.
+mkrecs() {
+  python3 - "$@" <<'PY'
+import struct, sys
+f, n, comp = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+out = bytearray()
+for i in range(1, n + 1):
+    kind = (1, 5, 2, 0x40)[i % 4]
+    msg = bytearray(32)
+    # Requests ('O') travel OE-in on the exchange and OE-out elsewhere; responses ('A') the other way.
+    request = (kind == 1) == (comp == 1)
+    if kind in (1, 2) and request:  # 'O': side B, DAY, sym i%4, user 7, token i, price 10000+i%4096, qty 1+i%9
+        struct.pack_into('<BBBBHHIII', msg, 0, ord('O'), ord('B'), 0, 0, i % 4, 7, i, 10000 + i % 4096, 1 + i % 9)
+    elif kind in (1, 2):            # 'A' for the same order, ref = i
+        struct.pack_into('<BBBBHHIIIIQ', msg, 0, ord('A'), ord('B'), 0, 0, i % 4, 7, i, 10000 + i % 4096,
+                         1 + i % 9, i, 0)
+    elif kind == 5:
+        struct.pack_into('<HBBIBB', msg, 0, 0x454F, 1, 2, i, 1, 0)
+    rec = struct.pack('<QBBBBHHIIHHI', 1000 * i, comp, kind, 2, 0, 1 if kind == 5 else 0, i % 65536, i,
+                      0x0A1E0002, 9001, 0, 7 if kind == 2 else 0) + bytes(msg)
+    assert len(rec) == 64
+    out += rec
+open(f, 'wb').write(out)
+PY
+}
+run() { timeout 30 "$TOOL" --fake-bar bar "$@"; }
+
+N=20000
+mkbar bar $ID $(printf '0x%04x0003' $MAJOR)
+mkrecs recs $N $COMP
+
+# 1. Identification: wrong ID, wrong VERSION family and an all-ones BAR are refused before any
+#    LOG_DATA read; --expect-major overrides the family.
+mkbar badid 0x12345678 $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 10 "$TOOL" --fake-bar badid --fake-fifo recs -o x 2>&1); rc=$?
+[ $rc = 2 ] && grep -q 'is not' <<< "$out" && [ ! -s x ] && pass "wrong ID refused" || fail "wrong ID" "rc $rc: $out"
+mkbar badver $ID 0x00050001
+out=$(timeout 10 "$TOOL" --fake-bar badver --fake-fifo recs -o x 2>&1); rc=$?
+[ $rc = 2 ] && grep -q 'VERSION 0x00050001 .*is not' <<< "$out" && pass "wrong VERSION family refused" || fail "wrong VERSION" "rc $rc: $out"
+out=$(timeout 10 "$TOOL" --fake-bar badver --fake-fifo recs --expect-major 0x0005 -o x2 2>&1); rc=$?
+[ $rc = 0 ] && [ "$(stat -c %s x2)" = $((N * 64)) ] && pass "--expect-major 0x0005 accepted" || fail "--expect-major" "rc $rc: $out"
+mkbar badmagic $ID $(printf '0x%04x0003' $MAJOR) 0x11111111
+out=$(timeout 10 "$TOOL" --fake-bar badmagic --fake-fifo recs -o x3 2>&1); rc=$?
+[ $rc = 2 ] && grep -q 'MAGIC 0x11111111 is not' <<< "$out" && [ ! -s x3 ] && pass "wrong MAGIC refused" || fail "wrong MAGIC" "rc $rc: $out"
+mkbar ones 0xFFFFFFFF 0xFFFFFFFF
+out=$(timeout 10 "$TOOL" --fake-bar ones 2>&1); rc=$?
+[ $rc = 2 ] && grep -q 'all-ones' <<< "$out" && pass "all-ones BAR refused (link down)" || fail "all-ones" "rc $rc: $out"
+
+# 2. Drain once: raw output is byte-identical, decode has one line per record, rc 0.
+out=$(run --fake-fifo recs -o raw1 --decode 2> err1 > dec1); rc=$?
+if [ $rc = 0 ] && cmp -s recs raw1 && [ "$(wc -l < dec1)" = $N ] && grep -q "$N records.*gaps 0" err1; then pass "drain: $N records byte-identical, $N decoded lines"
+else fail "drain" "rc $rc, $(cat err1 | tail -1)"; fi
+# record 4 is OE-in, record 2 OE-out (kind = (1, 5, 2, 0x40)[i % 4])
+if [ $COMP = 1 ]; then IN='O enter   sym 0 B DAY 5@10004 user 7 tok 4'; OUTM='A accept  sym 2 B DAY 3@10002 user 7 tok 2 ref 2'
+else IN='A accept  sym 0 B DAY 5@10004 user 7 tok 4 ref 4'; OUTM='O enter   sym 2 B DAY 3@10002 user 7 tok 2'; fi
+! grep -q ' ? ' dec1 && grep -q "OE-in  $IN \[10.30.0.2:9001\]" dec1 \
+  && grep -q "OE-out $OUTM \[10.30.0.2:9001\] lat 7 cyc" dec1 \
+  && grep -q 'HDR    in  OE(454f) v2 count 1 seq 1 epoch 1' dec1 \
+  && pass "decode: OE copies, peer, aux latency, header" || fail "decode" "$(sed -n 1,4p dec1)"
+
+# 3. Records trickle in (7 per LOG_COUNT read) while --follow polls: nothing lost or duplicated.
+out=$(run --fake-fifo recs --fake-visible 7 --follow --duration 1.5 --interval-us 10 -o raw2 2>&1); rc=$?
+cmp -s recs raw2 && [ $rc = 0 ] && pass "trickle (7/read) with --follow: byte-identical" || fail "trickle" "rc $rc: $(tail -1 <<< "$out")"
+
+# 4. FIFO full: every 100th record dropped. Warning, rc 1, and the output is exactly the surviving
+#    records. LOG_DROPS counts all N/100 drops; log_seq shows one gap fewer, because the drop of the
+#    very last record has no later record to reveal it: LOG_SEQ (last assigned) shows it.
+out=$(run --fake-fifo recs --fake-drop-every 100 --fake-visible 50 --follow --duration 1.5 --interval-us 10 -o raw3 2>&1); rc=$?
+python3 - <<'PY' > expect3
+import sys
+d = open('recs', 'rb').read()
+sys.stdout.buffer.write(b''.join(d[i*64:(i+1)*64] for i in range(len(d)//64) if (i + 1) % 100 != 0))
+PY
+want=$((N / 100))
+if [ $rc = 1 ] && cmp -s expect3 raw3 && grep -q "gaps $((want - 1)) ($((want - 1)) lost), LOG_CLEAR gaps 0, lost after the last record 1 (LOG_SEQ $N), LOG_DROPS 0 -> $want (+$want)" <<< "$out" && grep -q 'WARNING log_seq gap' <<< "$out"; then
+  pass "drops: LOG_DROPS +$want = $((want - 1)) log_seq gaps + 1 tail drop seen via LOG_SEQ, rc 1, survivors byte-identical"
+else fail "drops" "rc $rc: $(tail -1 <<< "$out")"; fi
+
+# 5. --batch 1 (one record per LOG_COUNT read).
+run --fake-fifo recs --batch 1 -o raw4 > /dev/null 2>&1
+cmp -s recs raw4 && pass "--batch 1: byte-identical" || fail "--batch 1" "differs"
+
+# 6. Records of another component are flagged.
+mkrecs other 100 3
+out=$(run --fake-fifo other -o raw5 2>&1)
+grep -q 'records of another component' <<< "$out" && pass "foreign component flagged" || fail "foreign component" "$out"
+
+# 7. --clear: records already waiting are discarded, LOG_DROPS is zeroed, LOG_CLEAR self-clears.
+#    The clear is logged (0x20/0x0100, E0C = 0x800001ff) as the next log_seq; later records follow it.
+mkbar bar2 $ID $(printf '0x%04x0003' $MAJOR) $MAGIC 5
+out=$(timeout 30 "$TOOL" --fake-bar bar2 --fake-fifo recs --fake-preload 1000 --clear -o raw7 2>&1); rc=$?
+python3 - $COMP <<'PY' > expect7
+import struct, sys
+comp = int(sys.argv[1])
+d = open('recs', 'rb').read()
+out = bytearray(struct.pack('<QBBBBHHIIHHI', 0, comp, 0x20, 0, 0, 0x0100, 0, 1001, 0xE0C, 0, 0, 0x800001FF) + bytes(32))
+for i in range(1000, len(d) // 64):
+    r = bytearray(d[i*64:(i+1)*64])
+    struct.pack_into('<I', r, 16, struct.unpack_from('<I', r, 16)[0] + 1)  # renumbered after the clear record
+    out += r
+sys.stdout.buffer.write(out)
+PY
+if [ $rc = 0 ] && cmp -s expect7 raw7 && grep -q 'LOG_CTRL <- 0x800001ff (LOG_CLEAR)' <<< "$out" && grep -q 'LOG_DROPS 0,' <<< "$out" && [ "$(reg bar2 0xE0C)" = 0x1ff ]; then
+  pass "--clear: 1000 waiting records discarded, LOG_DROPS 5 -> 0, bit 31 self-clears, clear logged"
+else fail "--clear" "rc $rc, LOG_CTRL $(reg bar2 0xE0C): $(head -3 <<< "$out"); $(cmp expect7 raw7 2>&1)"; fi
+
+# 7b. A gap that ends at a LOG_CLEAR record is explained (rc 0); the same gap without it is loss.
+python3 - $COMP <<'PY'
+import struct, sys
+comp = int(sys.argv[1])
+def rec(seq, kind=0x40, code=0, ip=0, aux=0):
+    return struct.pack('<QBBBBHHIIHHI', seq, comp, kind, 0, 0, code, 0, seq, ip, 0, 0, aux) + bytes(32)
+a = b''.join(rec(s) for s in range(1, 11))
+z = b''.join(rec(s) for s in range(21, 31))
+open('cleargap', 'wb').write(a + rec(20, 0x20, 0x0100, 0xE0C, 0x800001FF) + z)
+open('lossgap', 'wb').write(a + rec(20, 0x20, 0x0100, 0xE10, 0x1) + z)
+PY
+mkbar bar5 $ID $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 10 "$TOOL" --fake-bar bar5 -o /dev/null --fake-fifo cleargap 2>&1); rc=$?
+out2=$(timeout 10 "$TOOL" --fake-bar bar5 -o /dev/null --fake-fifo lossgap 2>&1); rc2=$?
+if [ $rc = 0 ] && grep -q 'gap 10 -> 20 explained by LOG_CLEAR (9 records cleared)' <<< "$out" && grep -q 'gaps 0 (0 lost), LOG_CLEAR gaps 1' <<< "$out" && [ $rc2 = 1 ] && grep -q 'gaps 1 (9 lost)' <<< "$out2"; then
+  pass "gap ending at a LOG_CLEAR record: explained (rc 0); other gap: loss (rc 1)"
+else fail "LOG_CLEAR gap" "rc $rc/$rc2: $(tail -1 <<< "$out") | $(tail -1 <<< "$out2")"; fi
+
+# 7c. --enable without 0x20 together with --clear: the LOG_CLEAR write is still logged (register
+#     writes are logged whatever LOG_CTRL says), so the FPGA's gap stays explainable.
+mkbar bar6 $ID $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 30 "$TOOL" --fake-bar bar6 --fake-fifo recs --fake-preload 500 --enable 0x01 --clear --decode 2>&1 > dec7c); rc=$?
+first=$(head -1 dec7c)
+if [ $rc = 0 ] && grep -q 'reg write 0xE0C LOG_CTRL = 0x80000001 (LOG_CLEAR)' <<< "$first" && [ "$(awk '{print $6}' dec7c | sort -u | tr '\n' ' ')" = "OE-in STATE " ]; then
+  pass "--enable 0x01 --clear: clear record logged although 0x20 is disabled, then only OE-in"
+else fail "--enable 0x01 --clear" "rc $rc, first: $first; $(tail -1 <<< "$out")"; fi
+
+# 7d. One drainer per card: a second exlog/trlog on the same device is refused while the first runs.
+mkbar bar7 $ID $(printf '0x%04x0003' $MAJOR)
+timeout 10 "$TOOL" --fake-bar bar7 --fake-fifo recs --fake-visible 1 --follow --duration 2 -o /dev/null > /dev/null 2>&1 &
+D1=$!
+sleep 0.3
+out=$(timeout 10 "$TOOL" --fake-bar bar7 --fake-fifo recs -o /dev/null 2>&1); rc=$?
+wait $D1
+out2=$(timeout 10 "$TOOL" --fake-bar bar7 --fake-fifo recs -o /dev/null 2>&1); rc2=$?
+if [ $rc = 2 ] && grep -q 'another drainer' <<< "$out" && [ $rc2 = 0 ]; then pass "second drainer refused while the first runs; free again afterwards"
+else fail "drainer lock" "rc $rc/$rc2: $out"; fi
+
+# 7e. --stats reads no FIFO register, so it runs while a drainer holds the lock.
+mkbar bar8 $ID $(printf '0x%04x0003' $MAJOR)
+timeout 10 "$TOOL" --fake-bar bar8 --fake-fifo recs --fake-visible 1 --follow --duration 2 -o /dev/null > /dev/null 2>&1 &
+D1=$!
+sleep 0.3
+out=$(timeout 10 "$TOOL" --fake-bar bar8 --stats 2>&1); rc=$?
+out2=$(timeout 10 "$TOOL" --fake-bar bar8 --clear 2>&1); rc2=$?
+wait $D1
+if [ $rc = 0 ] && ! grep -q 'another drainer' <<< "$out" && [ $rc2 = 2 ] && grep -q 'another drainer' <<< "$out2"; then
+  pass "--stats runs next to a drainer; --clear (a FIFO operation) is still refused"
+else fail "--stats lock" "rc $rc/$rc2: $out | $out2"; fi
+
+# 8. --enable: only the enabled kinds are logged (0x01 OE in = bit 0, 0x05 hdr = bit 4), plus the
+#    LOG_CTRL write itself (register writes are always logged), first.
+mkbar bar3 $ID $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 30 "$TOOL" --fake-bar bar3 --fake-fifo recs --enable 0x01,0x05 --decode 2>&1 > dec8); rc=$?
+kinds=$(awk '{print $6}' dec8 | sort -u | tr '\n' ' ')
+if [ "$(reg bar3 0xE0C)" = 0x11 ] && [ "$kinds" = "HDR OE-in STATE " ] && [ "$(wc -l < dec8)" = $((N / 2 + 1)) ] && [ $rc = 0 ] \
+   && head -1 dec8 | grep -q 'reg write 0xE0C LOG_CTRL = 0x11$' && ! grep -q 'WARNING log_seq gap' <<< "$out"; then
+  pass "--enable 0x01,0x05: LOG_CTRL 0x11 logged, then only OE-in and HDR records ($((N / 2))), no false gaps"
+else fail "--enable" "rc $rc, LOG_CTRL $(reg bar3 0xE0C), kinds '$kinds', $(wc -l < dec8) lines: $(tail -1 <<< "$out")"; fi
+"$TOOL" --fake-bar bar3 --enable 0x07 > /dev/null 2>&1; [ $? = 2 ] && pass "--enable rejects a non-kind" || fail "--enable 0x07" "accepted"
+
+# 9. Register-write records (kind 0x20 code 0x0100) decode with the design's register names.
+python3 - $COMP <<'PY'
+import struct, sys
+comp = int(sys.argv[1])
+def rec(seq, off, v):
+    return struct.pack('<QBBBBHHIIHHI', seq, comp, 0x20, 0, 0, 0x0100, 0, seq, off, 0, 0, v) + bytes(32)
+if comp == 1:
+    regs = [(0xE10, 0x434C5221), (0xE44 + 0x10 * 3, 1), (0xE88 + 0x10 * 2, 0x8000024B), (0xE0C, 0x800001FF)]
+else:
+    regs = [(0xE10, 1), (0xE40 + 0x20 * 2 + 8, 25), (0xE3C, 1000), (0xE0C, 0x800001FF)]
+open('regw', 'wb').write(b''.join(rec(i + 1, o, v) for i, (o, v) in enumerate(regs)))
+PY
+"$TOOL" --fake-bar bar3 --enable all > /dev/null 2>&1
+out=$(timeout 10 "$TOOL" --fake-bar bar3 --fake-fifo regw 2>/dev/null)
+if [ $COMP = 1 ]; then want='reg write 0xE10 CLEAR = 0x434C5221|reg write 0xE74 HALT\[3\] = 0x1|reg write 0xEA8 MD_DST_MAC_HI\[2\] = 0x8000024B'
+else want='reg write 0xE10 KILL = 0x1|reg write 0xE88 CLIP\[2\] = 0x19|reg write 0xE3C ACK_TIMEOUT = 0x3E8'; fi
+if [ "$(grep -cE "$want" <<< "$out")" = 3 ] && grep -q 'reg write 0xE0C LOG_CTRL = 0x800001FF (LOG_CLEAR)' <<< "$out"; then
+  pass "register writes decoded with names"
+else fail "reg write decode" "$out"; fi
+
+# 10. --stats: counters printed by name, read-only (the fake BAR file is unchanged).
+python3 - $COMP <<'PY'
+import struct, sys
+comp = int(sys.argv[1])
+b = bytearray(open('bar3', 'rb').read())
+if comp == 1:
+    for i in range(10): struct.pack_into('<I', b, 0xF00 + 4 * i, 100 + i)
+    for l in range(4):
+        for k in range(4): struct.pack_into('<I', b, 0xF40 + 0x10 * l + 4 * k, 1000 * (l + 1) + k)
+    for i in range(9): struct.pack_into('<I', b, 0xF80 + 4 * i, 10 + i)
+    struct.pack_into('<I', b, 0xE38, 3)
+else:
+    for i in range(12): struct.pack_into('<I', b, 0xEC0 + 4 * i, 200 + i)
+    struct.pack_into('<IIII', b, 0xEF0, 40, 90, 4, 240)    # min, max, count, sum_lo
+    struct.pack_into('<I', b, 0xE30, 0)                     # sum_hi
+    struct.pack_into('<I', b, 0xF00 + 4 * 10, 3)            # 40-43 cycles: 3
+    struct.pack_into('<I', b, 0xF00 + 4 * 22, 1)            # 88-91: 1
+    struct.pack_into('<IIIII', b, 0xE40 + 0x20, 12050, 2, 10, 100, 1)
+    struct.pack_into('<I', b, 0xE2C, 1)
+open('bar4', 'wb').write(b)
+PY
+cp bar4 bar4.before
+out=$(timeout 10 "$TOOL" --fake-bar bar4 --stats 2>/dev/null); rc=$?
+if [ $COMP = 1 ]; then
+  ok=$(grep -c -e '^CNT_FILLS     103$' -e '^SESSIONS      109$' -e '^EPOCH         3$' -e 'S:10 P:11 Q:12 D:13 F:14 R:15 W:16 H:17 T:18' <<< "$out")
+  grep -qE '^ +2 +3000 +3001 +3002 +3003$' <<< "$out" && ok=$((ok + 1))
+else
+  ok=$(grep -c -e '^FILLS         209$' -e '^FILLED_QTY    211$' -e 'count 4 min 40 max 90 mean 60.00' -e ' 40-43:3 88-91:1$' -e 'SFP A link up' <<< "$out")
+  grep -qE '^ +1 +12050 +2 +10 +100 +1$' <<< "$out" && ok=$((ok + 1))
+fi
+want=$([ $COMP = 1 ] && echo 5 || echo 6)
+if [ $rc = 0 ] && [ "$ok" = "$want" ] && cmp -s bar4 bar4.before; then pass "--stats: counters by name, read-only"
+else fail "--stats" "rc $rc, $ok/$want: $out"; fi
+
+# 11. Optional: a real log of this component (e.g. exsim's), pushed through the fake FIFO.
+if [ -n "$REAL" ]; then
+  head -c $((64 * 200000)) "$REAL" > real
+  n=$(( $(stat -c %s real) / 64 ))
+  out=$(run --fake-fifo real --fake-visible 1000 --follow --duration 3 --interval-us 10 -o raw6 --decode 2>&1 > dec6); rc=$?
+  bad=$(grep -c ' ? ' dec6)
+  if cmp -s real raw6 && [ "$(wc -l < dec6)" = $n ] && [ "$bad" = 0 ]; then pass "real log: $n records byte-identical, all decoded"
+  else fail "real log" "rc $rc, undecoded $bad: $(tail -1 <<< "$out")"; fi
+fi
+
+echo "$fails failed"
+exit $fails
