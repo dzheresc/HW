@@ -1,3 +1,5 @@
 # book_full: 30 slots for 40 wanted: 'F' rejects for the flow and the trader's IOCs; everything else consistent.
-metric exchange.rejects.F    100..
-metric trader.rejects        1..
+# Throughput metrics carry a ±50% band around the observed median (a miss in either direction fails), exact
+# metrics (limits, counts of operator actions, zeros) stay exact.
+metric exchange.rejects.F     1791..5373      # ±50% around 3582
+metric trader.rejects         40..120      # ±50% around 80
