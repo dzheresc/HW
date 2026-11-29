@@ -10,10 +10,11 @@
 //   3. accepted: dgram_id + 1; the messages go into the FIFO with the engine tag
 //        [255:0] msg  [257:256] src (0 OE, 1 CTRL)  [261:258] session  [265:262] lane
 //        [281:266] dgram_id  [282] first message of its datagram
-//      and the header goes to the header side FIFO (h_*), which the logger's input tap pops on
+//      and the header goes to the header side FIFO (h_*), which the engine-boundary tap pops on
 //      the datagram's first message (so the header record 0x05 precedes the message copies). A
-//      count-0 datagram (client heartbeat) has no messages: its header record is pushed here
-//      directly (lg_*), together with nothing else.
+//      count-0 datagram (client heartbeat) has no messages: its header entry is flagged (bit 255)
+//      and the tap makes its 0x05 record when it reaches the head. The dgram_id in the engine tag
+//      is internal (it keys the RX cycle); logged datagram ids are counted by the tap.
 // A dropped datagram's messages are popped and discarded.
 //
 // CTRL messages (c_*) are single-message "datagrams" with src 1, session 0, lane 0, dgram_id 0.
@@ -49,7 +50,7 @@ module ex_merge #(
     // header side FIFO for the logger's input tap
     output wire         h_valid,
     output wire [255:0] h_data,          // [127:0] header [159:128] peer ip [175:160] peer port
-                                         // [177:176] lane [193:178] dgram id [255:194] 0
+                                         // [177:176] lane [193:178] internal id [255] heartbeat
     input  wire         h_pop,
     // records from here (drops, count-0 headers)
     output reg          lg_push = 1'b0,
@@ -189,7 +190,7 @@ module ex_merge #(
                     l_pop <= pick1 ? 2'b10 : 2'b01;       // pop the header entry
                     si = hit ? hit_i : free_i;
                     ok_s = hit | anyfree;
-                    ok_f = (ffree > {{(FAW-5){1'b0}}, hcount} + RES) && !(hcount != 0 && h_full);
+                    ok_f = (ffree > {{(FAW-5){1'b0}}, hcount} + RES) && !h_full;
                     left <= hcount;
                     if (!ok_s) begin
                         ev_sess_drop <= 1'b1;  ev_lane_drop[hl_lane] <= 1'b1;
@@ -217,18 +218,9 @@ module ex_merge #(
                         dgram_id <= dgram_id + 1'b1;  cur_id <= dgram_id + 1'b1;
                         cur_ts <= eh[191:128];
                         firstm <= 1'b1;
-                        if (hcount != 0) begin
-                            hwe <= 1'b1;
-                            hwd <= {62'd0, dgram_id + 16'd1, hl_lane, eh[239:224], eh[223:192], eh[127:0]};
-                            st <= ST_FWD;
-                        end else begin
-                            // heartbeat: header record now, nothing for the engine
-                            if (lg_room) begin
-                                lg_push <= 1'b1;
-                                lg_rec <= lrec(K_HDR, hl_lane, 16'd1, dgram_id + 16'd1, eh[223:192], eh[239:224],
-                                               32'd0, {128'd0, eh[127:0]});
-                            end
-                        end
+                        hwe <= 1'b1;
+                        hwd <= {hcount == 0, 61'd0, dgram_id + 16'd1, hl_lane, eh[239:224], eh[223:192], eh[127:0]};
+                        if (hcount != 0) st <= ST_FWD;
                     end
                 end
             end
