@@ -491,7 +491,26 @@ static void test_dedup() {
   CHECK(total > 30u);
 }
 
+static void test_edge_wrap() {
+  g_test = "edge wrap";
+  H h;
+  h.setup(0, 0, 0, 5, 100);                                 // fv 0
+  tp::Msg m{}; m.executed.type = 'E'; m.executed.side = tp::kSell; m.executed.symbol = 0; m.executed.token = 9;
+  m.executed.qty = 0xFFFFFFFFu; m.executed.price = 0xFFFFFFFFu;
+  h.st.on_oe(m, h.now, h.out);                              // unmatched fill: (px - fv) * q = (2^32-1)^2 > 2^63
+  const uint64_t one = uint64_t(0xFFFFFFFFu) * 0xFFFFFFFFu;
+  CHECK_EQ(h.st.edge_sell(0), int64_t(one));                // wraps to a negative s64
+  CHECK(h.st.edge_sell(0) < 0);
+  h.st.on_oe(m, h.now, h.out);
+  CHECK_EQ(h.st.edge_sell(0), int64_t(one + one));          // the sum wraps too
+  m.executed.side = tp::kBuy; m.executed.price = 0;
+  h.P(kPFv, 0, 0xFFFFFFFFu);
+  h.st.on_oe(m, h.now, h.out);                              // (fv - px) * q for a buy, same extreme
+  CHECK_EQ(h.st.edge_buy(0), int64_t(one));
+}
+
 int main() {
+  test_edge_wrap();
   test_dedup();
   test_timeout_and_late();
   test_core_flags();
