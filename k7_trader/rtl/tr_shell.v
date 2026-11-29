@@ -160,6 +160,7 @@ module tr_shell #(
     wire         l_valid;  wire [511:0] l_rec;
     wire         ev_v;  wire [3:0] ev_code;
     wire [127:0] c_pos;  wire [255:0] c_eb, c_es;
+    wire [31:0]  c_tmo, c_late, c_unm;
     reg  [255:0] n_dec = 256'd0;          // evaluations per decision code 1..8 (word code-1)
     always @(posedge clk) if (ev_v && ev_code != 4'd0 && ev_code <= 4'd8)
         n_dec[32*(ev_code-1) +: 32] <= n_dec[32*(ev_code-1) +: 32] + 1'b1;
@@ -171,7 +172,8 @@ module tr_shell #(
         .p_fv(p_fv), .p_edge(p_edge), .p_clip(p_clip), .p_maxpos(p_maxpos), .p_en(p_en),
         .p_kill(p_kill), .p_user(p_user), .p_rate(p_rate), .p_ack_to(p_ack_to),
         .pr_valid(pf_valid), .pr_ready(pf_ready), .pr_id(pf_q[47:40]), .pr_sym(pf_q[39:32]), .pr_value(pf_q[31:0]),
-        .now_ns(now_ns), .now_ms(now_ms), .pos_o(c_pos), .eb_o(c_eb), .es_o(c_es)
+        .now_ns(now_ns), .now_ms(now_ms), .pos_o(c_pos), .eb_o(c_eb), .es_o(c_es),
+        .n_timeouts(c_tmo), .n_late(c_late), .n_unmatched(c_unm)
     );
 
     // ---------------- kill gate + OE back end ----------------
@@ -273,15 +275,15 @@ module tr_shell #(
         end else if (st_pend2 & ~st_pend & lp_room[5]) begin
             st_pend2 <= 1'b0;
             m_push <= 1'b1;
-            // as trsim: peer_ip = late responses, aux = unmatched (both only known to the core: 0)
-            m_rec <= {1'b0, lrec(64'd0, K_STATS, 16'd2, 16'd0, 32'd0, 16'd0, 32'd0, n_dec)};
+            // as trsim: peer_ip = late responses, aux = unmatched (counted by the core)
+            m_rec <= {1'b0, lrec(64'd0, K_STATS, 16'd2, 16'd0, c_late, 16'd0, c_unm, n_dec)};
         end else if (st_pend & lp_room[5]) begin
             st_pend <= 1'b0;  st_pend2 <= 1'b1;
             m_push <= 1'b1;
             // as trsim: peer_ip = OE datagrams in, peer_port = drops, aux = datagrams out; msg u32:
-            // orders, fills, filled qty, rejects, gaps, epochs, timeouts (core: 0), MD datagrams
+            // orders, fills, filled qty, rejects, gaps, epochs, timeouts (core), MD datagrams
             m_rec <= {1'b0, lrec(64'd0, K_STATS, 16'd1, 16'd0, n_oe, n_drop[15:0], n_orders,
-                {n_md, 32'd0, n_epoch, n_gap, n_rejects, n_fillqty, n_fills, n_orders})};
+                {n_md, c_tmo, n_epoch, n_gap, n_rejects, n_fillqty, n_fills, n_orders})};
         end
         if (ev_tx) n_orders <= n_orders + 1'b1;
         if (ev_md) begin n_md <= n_md + 1'b1;  n_mdmsg <= n_mdmsg + ev_nmsg; end

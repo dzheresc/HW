@@ -45,9 +45,11 @@ an epoch change (or the first datagram) expects seq 1 and is logged as kind 0x20
 `seq` other than the expected one is a gap (kind 0x30 code 0x0118). `SNAPSHOT` datagrams don't
 advance seq. The datagram's first message carries the gap / epoch flags; the core then treats
 all tops as unknown. OE responses: the header seq is the session's message count of its first
-message, and an epoch change (or the first response) expects 1. A datagram behind the expected
-seq is a duplicate or replay: dropped before the core sees it (0x30 code 0x0119), so a fill is
-never counted twice. One ahead of it is logged as a gap (0x30 code 0x011A) and delivered.
+message, and an epoch change (or the first response) expects 1. A datagram 1..1024 behind the
+expected seq is a duplicate or replay: dropped before the core sees it (0x30 code 0x0119), so a
+fill is never counted twice. Further behind means the exchange restarted on the same epoch value:
+logged (0x011F), the expected seq resyncs to it, and it is delivered. Ahead is a gap (0x011A),
+delivered.
 
 **TX.** Each order is one datagram: 10.20.0.1:9200 to the exchange MAC / IP (registers,
 default 02:4B:55:00:02:01 / 10.20.0.2) port 9000. IPv4 DF, TTL 64, header checksum set, UDP
@@ -74,7 +76,7 @@ HLS core with `ap_ctrl_none` and `hls::stream`s fits this directly.
 | param writes in | 8 + 8 + 32 | `{id, sym, value}`, valid/ready, one per register write, from a FIFO 8 deep: id 1 fv, 2 edge, 3 clip, 4 max_pos, 5 enable (sym 0..3), 16 kill, 17 user, 18 rate, 19 ack_timeout_us (sym 0). The core keeps its own copy, starting from the reset values in the map below. |
 | params | levels | the shell's register copies of the same values (the stub reads these; the HLS core need not) |
 | time | 64 + 64 | `now_ns` = cycles × 32 / 5 and `now_ms` = floor(now_ns / 10^6) (an exact counter), levels; the core latches them per input |
-| status out | levels | `pos_o[32s +: 32]` (s32) and `eb_o` / `es_o[64s +: 64]` (s64): position and realised edge per symbol, Σ (fv − px) × qty of buy fills / Σ (px − fv) × qty of sell fills. Read at 0xF80.. |
+| status out | levels | `n_timeouts`, `n_late`, `n_unmatched` (u32 counters for the stats records); `pos_o[32s +: 32]` (s32) and `eb_o` / `es_o[64s +: 64]` (s64): position and realised edge per symbol, Σ (fv − px) × qty of buy fills / Σ (px − fv) × qty of sell fills. Read at 0xF80.. |
 
 The shell's kill switch is a hard gate after the core: with `KILL` = 1, orders are dropped,
 counted and logged (kind 0x30 code 0x011E). The core also sees `kill`, so it can log "suppressed:
@@ -104,9 +106,10 @@ header record (0x05 code 2).
 | 0x30 | 0x0118 | shell | MD seq gap | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = messages lost |
 | 0x30 | 0x0119 | shell | OE response duplicate / replay (seq behind), dropped | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = expected |
 | 0x30 | 0x011A | shell | OE response seq gap (ahead), delivered | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = messages missing |
+| 0x30 | 0x011F | shell | OE response seq restart (more than 1024 behind), resynced and delivered | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = expected |
 | 0x30 | 0x011E | shell | order dropped by the kill gate | `aux` = `aux` of the order, `msg` = the order |
-| 0x40 | 1 | shell | stats every 100 ms (layout as trsim) | `peer_ip` = OE datagrams in, `peer_port` = RX drops, `aux` = order datagrams out; `msg` u32 0..7 = orders, fills, filled qty, rejects, MD gaps, epoch changes, timeouts (0: core-side), MD datagrams |
-| 0x40 | 2 | shell | right after code 1 | `peer_ip` = late responses, `aux` = unmatched (0: core-side); `msg` u32 0..7 = evaluations per decision code 1..8 (all of them, logged or not) |
+| 0x40 | 1 | shell | stats every 100 ms (layout as trsim) | `peer_ip` = OE datagrams in, `peer_port` = RX drops, `aux` = order datagrams out; `msg` u32 0..7 = orders, fills, filled qty, rejects, MD gaps, epoch changes, timeouts (from the core), MD datagrams |
+| 0x40 | 2 | shell | right after code 1 | `peer_ip` = late responses, `aux` = unmatched (both from the core); `msg` u32 0..7 = evaluations per decision code 1..8 (all of them, logged or not) |
 
 ## BAR0 registers (authoritative map, 0xE00..0xFFC)
 

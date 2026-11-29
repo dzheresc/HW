@@ -51,8 +51,10 @@ module tr_strat_stub (
     input  wire [31:0]  pr_value,
     input  wire [63:0]  now_ns, now_ms,
     output wire [127:0] pos_o,
-    output wire [255:0] eb_o, es_o
+    output wire [255:0] eb_o, es_o,
+    output wire [31:0]  n_timeouts, n_late, n_unmatched   // counters for the 0x40 stats (stub: 0)
 );
+    assign n_timeouts = 32'd0;  assign n_late = 32'd0;  assign n_unmatched = 32'd0;
     `include "tr_defs.vh"
 
     reg [3:0]   known = 4'd0;

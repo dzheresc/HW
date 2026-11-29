@@ -267,6 +267,18 @@ module tb_trader;
             #2000;
             send(udp_frame(16'd9000, 16'd9200, pl));     // the same again: duplicate, dropped
         end
+        begin   // exchange restart on the same epoch: seq far behind -> resync, delivered (a 'J')
+            automatic bq_t pl = hdr(16'h454F, 1, 32'd5000, 1, 0);
+            automatic bq_t j;
+            j.push_back("J"); j.push_back("H"); j.push_back("O"); j.push_back(0); putle(j, 0, 2); putle(j, 100, 2);
+            putle(j, 77, 4); putle(j, 0, 12); putle(j, 0, 8);
+            foreach (j[i]) pl.push_back(j[i]);
+            send(udp_frame(16'd9000, 16'd9200, pl));
+            #2000;
+            pl = hdr(16'h454F, 1, 32'd1, 1, 0);
+            foreach (j[i]) pl.push_back(j[i]);
+            send(udp_frame(16'd9000, 16'd9200, pl));     // 4999 behind: restart, delivered
+        end
         #2000;
         // 5. position 10, max 50: buy min(30, 10, 40) = 10
         begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(2, 1, m)); end
@@ -330,7 +342,8 @@ module tb_trader;
         // ---------------- counters ----------------
         wait_snap();
         rd(12'hEC0, v);  if (v != 10) fail($sformatf("MD_DGRAMS %0d", v));
-        rd(12'hEC8, v);  if (v != 1) fail($sformatf("OE_DGRAMS %0d", v));
+        rd(12'hEC8, v);  if (v != 3) fail($sformatf("OE_DGRAMS %0d", v));
+        rd(12'hEE8, v);  if (v != 2) fail($sformatf("REJECTS %0d", v));
         rd(12'hED0, v);  if (v != n_orders) fail($sformatf("ORDERS %0d", v));
         rd(12'hED8, v);  if (v != 5) fail($sformatf("RX_DROPS %0d", v));
         rd(12'hEDC, v);  if (v != 1) fail($sformatf("SEQ_GAPS %0d", v));   // seq 7
