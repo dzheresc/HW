@@ -125,6 +125,11 @@ module tb_link;
             if (exp_q.size() == 0) begin errors++; $display("%t ERROR: unexpected frame, %0d bytes", $time, got.size()); end
             else begin
                 sent = exp_q.pop_front();
+                // ICMP checksum: 0x0000 and 0xFFFF are both ones'-complement zero (RFC 1624)
+                if (got.size() > 37 && got[13] == 8'h00 && got[23] == 8'd1 && sent.size() == got.size() &&
+                    got[36] == 8'hFF && got[37] == 8'hFF && sent[36] == 8'h00 && sent[37] == 8'h00) begin
+                    sent[36] = 8'hFF; sent[37] = 8'hFF;
+                end
                 if (sent != got) begin
                     errors++;
                     $display("%t ERROR: reply mismatch, len %0d expected %0d", $time, got.size(), sent.size());

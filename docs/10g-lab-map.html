@@ -111,7 +111,7 @@ svg .dot { fill: var(--ok); }
       <!-- KU5P -->
       <rect class="card" x="445" y="190" width="330" height="200" rx="8"/>
       <text class="t-card" x="465" y="230">KU5P card · xcku5p</text>
-      <text class="t-mono" x="465" y="250">ku5p_10g · VER 0x000A0002 · flash</text>
+      <text class="t-mono" x="465" y="250">ku5p_10g · VER 0x000A0003 · flash</text>
       <text class="t-mono" x="465" y="268">PCIe 01:00.0 · Gen3 x8</text>
       <text class="t-small" x="465" y="290">QSFP28 → 40G-to-4×10G breakout</text>
       <text class="t-small" x="465" y="308">No JTAG cable: load via fpgaflash</text>
@@ -119,9 +119,9 @@ svg .dot { fill: var(--ok); }
       <!-- K7 -->
       <rect class="card" x="445" y="450" width="330" height="150" rx="8"/>
       <text class="t-card" x="465" y="494">K7 card · xc7k325t</text>
-      <text class="t-mono" x="465" y="514">k7_link · VER 0x00050001 · flash</text>
+      <text class="t-mono" x="465" y="514">k7_echo 0x00060002 (JTAG) · flash k7_link 0x00050001</text>
       <text class="t-mono" x="465" y="532">PCIe 02:00.0 · Gen2 x4</text>
-      <text class="t-small" x="465" y="554">SFP A sends 1/s ARP heartbeat</text>
+      <text class="t-small" x="465" y="554">SFP A: echo for the latency test</text>
 
       <!-- JTAG -->
       <path class="jtag" d="M545 615 V600"/>
@@ -201,7 +201,7 @@ svg .dot { fill: var(--ok); }
         <thead><tr><th>Link</th><th>FPGA side</th><th>Partner</th><th>Last test</th><th>State</th></tr></thead>
         <tbody>
           <tr><td>KU5P end 1</td><td class="m">192.168.1.110</td><td>LAN switch</td><td>ping from oldgamer 3/3, 49 µs</td><td><span class="pill ok">passes frames</span></td></tr>
-          <tr><td>KU5P end 2</td><td class="m">10.20.0.2</td><td>K7 SFP A <span class="m">10.20.0.1</span></td><td>K7 ARP heartbeat 1/s, every one answered</td><td><span class="pill ok">passes frames</span></td></tr>
+          <tr><td>KU5P end 2</td><td class="m">10.20.0.2</td><td>K7 SFP A <span class="m">10.20.0.1</span></td><td>echo latency: 120,000 frames, 0 lost; ~400 ns to first byte back, ~353 ns cable + GT + PCS both ways</td><td><span class="pill ok">passes frames</span></td></tr>
           <tr><td>KU5P end 3</td><td class="m">10.30.0.1</td><td>zlab ens6 <span class="m">10.30.0.2</span></td><td>ping 5/5, 63 µs; 1472 B DF 3/3</td><td><span class="pill ok">passes frames</span></td></tr>
           <tr><td>KU5P end 4</td><td class="m">10.40.0.1</td><td>Proxmox vmbr1 <span class="m">10.40.0.2</span></td><td>ping from Proxmox 26/26</td><td><span class="pill ok">passes frames</span></td></tr>
           <tr><td>K7 SFP B</td><td class="m">10.10.0.1</td><td>zlab ens6d1 <span class="m">10.10.0.2</span></td><td>ping 3/3, 0.06 ms; jumbo 8972 B DF OK</td><td><span class="pill ok">passes frames</span></td></tr>
