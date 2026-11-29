@@ -63,19 +63,23 @@ oec is one static binary (glibc and libstdc++ linked in). Use one of two ways. B
 
 On oldgamer, as root (passwordless sudo). The ssh launch must not hold the channel open; see the lab-remote-testing notes: `cd` first, then `nohup` as a command of its own.
 
-    # once: deploy exlog (static, built on the VM)
-    scp ~/work/HW/ku5p_exchange/host/build/exlog oldgamer:exlog/   # mkdir -p ~/exlog first
+    # once per release, on the VM: build the host tools (static) and deploy them to ~/hwtools/bin on oldgamer
+    MK='docker run --rm --cpuset-cpus=0-13 --cpuset-mems=0 -u $(id -u):$(id -g) -v $PWD/..:/w -w /w/host hw-cxx:1 make'
+    cd ~/work/HW/ku5p_exchange/host && eval $MK && ./deploy.sh -n && ./deploy.sh   # exlog, exctl
+    cd ~/work/HW/k7_trader/host && eval $MK && ./deploy.sh -n && ./deploy.sh       # trlog, trctl
+    # deploy.sh refuses a stale build or uncommitted sources and writes <tool>.version next to each tool
+    ssh oldgamer 'cat ~/hwtools/bin/*.version'                    # what is installed (git describe, sha256)
     # per session
     ssh oldgamer "mkdir -p $R"                 # $R as defined at the top (same $S everywhere)
-    ssh oldgamer "sudo ~/exlog/exlog --stats > $R/stats-before.txt"            # counters, read-only
-    ssh oldgamer "cd $R || exit 1; sudo nohup ~/exlog/exlog -o ex.log --follow > exlog.out 2>&1 < /dev/null & echo \$! > exlog.pid"; date
+    ssh oldgamer "sudo ~/hwtools/bin/exlog --stats > $R/stats-before.txt"            # counters, read-only
+    ssh oldgamer "cd $R || exit 1; sudo nohup ~/hwtools/bin/exlog -o ex.log --follow > exlog.out 2>&1 < /dev/null & echo \$! > exlog.pid"; date
 
 - `exlog` refuses anything that isn't ku5p_exchange (ID KUPC, VERSION 0x0010xxxx, MAGIC EXCH). Only one drainer may run per card (lock file `/run/lock/fpgalog-<bdf>.lock`).
 - At the end, stop exactly that process by its recorded PID. Never use `pkill`/`killall`, which could hit another session's drainer:
 
       ssh oldgamer "sudo kill -INT \$(cat $R/exlog.pid)"
 
-  The PID is that of the root `sudo` wrapper, hence `sudo kill`; sudo passes the SIGINT on to exlog. This works because exlog installs its own SIGINT/SIGTERM handlers: a job started with `&` from a non-interactive shell otherwise ignores SIGINT. That was checked on oldgamer on 2026-11-29 with a stand-in that installs handlers; a plain `sleep` really does ignore it. exlog then prints the record count, log_seq gaps and LOG_DROPS to `exlog.out`, and exits 1 if anything was lost. Then run `sudo ~/exlog/exlog --stats > $R/stats-after.txt`.
+  The PID is that of the root `sudo` wrapper, hence `sudo kill`; sudo passes the SIGINT on to exlog. This works because exlog installs its own SIGINT/SIGTERM handlers: a job started with `&` from a non-interactive shell otherwise ignores SIGINT. That was checked on oldgamer on 2026-11-29 with a stand-in that installs handlers; a plain `sleep` really does ignore it. exlog then prints the record count, log_seq gaps and LOG_DROPS to `exlog.out`, and exits 1 if anything was lost. Then run `sudo ~/hwtools/bin/exlog --stats > $R/stats-after.txt`.
 - The PID file lives in the session directory `$R`, not in `~`, so two sessions can't overwrite each other's.
 - ⚠ Don't use `exlog --clear` during a session: its gap is explained, but it throws away the queued records.
 
@@ -147,12 +151,12 @@ Afterwards, copy both directories to the VM and merge the logs there:
 
 ## 6. Exchange control (exctl, oldgamer)
 
-`exctl` (ku5p_exchange/host, PR #39) writes the exchange's control registers. Every write is read back until the applied value matches, for up to 10 ms; a mismatch is `FAIL ... not applied`, exit 1. Run it as root on oldgamer; it refuses any card that isn't ku5p_exchange. Deploy it the same way as exlog: `scp ~/work/HW/ku5p_exchange/host/build/exctl oldgamer:exlog/`. `-n` prints the writes it would do and writes nothing.
+`exctl` (ku5p_exchange/host, PR #39) writes the exchange's control registers. Every write is read back until the applied value matches, for up to 10 ms; a mismatch is `FAIL ... not applied`, exit 1. Run it as root on oldgamer; it refuses any card that isn't ku5p_exchange. It is deployed with exlog by `ku5p_exchange/host/deploy.sh` (section 3) to `~/hwtools/bin`. `-n` prints the writes it would do and writes nothing.
 
-    sudo ~/exlog/exctl show          # read-only: epoch, SNAP_MS, LOG_CTRL, bands, halts, MD destinations
+    sudo ~/hwtools/bin/exctl show          # read-only: epoch, SNAP_MS, LOG_CTRL, bands, halts, MD destinations
 
 **Before trading** (read-only checks, compare with the reset values in ku5p_exchange/README.md):
-- **Bands:** every symbol is `10000 .. 14095`, which is what oec's flow and the trader parameters below assume. Changing one is a ⚠ write, `sudo ~/exlog/exctl band SYM BASE`. The exchange refuses it while orders rest on that symbol (`FAIL ... not applied`).
+- **Bands:** every symbol is `10000 .. 14095`, which is what oec's flow and the trader parameters below assume. Changing one is a ⚠ write, `sudo ~/hwtools/bin/exctl band SYM BASE`. The exchange refuses it while orders rest on that symbol (`FAIL ... not applied`).
 - **Halts:** no symbol is halted. ⚠ `exctl halt SYM on|off`; a halted symbol rejects new orders with `'J'` `'H'` and still accepts cancels.
 - **MD destinations:** both lanes are on, port 9100, with these addresses:
 
@@ -163,13 +167,13 @@ Afterwards, copy both directories to the VM and merge the logs there:
 
   If one differs (⚠ state-changing), set it with:
 
-      sudo ~/exlog/exctl md 1 ip=10.20.0.1 mac=02:4B:37:00:00:6E port=9100 on
-      sudo ~/exlog/exctl md 2 ip=10.30.0.2 mac=24:8A:07:6E:19:B0 port=9100 on
+      sudo ~/hwtools/bin/exctl md 1 ip=10.20.0.1 mac=02:4B:37:00:00:6E port=9100 on
+      sudo ~/hwtools/bin/exctl md 2 ip=10.30.0.2 mac=24:8A:07:6E:19:B0 port=9100 on
 
   While its fields change, an enabled lane is disabled first and re-enabled last, so no MD goes to a half-written destination.
 - **SNAP_MS:** must be 1, the 1 ms snapshot heartbeat that both consumers rely on after a gap. ⚠ `exctl snap-ms N`; 0 (off) is for bring-up only.
 
-⚠ **CLEAR:** `sudo ~/exlog/exctl clear --yes` cancels **every** resting order of **every** session, the K7 trader's and oec's included. The epoch changes, and MD seq, order refs, match ids and the session table restart.
+⚠ **CLEAR:** `sudo ~/hwtools/bin/exctl clear --yes` cancels **every** resting order of **every** session, the K7 trader's and oec's included. The epoch changes, and MD seq, order refs, match ids and the session table restart.
 - **Warn first:** warn the lead and R3 before using it, and note the time in `notes.txt`.
 - **What it does:** exctl writes `"CLR!"` and waits until `EPOCH` has changed; it refuses without `--yes`.
 - **Logs:** `exlog` keeps draining across a CLEAR, because log_seq doesn't restart.
@@ -181,7 +185,7 @@ The trader runs on the K7 card in oldgamer (PCI 02:00.0, 10ee:7022). SFP A is 10
 
 - **Map:** R3's `k7_trader/README.md` has the map and owns the design.
 - **Tools:** `trlog` drains the trader's log and shows its counters. `trctl` (PR #39) writes its parameters with the same read-back (it polls the applied value, which lags the write; a grown `WR_LOST` or a set STATUS bit 1 means **lost**, exit 1).
-- **Deploy:** copy both to `~/trlog/` on oldgamer.
+- **Deploy:** `k7_trader/host/deploy.sh` copies both to `~/hwtools/bin` on oldgamer (section 3).
 
 ### 7.1 Hand-off: loading the trader (R3)
 
@@ -196,15 +200,15 @@ The load is volatile over JTAG (R3's procedure, from k7_trader/README.md "Load")
 
 After R3 reports it loaded, check it read-only:
 
-    sudo ~/trlog/trctl show          # refuses unless ID K7PC, VERSION 0x0011xxxx, MAGIC "TRDR"
+    sudo ~/hwtools/bin/trctl show          # refuses unless ID K7PC, VERSION 0x0011xxxx, MAGIC "TRDR"
                                      # expect: KILL off, USER 100, RATE 1/ms, SFP A link up, all symbols disabled
-    sudo ~/trlog/trlog --stats       # counters, T2T, POS / EDGE, WR_LOST 0
+    sudo ~/hwtools/bin/trlog --stats       # counters, T2T, POS / EDGE, WR_LOST 0
 
 ### 7.2 Bring-up order
 
 The order is chosen so that the trader can't trade on half-written settings: kill first, kill off last. All steps are ⚠ state-changing.
 
-    T="sudo $HOME/trlog/trctl"
+    T="sudo $HOME/hwtools/bin/trctl"
     $T kill on                                   # 1. orders are dropped at the kill gate from now on
     $T set 0 fv=12060 edge=2 clip=5 max_pos=50   # 2. per symbol (one line per symbol used)
     $T user 100                                  # 3. user id in the trader's orders (bots 100..109)
@@ -223,8 +227,8 @@ The order is chosen so that the trader can't trade on half-written settings: kil
 
 Run the trader's drainer next to exlog. The two use separate per-card locks, so they can run at the same time.
 
-    ssh oldgamer "cd $R || exit 1; sudo nohup ~/trlog/trlog -o tr.log --follow > trlog.out 2>&1 < /dev/null & echo \$! > trlog.pid"
-    ssh oldgamer "sudo ~/trlog/trlog --stats"    # read-only, works while the drainer runs
+    ssh oldgamer "cd $R || exit 1; sudo nohup ~/hwtools/bin/trlog -o tr.log --follow > trlog.out 2>&1 < /dev/null & echo \$! > trlog.pid"
+    ssh oldgamer "sudo ~/hwtools/bin/trlog --stats"    # read-only, works while the drainer runs
 
 - **Decisions:** `trlog --decode` (or `oec log-dump tr.log` afterwards) shows each evaluation, for example `eval sym 0 B fired fv 12060 qty 5`. A reason is logged only when it changes: edge-not-met, position-limit, rate-limit, order-outstanding, kill-switch, disabled, top-unknown.
 - **Positions:** `position sym 0 = 15 (fill qty 5)` on every fill. In `--stats`, the `pos` column and `edge_buy` / `edge_sell` give the realised edge per symbol.
@@ -233,11 +237,11 @@ Run the trader's drainer next to exlog. The two use separate per-card locks, so 
 
 ### 7.4 Emergency stop
 
-    sudo ~/trlog/trctl kill on        # verified: polls until KILL reads 1, exit 0
+    sudo ~/hwtools/bin/trctl kill on        # verified: polls until KILL reads 1, exit 0
 
 - **Verify:** `trctl kill on` exits 0 only once KILL reads back 1. The trader then sends no more orders: in `trlog --stats`, `ORDERS` stops growing and `KILL_DROPS` counts the orders the gate dropped.
 - **If trctl fails** (exit 1 or 2):
-  1. `sudo ~/exlog/exctl halt SYM on` for each symbol. The exchange then rejects every new order with `'H'`, and cancels still work.
+  1. `sudo ~/hwtools/bin/exctl halt SYM on` for each symbol. The exchange then rejects every new order with `'H'`, and cancels still work.
   2. Last resort: `sudo ~/ku5p_pcie/bin/fpgaflash -b k7 reboot` returns the K7 to its flash image, which isn't a trader. This needs R3's OK, as for any load.
 - **Afterwards:** kill stays on until the bring-up order of 7.2 is run again, ending with `kill off`.
 
