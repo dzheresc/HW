@@ -25,10 +25,10 @@ On the FPGA the RTL logger makes the copies and the 0x10 decisions are not emitt
 | 0x20 | 4 | book full (first `'F'` since a slot was last free) | 0 | symbol | capacity | input |
 | 0x30 | 1 | band change ignored (orders resting, symbol ≥ NSYM, or band past 2^32-1) | base | symbol | 0 | input |
 | 0x30 | 2 | unknown CTRL type, or halt for symbol ≥ NSYM | type | symbol | 0 | input |
-| 0x30 | 16..20 | transport: bad magic / version / length / count, unknown port | peer | peer port | the bad value | first 32 bytes of the datagram |
-| 0x30 | 21 | session table full | peer | peer port | sessions | first 32 bytes |
-| 0x30 | 22 | engine input FIFO full (RTL) | peer | peer port | - | - |
-| 0x30 | 23 | socket error (exsim) | peer | peer port | errno | the header |
+| 0x30 | 0x0110..0x0114 | transport: bad magic / version / length / count, unknown port | peer | peer port | the bad value | first 32 bytes of the datagram |
+| 0x30 | 0x0115 | session table full | peer | peer port | sessions | first 32 bytes |
+| 0x30 | 0x0116 | engine input FIFO full (RTL) | peer | peer port | - | - |
+| 0x30 | 0x0117 | socket error (exsim) | peer | peer port | errno | the header |
 | 0x10 | 1 | reject | 0 | 0 | reason char | input |
 | 0x10 | 2 | accept | order ref | 0 | slot | input |
 | 0x10 | 3 | match | aggressor ref | 0 | match id | the MD `'E'` |
