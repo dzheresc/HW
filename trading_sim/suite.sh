@@ -10,6 +10,7 @@ done
 LIST=("$@")
 [ ${#LIST[@]} -gt 0 ] || for f in "$HERE"/configs/scenarios/*.conf; do LIST+=("$(basename "$f" .conf)"); done
 [ -n "$OUT" ] || OUT=$(mktemp -d /tmp/trading_suite.XXXXXX)
+mkdir -p "$OUT" || exit 2
 fail=0; rows=()
 for s in "${LIST[@]}"; do
   t0=$(date +%s)
