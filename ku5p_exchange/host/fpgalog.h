@@ -36,9 +36,18 @@ constexpr uint32_t R_ID = 0x000, R_VER = 0x004;
 constexpr uint32_t R_LOG_COUNT = 0xE00;  // complete records waiting in the FIFO (read restarts a partial record)
 constexpr uint32_t R_LOG_DATA = 0xE04;   // 16 reads = one record, little-endian words; popped on the 16th
 constexpr uint32_t R_LOG_DROPS = 0xE08;  // records dropped because the FIFO was full (cumulative)
-constexpr uint32_t R_LOG_CTRL = 0xE0C;   // enable bit per kind + LOG_CLEAR (layout TBD: read-only here)
+constexpr uint32_t R_LOG_CTRL = 0xE0C;   // bits 0..8 enable kinds (kLogKinds order), bit 31 LOG_CLEAR
+constexpr uint32_t R_MAGIC = 0xE28;      // design magic ("EXCH" / "TRDR")
+constexpr uint32_t R_LOG_SEQ = 0xE34;    // last log_seq assigned (also to dropped records)
+constexpr uint32_t kCtrlClear = 1u << 31;  // write 1: empties the FIFO, zeroes LOG_DROPS, self-clears
+constexpr uint32_t kCtrlEnableMask = 0x1FF;  // reset value: all kinds on
+// LOG_CTRL enable bit i <-> record kind kLogKinds[i] (protocol.md "Logging").
+constexpr uint8_t kLogKinds[9] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x10, 0x20, 0x30, 0x40};
+constexpr uint16_t kCodeRegWrite = 0x0100;  // kind 0x20: PCIe register write, peer_ip = offset, aux = value
 constexpr size_t kBarBytes = 4096;
 constexpr uint32_t kAllOnes = 0xFFFFFFFFu;
+
+class Bar;
 
 // What a front end drains.
 struct Target {
@@ -47,8 +56,36 @@ struct Target {
   uint16_t vendor, device;
   uint32_t id;            // BAR0 0x000 board ID ("KUPC" / "K7PC")
   uint16_t ver_major;     // VERSION >> 16 = design family
+  uint32_t magic;         // BAR0 R_MAGIC
   uint8_t component;      // tp::kCompExchange / kCompTrader
+  void (*stats)(Bar&) = nullptr;  // --stats: print the design's counters (read-only), or null
+  // Design-specific text for event records (kinds 0x10..0x40, incl. register names in 0x20/0x0100);
+  // return "" to use the generic decoding.
+  std::string (*describe)(const tp::LogRecord&) = nullptr;
 };
+
+inline const Target* g_target = nullptr;  // set by run(); used by fmt_record()
+
+// Names of the log registers shared by both designs ("" = not one of them).
+inline std::string log_reg_name(uint32_t off) {
+  switch (off) {
+    case R_LOG_COUNT: return "LOG_COUNT";
+    case R_LOG_DATA: return "LOG_DATA";
+    case R_LOG_DROPS: return "LOG_DROPS";
+    case R_LOG_CTRL: return "LOG_CTRL";
+    case R_MAGIC: return "MAGIC";
+    case R_LOG_SEQ: return "LOG_SEQ";
+  }
+  return "";
+}
+// "reg write 0xE0C LOG_CTRL = 0x800001FF (LOG_CLEAR)" with an optional register name.
+inline std::string reg_write_text(uint32_t off, uint32_t v, const std::string& name) {
+  char b[160];
+  std::snprintf(b, sizeof b, "reg write 0x%03X%s%s = 0x%X", off, name.empty() ? "" : " ", name.c_str(), v);
+  std::string s = b;
+  if (off == R_LOG_CTRL && (v & kCtrlClear)) s += " (LOG_CLEAR)";
+  return s;
+}
 
 [[noreturn]] inline void die(const std::string& m) { throw std::runtime_error(m); }
 
@@ -57,6 +94,7 @@ class Bar {
  public:
   virtual ~Bar() = default;
   virtual uint32_t rd(uint32_t off) = 0;
+  virtual void wr(uint32_t off, uint32_t v) = 0;
   virtual std::string where() const = 0;
 };
 
@@ -79,7 +117,10 @@ class SysfsBar : public Bar {
     munmap(const_cast<uint32_t*>(p_), kBarBytes);
     close(fd_);
   }
+  // 32-bit volatile accesses only: a 64-bit read of LOG_DATA would also hit the next register
+  // (protocol.md). Each call is exactly one 4-byte MMIO load or store.
   uint32_t rd(uint32_t off) override { return p_[off / 4]; }
+  void wr(uint32_t off, uint32_t v) override { p_[off / 4] = v; }
   std::string where() const override { return bdf_; }
 
  private:
@@ -95,10 +136,16 @@ class SysfsBar : public Bar {
 //     FIFO that fills while it is drained) and restarts a partially read record at word 0;
 //   - LOG_DATA returns the next word of the head record and pops it on the 16th word;
 //   - every `drop_every`-th record is "dropped" (never enters the FIFO) and LOG_DROPS in the file is
-//     incremented, as the FPGA does when the FIFO is full.
+//     incremented, as the FPGA does when the FIFO is full;
+//   - `preload` records are already in the FIFO when the tool starts;
+//   - LOG_SEQ is the log_seq of the last record that arrived or was dropped;
+//   - a LOG_CTRL write stores the enables (records of disabled kinds are no longer logged and use no
+//     log_seq) and, with bit 31, empties the FIFO and zeroes LOG_DROPS (log_seq continues, leaving a
+//     gap); every register write is itself logged (kind 0x20 code 0x0100) when kind 0x20 is enabled.
 class FakeBar : public Bar {
  public:
-  FakeBar(const std::string& bar_file, const std::string& fifo_file, uint32_t visible, uint32_t drop_every)
+  FakeBar(const std::string& bar_file, const std::string& fifo_file, uint32_t visible, uint32_t drop_every,
+          uint32_t preload)
       : file_(bar_file), visible_(visible ? visible : 0xFFFFFFFFu), drop_every_(drop_every) {
     fd_ = open(bar_file.c_str(), O_RDWR);
     if (fd_ < 0) die("open fake BAR " + bar_file + ": " + strerror(errno));
@@ -114,12 +161,13 @@ class FakeBar : public Bar {
       uint32_t n = 0;
       while (f.read(reinterpret_cast<char*>(&r), sizeof r)) {
         if (drop_every_ && ++n % drop_every_ == 0) {
-          dropped_.push_back(pending_.size());  // dropped just before this position
+          dropped_.push_back({pending_.size(), r.log_seq});  // dropped just before this position
           continue;
         }
         pending_.push_back(r);
       }
     }
+    arrive(preload);  // already in the FIFO when the tool starts
   }
   ~FakeBar() override {
     munmap(const_cast<uint32_t*>(p_), kBarBytes);
@@ -128,43 +176,90 @@ class FakeBar : public Bar {
   uint32_t rd(uint32_t off) override {
     if (off == R_LOG_COUNT) {
       word_ = 0;  // restart a partial record
-      // Make up to `visible` more records "arrive"; count drops that happened before them.
-      size_t target = std::min(pending_.size(), size_t(head_ + avail_) + visible_);
-      while (arrived_ < target) {
-        while (di_ < dropped_.size() && dropped_[di_] <= arrived_) {
-          p_[R_LOG_DROPS / 4] = p_[R_LOG_DROPS / 4] + 1;
-          di_++;
-        }
-        arrived_++;
-      }
-      if (arrived_ == pending_.size())  // drops after the last record happen too
-        for (; di_ < dropped_.size(); di_++) p_[R_LOG_DROPS / 4] = p_[R_LOG_DROPS / 4] + 1;
-      avail_ = uint32_t(arrived_ - head_);
-      return avail_;
+      arrive(visible_);  // up to `visible` more records arrive
+      return uint32_t(fifo_.size() - head_);
     }
+    if (off == R_LOG_SEQ) return last_seq_;
     if (off == R_LOG_DATA) {
-      if (head_ >= arrived_) return 0;  // empty FIFO: hardware returns 0 (no pop)
+      if (head_ >= fifo_.size()) return 0;  // empty FIFO: hardware returns 0 and does not advance
       uint32_t w;
-      std::memcpy(&w, reinterpret_cast<const uint8_t*>(&pending_[head_]) + 4 * word_, 4);
+      std::memcpy(&w, reinterpret_cast<const uint8_t*>(&fifo_[head_]) + 4 * word_, 4);
       if (++word_ == 16) {
         word_ = 0;
         head_++;
-        if (avail_) avail_--;
       }
       return w;
     }
     return p_[off / 4];
   }
+  void wr(uint32_t off, uint32_t v) override {
+    writes.push_back({off, v});
+    if (off == R_LOG_CTRL) {
+      if (v & kCtrlClear) {
+        head_ = fifo_.size();  // FIFO emptied (log_seq is not reset: the cleared records leave a gap)
+        word_ = 0;
+        p_[R_LOG_DROPS / 4] = 0;
+      }
+      p_[off / 4] = v & ~kCtrlClear;  // LOG_CLEAR self-clears
+    } else {
+      p_[off / 4] = v;
+    }
+    // Every PCIe write is logged: kind 0x20 code 0x0100, peer_ip = offset, aux = value. It takes the
+    // next log_seq; later records from the file are renumbered after it.
+    if (!enabled(tp::kLogState)) return;  // kind 0x20 disabled (after this very write): not logged
+    tp::LogRecord r{};
+    r.component = component_;
+    r.kind = tp::kLogState;
+    r.code = kCodeRegWrite;
+    r.log_seq = ++last_seq_;
+    r.peer_ip = off;
+    r.aux = v;
+    seq_shift_++;
+    fifo_.push_back(r);
+  }
+  uint8_t component_ = 0;  // for the register-write records (set by the front end)
+  std::vector<std::pair<uint32_t, uint32_t>> writes;
   std::string where() const override { return "fake " + file_; }
 
  private:
+  void arrive(size_t k) {
+    size_t target = std::min(pending_.size(), arrived_ + k);
+    while (arrived_ < target) {
+      while (di_ < dropped_.size() && dropped_[di_].first <= arrived_) {
+        p_[R_LOG_DROPS / 4] = p_[R_LOG_DROPS / 4] + 1;
+        last_seq_ = uint32_t(int64_t(dropped_[di_].second) + seq_shift_);
+        di_++;
+      }
+      tp::LogRecord r = pending_[arrived_];
+      r.log_seq = uint32_t(int64_t(r.log_seq) + seq_shift_);
+      if (enabled(r.kind)) {
+        last_seq_ = r.log_seq;
+        fifo_.push_back(r);
+      } else {
+        seq_shift_--;  // a disabled kind is not logged at all: it consumes no log_seq
+      }
+      arrived_++;
+    }
+    if (arrived_ == pending_.size())  // drops after the last record happen too
+      for (; di_ < dropped_.size(); di_++) {
+        p_[R_LOG_DROPS / 4] = p_[R_LOG_DROPS / 4] + 1;
+        last_seq_ = uint32_t(int64_t(dropped_[di_].second) + seq_shift_);
+      }
+  }
+  bool enabled(uint8_t kind) const {
+    uint32_t en = p_[R_LOG_CTRL / 4];
+    for (int i = 0; i < 9; i++)
+      if (kLogKinds[i] == kind) return en & (1u << i);
+    return true;
+  }
   std::string file_;
   int fd_ = -1;
   volatile uint32_t* p_ = nullptr;
-  std::vector<tp::LogRecord> pending_;
-  std::vector<size_t> dropped_;
+  std::vector<tp::LogRecord> pending_, fifo_;
+  std::vector<std::pair<size_t, uint32_t>> dropped_;  // (position, log_seq)
   size_t head_ = 0, arrived_ = 0, di_ = 0;
-  uint32_t avail_ = 0, word_ = 0, visible_, drop_every_;
+  uint32_t word_ = 0, visible_, drop_every_, last_seq_ = 0;
+  int64_t seq_shift_ = 0;  // renumbering after inserted register-write records / skipped kinds
 };
 
 // ---- device selection (as fpgaflash) ---------------------------------------------------------
@@ -315,6 +410,12 @@ inline std::string fmt_record(const tp::LogRecord& r) {
       return s + b + peer;
     }
     default: {
+      if (g_target && g_target->describe) {
+        std::string d = g_target->describe(r);
+        if (!d.empty()) return s + d;
+      }
+      if (r.kind == tp::kLogState && r.code == kCodeRegWrite)
+        return s + reg_write_text(r.peer_ip, r.aux, log_reg_name(r.peer_ip));
       uint32_t w[8];
       std::memcpy(w, r.msg, 32);
       // Event codes are per component (each README); printed numerically.
@@ -330,9 +431,10 @@ inline volatile std::sig_atomic_t g_stop = 0;
 
 struct Options {
   std::string bdf, out, fake_bar, fake_fifo;
-  bool decode = false, follow = false, quiet = false, force_ver = false;
+  bool decode = false, follow = false, quiet = false, clear = false, stats = false;
+  int enable = -1;  // LOG_CTRL enable mask to write (-1 = leave)
   int expect_major = -1;
-  uint32_t batch = 256, visible = 0, drop_every = 0;
+  uint32_t batch = 256, visible = 0, drop_every = 0, preload = 0;
   double duration = 0;
   int interval_us = 1000;
 };
@@ -346,8 +448,11 @@ inline void usage(const Target& t) {
                "  --decode      also decode to stdout when -o is given\n"
                "  --follow      keep polling until Ctrl-C / --duration (default: drain once and exit)\n"
                "  --batch N     at most N records per LOG_COUNT read (256)\n"
+               "  --stats       print the design's BAR0 counters (read-only) and exit\n"
+               "  --clear       LOG_CLEAR first: empty the FIFO, zero LOG_DROPS (log_seq continues)\n"
+               "  --enable K,.. set the LOG_CTRL kind enables first (all | none | 0x01,0x02,..,0x40)\n"
                "  --expect-major 0xNNNN  accept another VERSION family (bring-up only)\n"
-               "  test: --fake-bar FILE [--fake-fifo RECORDS] [--fake-visible N] [--fake-drop-every N]\n",
+               "  test: --fake-bar FILE [--fake-fifo RECORDS] [--fake-visible N] [--fake-drop-every N] [--fake-preload N]\n",
                t.tool, t.tool, t.design);
 }
 
@@ -362,7 +467,29 @@ inline uint32_t num(const char* opt, const char* v) {
   return uint32_t(x);
 }
 
+// "all" | "none" | comma list of record kinds (0x01..0x05, 0x10, 0x20, 0x30, 0x40) -> LOG_CTRL bits.
+inline uint32_t parse_enable(const std::string& s) {
+  if (s == "all") return kCtrlEnableMask;
+  if (s == "none") return 0;
+  uint32_t m = 0;
+  size_t p = 0;
+  while (p <= s.size()) {
+    size_t e = s.find(',', p);
+    std::string k = s.substr(p, e == std::string::npos ? std::string::npos : e - p);
+    uint32_t v = num("--enable", k.c_str());
+    int bit = -1;
+    for (int i = 0; i < 9; i++)
+      if (kLogKinds[i] == v) bit = i;
+    if (bit < 0) die("--enable: " + k + " is not a log kind (0x01..0x05, 0x10, 0x20, 0x30, 0x40)");
+    m |= 1u << bit;
+    if (e == std::string::npos) break;
+    p = e + 1;
+  }
+  return m;
+}
+
 inline int run(const Target& t, int argc, char** argv) {
+  g_target = &t;
   Options o;
   bool list = false;
   try {
@@ -375,6 +502,9 @@ inline int run(const Target& t, int argc, char** argv) {
       else if (a == "--follow") o.follow = true;
       else if (a == "--quiet" || a == "-q") o.quiet = true;
       else if (a == "--list") list = true;
+      else if (a == "--clear") o.clear = true;
+      else if (a == "--stats") o.stats = true;
+      else if (a == "--enable") { const char* v = val(); if (!v) die("--enable needs a value"); o.enable = int(parse_enable(v)); }
       else if (a == "--duration") { const char* v = val(); if (!v) die("--duration needs a value"); o.duration = std::atof(v); }
       else if (a == "--interval-us") o.interval_us = int(num("--interval-us", val()));
       else if (a == "--batch") o.batch = num("--batch", val());
@@ -383,6 +513,7 @@ inline int run(const Target& t, int argc, char** argv) {
       else if (a == "--fake-fifo") { const char* v = val(); if (!v) die("--fake-fifo needs a file"); o.fake_fifo = v; }
       else if (a == "--fake-visible") o.visible = num("--fake-visible", val());
       else if (a == "--fake-drop-every") o.drop_every = num("--fake-drop-every", val());
+      else if (a == "--fake-preload") o.preload = num("--fake-preload", val());
       else if (a == "-h" || a == "--help") { usage(t); return 0; }
       else { usage(t); die("unknown argument " + a); }
     }
@@ -395,7 +526,11 @@ inline int run(const Target& t, int argc, char** argv) {
     }
     std::unique_ptr<Bar> bar;
     if (!o.fake_bar.empty()) {
-      bar.reset(new FakeBar(o.fake_bar, o.fake_fifo, o.visible, o.drop_every));
+      {
+        auto* fb = new FakeBar(o.fake_bar, o.fake_fifo, o.visible, o.drop_every, o.preload);
+        fb->component_ = t.component;
+        bar.reset(fb);
+      }
     } else {
       std::string bdf = o.bdf;
       if (!bdf.empty() && bdf.find(':') == bdf.rfind(':')) bdf = "0000:" + bdf;
@@ -421,16 +556,39 @@ inline int run(const Target& t, int argc, char** argv) {
     uint32_t id = bar->rd(R_ID), ver = bar->rd(R_VER);
     if (id == kAllOnes && ver == kAllOnes) die("BAR0 reads all-ones: link down or device gone");
     uint16_t want = o.expect_major >= 0 ? uint16_t(o.expect_major) : t.ver_major;
-    if (id != t.id || (ver >> 16) != want) {
-      char b[200];
-      std::snprintf(b, sizeof b, "%s: ID 0x%08x VERSION 0x%08x is not %s (want ID 0x%08x, VERSION 0x%04xxxxx)",
-                    bar->where().c_str(), id, ver, t.design, t.id, want);
+    uint32_t magic = (id == t.id && (ver >> 16) == want) ? bar->rd(R_MAGIC) : 0;
+    if (id != t.id || (ver >> 16) != want || magic != t.magic) {
+      char b[240];
+      std::snprintf(b, sizeof b,
+                    "%s: ID 0x%08x VERSION 0x%08x MAGIC 0x%08x is not %s (want ID 0x%08x, VERSION 0x%04xxxxx, MAGIC 0x%08x)",
+                    bar->where().c_str(), id, ver, magic, t.design, t.id, want, t.magic);
       die(b);
     }
-    uint32_t ctrl = bar->rd(R_LOG_CTRL), drops0 = bar->rd(R_LOG_DROPS);
-    if (!o.quiet)
-      std::fprintf(stderr, "%s: %s on %s, VERSION 0x%08x, LOG_CTRL 0x%08x, LOG_DROPS %u\n", t.tool, t.design,
-                   bar->where().c_str(), ver, ctrl, drops0);
+    if (o.stats) {  // read-only: no FIFO access, no writes
+      if (!t.stats) die(std::string("--stats: no counter map for ") + t.design + " yet");
+      if (o.clear || o.enable >= 0) die("--stats cannot be combined with --clear / --enable");
+      t.stats(*bar);
+      return 0;
+    }
+    // Optional control writes (the FPGA logs every one as kind 0x20 code 0x0100).
+    if (o.enable >= 0 || o.clear) {
+      uint32_t cur = bar->rd(R_LOG_CTRL) & kCtrlEnableMask;
+      uint32_t v = (o.enable >= 0 ? uint32_t(o.enable) : cur) | (o.clear ? kCtrlClear : 0);
+      bar->wr(R_LOG_CTRL, v);
+      if (!o.quiet) std::fprintf(stderr, "%s: LOG_CTRL <- 0x%08x%s\n", t.tool, v, o.clear ? " (LOG_CLEAR)" : "");
+    }
+    uint32_t ctrl = bar->rd(R_LOG_CTRL), drops0 = bar->rd(R_LOG_DROPS), seq0 = bar->rd(R_LOG_SEQ);
+    if (!o.quiet) {
+      std::string en;
+      for (int i = 0; i < 9; i++)
+        if (ctrl & (1u << i)) {
+          char k[8];
+          std::snprintf(k, sizeof k, "%s0x%02x", en.empty() ? "" : ",", kLogKinds[i]);
+          en += k;
+        }
+      std::fprintf(stderr, "%s: %s on %s, VERSION 0x%08x, LOG_CTRL 0x%08x (kinds %s), LOG_DROPS %u, LOG_SEQ %u\n",
+                   t.tool, t.design, bar->where().c_str(), ver, ctrl, en.empty() ? "none" : en.c_str(), drops0, seq0);
+    }
 
     FILE* out = nullptr;
     if (!o.out.empty()) {
@@ -441,7 +599,7 @@ inline int run(const Target& t, int argc, char** argv) {
     std::signal(SIGINT, [](int) { g_stop = 1; });
     std::signal(SIGTERM, [](int) { g_stop = 1; });
 
-    uint64_t n = 0, gaps = 0, lost = 0, other_comp = 0;
+    uint64_t n = 0, gaps = 0, lost = 0, other_comp = 0, clear_gaps = 0;
     uint32_t last_seq = 0;
     bool have_seq = false;
     timespec t0;
@@ -451,11 +609,18 @@ inline int run(const Target& t, int argc, char** argv) {
       clock_gettime(CLOCK_MONOTONIC, &t1);
       return double(t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
     };
+    uint64_t tail_lost = 0;
+    uint32_t drops_base = drops0;  // LOG_DROPS value that means "nothing new dropped"
     while (!g_stop) {
       if (o.duration > 0 && elapsed() >= o.duration) break;
+      // LOG_SEQ before LOG_COUNT: a record numbered by then is either in the FIFO or dropped.
+      uint32_t seqnow = bar->rd(R_LOG_SEQ);
       uint32_t cnt = bar->rd(R_LOG_COUNT);
       if (cnt == kAllOnes) die("LOG_COUNT reads all-ones: link down or device gone");
       if (cnt == 0) {
+        // FIFO empty: everything numbered up to LOG_SEQ that we have not seen was dropped. This also
+        // reveals drops after the last record, which no log_seq gap can show.
+        tail_lost = have_seq && seqnow > last_seq ? seqnow - last_seq : 0;
         if (!o.follow) break;
         if (out) std::fflush(out);
         usleep(useconds_t(o.interval_us));
@@ -470,15 +635,28 @@ inline int run(const Target& t, int argc, char** argv) {
         n++;
         if (r.component != t.component) other_comp++;
         if (have_seq && r.log_seq != last_seq + 1) {
-          gaps++;
           uint32_t miss = r.log_seq > last_seq ? r.log_seq - last_seq - 1 : 0;
-          lost += miss;
-          if (!o.quiet)
-            std::fprintf(stderr, "%s: WARNING log_seq gap: %u -> %u (%u records lost; LOG_DROPS now %u)\n", t.tool,
-                         last_seq, r.log_seq, miss, bar->rd(R_LOG_DROPS));
+          // A LOG_CLEAR discards the FIFO; its own register-write record comes right after the gap.
+          bool by_clear = r.kind == tp::kLogState && r.code == kCodeRegWrite && r.peer_ip == R_LOG_CTRL &&
+                          (r.aux & kCtrlClear);
+          if (by_clear) {
+            clear_gaps++;
+            if (!o.quiet)
+              std::fprintf(stderr, "%s: log_seq gap %u -> %u explained by LOG_CLEAR (%u records cleared)\n", t.tool,
+                           last_seq, r.log_seq, miss);
+          } else {
+            gaps++;
+            lost += miss;
+            if (!o.quiet)
+              std::fprintf(stderr, "%s: WARNING log_seq gap: %u -> %u (%u records lost; LOG_DROPS now %u)\n", t.tool,
+                           last_seq, r.log_seq, miss, bar->rd(R_LOG_DROPS));
+          }
         }
+        if (r.kind == tp::kLogState && r.code == kCodeRegWrite && r.peer_ip == R_LOG_CTRL && (r.aux & kCtrlClear))
+          drops_base = 0;  // LOG_CLEAR zeroed LOG_DROPS
         last_seq = r.log_seq;
         have_seq = true;
+        tail_lost = 0;
         if (out) std::fwrite(&r, sizeof r, 1, out);
         if (o.decode) std::printf("%s\n", fmt_record(r).c_str());
       }
@@ -486,13 +664,18 @@ inline int run(const Target& t, int argc, char** argv) {
     if (out) std::fclose(out);
     std::fflush(stdout);
     uint32_t drops1 = bar->rd(R_LOG_DROPS);
-    if (!o.quiet || gaps || drops1 != drops0)
+    if (drops1 < drops_base) drops_base = 0;  // zeroed by a LOG_CLEAR whose record we did not see
+    uint32_t new_drops = drops1 - drops_base;
+    bool inexact = gaps || tail_lost || new_drops;
+    if (!o.quiet || inexact)
       std::fprintf(stderr,
-                   "%s: %llu records in %.2f s, log_seq gaps %llu (%llu lost), LOG_DROPS %u -> %u (+%u)%s%s\n", t.tool,
-                   (unsigned long long)n, elapsed(), (unsigned long long)gaps, (unsigned long long)lost, drops0, drops1,
-                   drops1 - drops0, other_comp ? ", WARNING records of another component" : "",
-                   (gaps || drops1 != drops0) ? " -- replay is not exact" : "");
-    return gaps || drops1 != drops0 ? 1 : 0;
+                   "%s: %llu records in %.2f s, log_seq gaps %llu (%llu lost), LOG_CLEAR gaps %llu, lost after the "
+                   "last record %llu (LOG_SEQ %u), LOG_DROPS %u -> %u (+%u)%s%s\n",
+                   t.tool, (unsigned long long)n, elapsed(), (unsigned long long)gaps, (unsigned long long)lost,
+                   (unsigned long long)clear_gaps, (unsigned long long)tail_lost, bar->rd(R_LOG_SEQ), drops0, drops1,
+                   new_drops,
+                   other_comp ? ", WARNING records of another component" : "", inexact ? " -- replay is not exact" : "");
+    return inexact ? 1 : 0;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s: %s\n", t.tool, e.what());
     return 2;

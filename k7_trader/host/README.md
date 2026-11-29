@@ -5,7 +5,7 @@
 - It appends the raw 64-byte records to a file and/or decodes them to stdout.
 - It warns on `log_seq` gaps and reports `LOG_DROPS`.
 
-The core is `fpgalog.h` (sha256 prefix `ff15dcceee6a7f3f`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `trlog.cpp` only names the target.
+The core is `fpgalog.h` (sha256 prefix `35e1ed3100c2b973`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `trlog.cpp` only names the target.
 
 ## Build
 
@@ -24,6 +24,13 @@ This produces `build/trlog`, a static binary; copy it to oldgamer. Don't build o
 
 Options:
 - `-d BDF`: pick the device when there are several.
+- `--clear`, `--enable K,...`: see Safety.
+- `--stats`: print the trader's BAR0 state and exit. Read-only: no FIFO access, no writes. Map: R3's `k7_trader/README.md`, tx-k7-shell d569355. It shows:
+  - STATUS, KILL, USER and RATE;
+  - the counters at EC0..EEC;
+  - the per-symbol FV/EDGE/CLIP/MAX_POS/ENABLE (stride 0x20);
+  - tick-to-trade count/min/max/mean in cycles and ns (6.4 ns per counted cycle);
+  - the non-zero 4-cycle histogram bins.
 - `--batch N`: at most N records per `LOG_COUNT` read (default 256).
 - `--interval-us N`: poll interval while the FIFO is empty (default 1000).
 - `--quiet`.
@@ -34,10 +41,14 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
 
 ## Safety
 
-- **Device check:** before touching the FIFO, trlog checks the PCI ID, the BAR0 ID register (0x000) and the VERSION family (`VERSION >> 16`). It refuses any other design, because a `LOG_DATA` read on a wrong design could have side effects.
-- **VERSION family:** the expected value `0x0011` is **provisional** until the design's BAR0 map assigns one. `--expect-major 0xNNNN` overrides it, for bring-up only.
+- **Device check:** before touching the FIFO, trlog checks the PCI ID, the BAR0 ID register (0x000), the VERSION family (`VERSION >> 16` = `0x0011`) and MAGIC (0xE28 = "TRDR" (0x54524452)). It refuses any other design, because a `LOG_DATA` read on a wrong design could have side effects. `--expect-major 0xNNNN` overrides the family, for bring-up only.
 - **Link down:** a BAR that reads all-ones (link down) stops the tool.
-- **Writes:** trlog never writes a register. `LOG_CTRL` is only printed, because its bit layout is not defined yet.
+- **Access width:** every register access is a single 32-bit volatile load or store; a 64-bit read of `LOG_DATA` would also hit the next register.
+- **Writes:** trlog writes only `LOG_CTRL`, and only with an explicit flag:
+  - `--clear` sets LOG_CLEAR (bit 31): this empties the FIFO and zeroes LOG_DROPS, and the bit self-clears; log_seq continues.
+  - `--enable all|none|K,...` sets the enable bits of record kinds 0x01..0x05, 0x10, 0x20, 0x30, 0x40.
+
+  The FPGA logs every write (kind 0x20 code 0x0100).
 
 ## Registers (constants in `fpgalog.h`, the same on both cards)
 
@@ -45,12 +56,18 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
 |---|---|---|
 | 0x000 | ID | board ID, checked |
 | 0x004 | VERSION | design family in bits 31:16, checked |
-| 0xE00 | LOG_COUNT | complete records waiting; a read restarts a partially read record |
-| 0xE04 | LOG_DATA | 16 reads = one record (little-endian words), popped on the 16th |
-| 0xE08 | LOG_DROPS | records dropped because the FIFO was full (cumulative) |
-| 0xE0C | LOG_CTRL | enable bit per kind + LOG_CLEAR (read only here) |
+| 0xE00 | LOG_COUNT | records waiting, including a partly read head record; a read restarts the head at word 0 |
+| 0xE04 | LOG_DATA | 16 reads = one record (little-endian words), popped on the 16th; returns 0 and doesn't advance when the FIFO is empty |
+| 0xE08 | LOG_DROPS | records dropped because the FIFO was full; cumulative since reset or LOG_CLEAR |
+| 0xE0C | LOG_CTRL | bits 0..8 enable kinds 0x01, 0x02, 0x03, 0x04, 0x05, 0x10, 0x20, 0x30, 0x40 (reset 0x1FF); bit 31 LOG_CLEAR |
+| 0xE28 | MAGIC | design magic, checked |
+| 0xE34 | LOG_SEQ | last log_seq assigned, including to dropped records |
 
-A dropped record shows up both as a `LOG_DROPS` increment and as a `log_seq` gap in the next record that gets through. A drop at the very end of a run is only visible in `LOG_DROPS`.
+**Gap accounting:**
+- **FIFO full:** a dropped record bumps `LOG_DROPS` and leaves a `log_seq` gap at the next record that gets through.
+- **Last record dropped:** no later record reveals the gap, so the tool reads `LOG_SEQ` before `LOG_COUNT`; when the FIFO is empty, anything numbered up to `LOG_SEQ` and not seen was dropped ("lost after the last record").
+- **LOG_CLEAR:** a gap that ends at the LOG_CLEAR's own register-write record (0x20/0x0100, offset E0C, bit 31) is reported as "explained by LOG_CLEAR" and doesn't count toward exit 1. LOG_DROPS restarting from 0 after a clear isn't counted as loss either.
+- **Decoding:** event records are decoded with the names from R3's k7_trader/README.md (BAR0 map, log event codes). Register writes include the register name, for example `reg write 0xE0C LOG_CTRL = 0x800001FF (LOG_CLEAR)`. Records it doesn't know are printed as numeric words.
 
 ## Tests (no hardware)
 
@@ -60,13 +77,16 @@ A dropped record shows up both as a `LOG_DROPS` increment and as a `log_seq` gap
 - a record is popped on its 16th word;
 - a `LOG_COUNT` read restarts a partial record;
 - `--fake-visible N` lets N more records arrive per `LOG_COUNT` read;
-- `--fake-drop-every N` drops every Nth record and bumps LOG_DROPS in the file.
+- `--fake-drop-every N` drops every Nth record and bumps LOG_DROPS in the file;
+- `--fake-preload N` puts N records in the FIFO before the tool starts;
+- LOG_SEQ, the LOG_CTRL enables and LOG_CLEAR behave as on the FPGA, and register writes are logged.
 
 `test_fake.sh` covers:
-- design identification: wrong ID or VERSION family refused, `--expect-major`, all-ones;
+- design identification: wrong ID, VERSION family or MAGIC refused, `--expect-major`, all-ones;
 - a byte-identical drain and the decoding;
 - trickling arrival with `--follow`;
 - drops, where the surviving records must be byte-identical and the gaps must match LOG_DROPS;
 - `--batch 1`;
 - records of another component;
+- `--clear` (byte-exact expected output), a gap explained by LOG_CLEAR against a real loss, `--enable` filtering, register-write decoding, and the tail drop seen via LOG_SEQ;
 - optionally, a real log of component 2 (trader) pushed through the fake FIFO (`exsim`'s log for exlog).
