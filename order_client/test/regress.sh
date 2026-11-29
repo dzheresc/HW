@@ -1,7 +1,9 @@
 #!/bin/bash
 # regress.sh - oec regression tests against oec-stub on localhost (no exchange needed).
 # Usage: test/regress.sh [build dir]   (default: build next to this script's parent)
-# Each case starts its own stub on its own port pair, so sessions never leak between cases.
+# Each case starts its own stub on its own port pair, so sessions never leak between cases. Ports
+# come from a per-run base (REGRESS_PORT_BASE, default derived from the PID), and oec uses a per-run
+# --src-port, so two copies of this script can run at the same time (e.g. author and reviewer).
 # Exit code: number of failed cases.
 B=${1:-$(cd "$(dirname "$0")/.." && pwd)/build}
 OEC=$B/oec
@@ -10,27 +12,38 @@ W=$(mktemp -d "${TMPDIR:-/tmp}/oec-regress.XXXXXX")
 trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$W"' EXIT
 cd "$W" || exit 1
 fails=0
-port=19200
+BASE=${REGRESS_PORT_BASE:-$((20000 + ($$ % 400) * 100))}
+port=$BASE
+SRCP=$((BASE + 99))   # oec's source port for this run (9000 + user would collide across runs)
 
 pass() { echo "PASS  $1"; }
 fail() { echo "FAIL  $1: $2"; fails=$((fails + 1)); }
 
 # start_stub ARGS...: starts a stub on a new port pair; sets OP (OE port), MP (MD port), SPID.
 start_stub() {
-  port=$((port + 2))
-  OP=$port
-  MP=$((port + 1))
-  "$STUB" --port "$OP" --md-port "$MP" "$@" > stub.out 2> stub.err &
-  SPID=$!
-  sleep 0.2
+  local try
+  for try in 1 2 3 4 5 6 7 8; do
+    port=$((port + 2))
+    OP=$port
+    MP=$((port + 1))
+    "$STUB" --port "$OP" --md-port "$MP" "$@" > stub.out 2> stub.err &
+    SPID=$!
+    sleep 0.2
+    kill -0 "$SPID" 2>/dev/null && return 0   # running: its bind worked
+    echo "note: stub could not start on port $OP ($(head -1 stub.err)); trying the next pair" >&2
+  done
+  echo "FATAL: no free port pair for the stub" >&2
+  exit 99
 }
-# stop_stub: prints the stub's resting order count.
+# stop_stub: stops the stub and sets REST to its resting order count. Must run in this shell, not
+# in $(...): only the parent shell can wait for the stub, and without the wait stub.out may still be
+# empty when it is read.
 stop_stub() {
   kill -TERM "$SPID" 2>/dev/null
   wait "$SPID" 2>/dev/null
-  sed -n 's/^resting //p' stub.out
+  REST=$(sed -n 's/^resting //p' stub.out)
 }
-oec() { timeout 30 "$OEC" --host 127.0.0.1 --port "$OP" --md-port "$MP" --log "${LOG:-cl.log}" "$@"; }
+oec() { timeout 30 "$OEC" --host 127.0.0.1 --port "$OP" --md-port "$MP" --src-port "$SRCP" --log "${LOG:-cl.log}" "$@"; }
 
 # 1. Numbers are decimal: a leading zero is not octal (review MEDIUM 1).
 start_stub
@@ -46,7 +59,7 @@ stop_stub > /dev/null
 # 2. A late 'A' (after --timeout) is canceled at once; nothing rests after flow (MEDIUM 2, 3).
 start_stub --delay-every 7 --delay-ms 400
 out=$(oec flow --rate 300 --duration 2 --timeout 150 --seed 1 2>&1); rc=$?
-rest=$(stop_stub)
+stop_stub; rest=$REST
 late=$(sed -n "s/^flow: \([0-9]*\) late 'A's.*/\1/p" <<< "$out")
 if [ "$rc" = 0 ] && [ "$rest" = 0 ] && [ "${late:-0}" -gt 0 ]; then pass "late 'A' canceled on arrival ($late late, 0 resting)"
 else fail "late 'A'" "rc $rc, resting $rest, late ${late:-0}; $(tail -3 <<< "$out")"; fi
@@ -54,7 +67,7 @@ else fail "late 'A'" "rc $rc, resting $rest, late ${late:-0}; $(tail -3 <<< "$ou
 # 3. Cleanup loops until nothing is open: orders sent but unacked when cleanup starts (MEDIUM 3).
 start_stub --delay-every 2 --delay-ms 300
 out=$(oec flow --rate 400 --duration 0.5 --timeout 1000 --seed 2 2>&1); rc=$?
-rest=$(stop_stub)
+stop_stub; rest=$REST
 if [ "$rc" = 0 ] && [ "$rest" = 0 ] && grep -q 'cleanup: done, nothing open' <<< "$out"; then pass "cleanup covers orders acked during cleanup"
 else fail "cleanup loop" "rc $rc, resting $rest; $(tail -3 <<< "$out")"; fi
 
@@ -62,7 +75,7 @@ else fail "cleanup loop" "rc $rc, resting $rest; $(tail -3 <<< "$out")"; fi
 #    The stub rejects the first cancel of every 3rd ref (a transient 'W').
 start_stub --reject-first-cancel 3
 out=$(oec flow --rate 300 --duration 1.5 --seed 3 2>&1); rc=$?
-rest=$(stop_stub)
+stop_stub; rest=$REST
 rej=$("$OEC" log-dump cl.log 2>/dev/null | grep -c 'cancel-rejected')
 if [ "$rc" = 0 ] && [ "$rest" = 0 ] && [ "$rej" -gt 0 ]; then pass "cancel 'J' 'W' keeps the order ($rej rejects, 0 resting)"
 else fail "cancel J W" "rc $rc, resting $rest, rejects $rej; $(tail -3 <<< "$out")"; fi
@@ -70,7 +83,7 @@ else fail "cancel J W" "rc $rc, resting $rest, rejects $rej; $(tail -3 <<< "$out
 # 4b. Cancels that always fail: bounded cleanup with a clear report and rc 1.
 start_stub --reject-all-cancels
 out=$(oec flow --rate 300 --duration 0.5 --seed 4 2>&1); rc=$?
-rest=$(stop_stub)
+stop_stub; rest=$REST
 if [ "$rc" = 1 ] && grep -q 'cleanup incomplete' <<< "$out" && [ "$rest" -gt 0 ]; then pass "stuck cancels: bounded cleanup, reported, rc 1 ($rest rest)"
 else fail "stuck cancels" "rc $rc, resting $rest; $(tail -2 <<< "$out")"; fi
 
@@ -85,18 +98,24 @@ stop_stub > /dev/null
 if [ "$rc" != 0 ] && grep -q 'in use' <<< "$out"; then pass "second md listener refused"
 else fail "md port exclusive" "rc $rc: $out"; fi
 
-# 6. batch is paced by default (10k msg/s) and gets every answer (LOW).
+# 6. batch is paced by default (10k msg/s) and gets every answer (LOW). Loopback UDP can still drop
+#    under CPU load (net.core.rmem_max caps the socket buffers), so a lost answer only passes if a
+#    socket drop counter (stub's OE socket or oec's, SO_RXQ_OVFL) accounts for it.
 start_stub
 python3 -c "
-import sys
 print('side,symbol,qty,price,tif')
 for i in range(3000): print('B,%d,1,%d,DAY' % (i % 4, 10000 + i % 4096))" > big.csv
 t0=$(date +%s%N)
-out=$(oec batch big.csv --quiet 2>&1); rc=$?
+out=$(oec batch big.csv --quiet --timeout 500 2>&1); rc=$?
 ms=$(( ($(date +%s%N) - t0) / 1000000 ))
 stop_stub > /dev/null
-if [ "$rc" = 0 ] && grep -q 'A 3000 ' <<< "$out" && [ "$ms" -ge 280 ]; then pass "batch paced: 3000 orders in $ms ms, 3000 A"
-else fail "batch pacing" "rc $rc, $ms ms: $(tail -1 <<< "$out")"; fi
+sdrop=$(sed -n 's/^rx_dropped //p' stub.out)
+odrop=$(sed -n 's/.*receive socket drops \([0-9]*\).*/\1/p' <<< "$out")
+nA=$(sed -n 's/^responses: A \([0-9]*\) .*/\1/p' <<< "$out")
+nT=$(sed -n 's/.*timeouts \([0-9]*\)$/\1/p' <<< "$out")
+if [ "$ms" -ge 280 ] && [ "$((nA + nT))" = 3000 ] && [ "$nT" = "$((sdrop + odrop))" ]; then
+  pass "batch paced: 3000 orders in $ms ms, $nA A, $nT lost = socket drops (stub $sdrop, oec $odrop)"
+else fail "batch pacing" "$ms ms, A $nA timeouts $nT, socket drops stub $sdrop oec $odrop: $(tail -1 <<< "$out")"; fi
 
 # 7. A snapshot between an event's L3 and its 'Q' is not a mismatch (LOW).
 start_stub --split-md
@@ -121,16 +140,17 @@ if [ "$r1$r2$r3$r4" = 0001 ] && grep -q 'reason I' <<< "$o2" && grep -q 'reason 
   pass "buy / IOC / cancel / cancel-unknown"
 else fail "basics" "rc $r1$r2$r3$r4"; fi
 
-# 9. --seed repeats the run: same orders and tokens (stub answers at once, low rate) (LOW).
-seq_of() { "$OEC" log-dump "$1" --kind 2 2>/dev/null | grep 'OE-out  O' | sed 's/^[0-9]* //; s/ \[.*//' | cut -c24-; }
-start_stub
-LOG=s1.log oec flow --rate 100 --duration 1 --seed 42 --quiet > /dev/null 2>&1
-stop_stub > /dev/null
-start_stub
-LOG=s2.log oec flow --rate 100 --duration 1 --seed 42 --quiet > /dev/null 2>&1
-stop_stub > /dev/null
+# 9. --seed: the random draws (ladder prices after the mid walk, sizes, tokens) repeat. Flow reacts
+#    to responses, so with responses the sequence is timing-dependent by design; with a silent stub
+#    (--no-respond) every decision depends on the seed alone. Compare the first 40 orders.
+seq_of() { "$OEC" log-dump "$1" --kind 2 2>/dev/null | grep 'OE-out  O' | sed 's/^[0-9]* //; s/ \[.*//' | cut -c24- | head -40; }
+for k in 1 2; do
+  start_stub --no-respond
+  LOG=s$k.log oec flow --syms 0,1,2,3 --rate 200 --duration 0.5 --timeout 60000 --no-cleanup --seed 42 --quiet > /dev/null 2>&1
+  stop_stub > /dev/null
+done
 n1=$(seq_of s1.log | wc -l)
-if [ "$n1" -gt 50 ] && diff <(seq_of s1.log) <(seq_of s2.log) > /dev/null; then pass "--seed 42 twice: identical $n1 orders (prices, sizes, tokens)"
+if [ "$n1" = 40 ] && diff <(seq_of s1.log) <(seq_of s2.log) > /dev/null; then pass "--seed 42 twice (silent stub): first 40 orders identical (prices, sizes, tokens)"
 else fail "seed determinism" "$n1 orders, diff: $(diff <(seq_of s1.log) <(seq_of s2.log) | head -2)"; fi
 
 # 10. The first response carries the request latency in aux (log-dump "lat N ns").
@@ -164,6 +184,29 @@ stop_stub > /dev/null
 if [ "$mrc" = 0 ] && grep -q '2 messages.* 0 gaps.* 0 backwards' md0.out && ! grep -q 'ERROR: AddressSanitizer\|runtime error' md0.out; then
   pass "count=0 sequenced MD datagram ($( [ -n "$OEC_MD" ] && echo ASan || echo plain))"
 else fail "count=0 MD" "rc $mrc: $(grep -m2 -E 'md:|Sanitizer|runtime error' md0.out)"; fi
+
+# 12. log-dump decodes the FPGA register-write record (kind 0x20 code 0x0100) of exlog/trlog logs.
+python3 - <<'PY'
+import struct
+rec = struct.pack('<QBBBBHHIIHHI', 5, 1, 0x20, 0, 0, 0x0100, 0, 1, 0xE0C, 0, 0, 0x800001FF) + bytes(32)
+open('regw.log', 'wb').write(rec)
+PY
+"$OEC" log-dump regw.log 2>/dev/null | grep -q 'EX .*STATE  reg write 0xE0C = 0x800001FF$' && pass "log-dump: register write record" \
+  || fail "log-dump reg write" "$("$OEC" log-dump regw.log 2>&1)"
+
+# 13. md joining mid-stream: the first datagram is not seq 1, so the L3 check is turned off instead
+#     of reporting false mismatches for orders it never saw (verif's E2E finding).
+start_stub
+oec buy 0 5@10100 > /dev/null 2>&1     # MD seq 1-2 go out before md listens
+oec md --check --duration 1.5 --quiet > mj.out 2>&1 &
+M1=$!
+sleep 0.4
+ref=$("$OEC" log-dump cl.log 2>/dev/null | sed -n 's/.*A accept  sym 0 B DAY 5@10100.* ref \([0-9]*\) .*/\1/p' | tail -1)
+oec cancel 0 "$ref" > /dev/null 2>&1   # MD 'X' for an order md never saw
+wait $M1; mrc=$?
+stop_stub > /dev/null
+if grep -q 'joined mid-stream at seq 3' mj.out && grep -q 'L3 mismatches 0' mj.out && [ "$mrc" = 0 ]; then pass "md joined mid-stream: L3 check off, no false mismatch"
+else fail "md mid-stream" "rc $mrc: $(cat mj.out | head -3)"; fi
 
 echo "$fails failed"
 exit $fails

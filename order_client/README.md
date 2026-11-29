@@ -21,9 +21,11 @@ This produces `build/oec` and `build/oec-stub`, both static, so they run on zlab
   - `--delay-every N --delay-ms D`: late responses to every Nth order;
   - `--reject-first-cancel N`: `'J'` `'W'` to the first cancel of every Nth ref;
   - `--reject-all-cancels`;
+  - `--no-respond`: orders are processed but never answered;
   - `--split-md`: a snapshot between an event's L3 and its `'Q'`.
 
-  On SIGTERM the stub prints `resting N`.
+  On SIGTERM the stub prints `resting N` and `rx_dropped N` (kernel drops on its OE socket).
+- **Socket buffers:** `net.core.rmem_max` on the build VM is 212992, which caps `SO_RCVBUF` for oec and the stub (both ask for 4-8 MB). On loopback under load the kernel can drop datagrams; oec counts them per socket (`SO_RXQ_OVFL`), logs them (0x30 code 12) and prints them in the batch and md summaries.
 - `test/regress.sh [build dir]`: regression tests against the stub. Each case uses its own port pair; the exit code is the number of failures. Run it on node 0: `numactl --cpunodebind=0 --membind=0 test/regress.sh`. `make asan` builds `build/oec-asan` (ASan + UBSan, dynamic); inside `hw-cxx:1`, `OEC_MD=/w/build/oec-asan test/regress.sh /w/build` runs the md cases under the sanitizers.
 
 ## Usage
@@ -87,7 +89,9 @@ Events are sent at `t_us` after the start. Replay leaves orders resting unless `
 
 Line 6 cancels the sell entered on line 4 and line 7 the buy of line 5; the IOC on line 8 is matched or canceled by the exchange.
 
-**Determinism.** With `--seed`, every random draw (mid walk, sizes, the replace choice) comes from the seed, and so do the tokens. A seeded run against an exchange that answers the same way in the same timing therefore repeats exactly. What stays nondeterministic is anything that depends on when responses arrive relative to the send schedule: a slot sees a level as empty or full, and an order as acked or not, according to the responses that have arrived by then, and a late `'A'` makes a zombie. On a busy host or a real network, two seeded runs agree on the random choices, but the message sequence can differ after the first such timing difference. For an exactly repeatable order stream, use `--replay`.
+**Determinism.** With `--seed`, every random draw (mid walk, sizes, the replace choice) comes from the seed, and so do the tokens. A seeded run against an exchange that answers the same way in the same timing therefore repeats exactly. What stays nondeterministic is anything that depends on when responses arrive relative to the send schedule: a slot sees a level as empty or full, and an order as acked or not, according to the responses that have arrived by then, and a late `'A'` makes a zombie. On a busy host or a real network, two seeded runs agree on the random choices, but the message sequence can differ after the first such timing difference. For an exactly repeatable order stream, use `--replay`. Against a silent exchange (`oec-stub --no-respond`) every decision depends on the seed alone; regress case 9 checks exactly that.
+
+**Don't reuse a seed while an earlier run's orders may still rest** (after `--no-cleanup` or an incomplete cleanup). The same seed gives the same tokens on the same session (source port 9000 + user), so the old orders' `'E'`/`'C'` would be counted as the new run's.
 
 ### md
 
@@ -96,7 +100,7 @@ Binds `--md-port` and decodes every MD datagram. It prints one line per message,
 - **Sequence:** `seq` is the number of the first message. A forward jump is a gap: it is reported, logged (0x30 code 3) and makes the top of book unknown until the next `'Q'`. A `SNAPSHOT` datagram (the 1 ms heartbeat) carries the next number and doesn't consume it; its `'Q'`s refresh the top of book. Pass `--hb` to print snapshot lines.
 - **Epoch:** an epoch change (CLEAR) resets all state and expects `seq` 1 next.
 - Snapshots arrive every 1 ms even under traffic. Anything on the MD port that isn't `magic` MD / `version` 2 is dropped with a log record.
-- **`--check`:** keeps an L3 book from `'A'`/`'E'`/`'X'` and checks every `'Q'` against it, and every snapshot `'Q'` against the last sequenced `'Q'`; this second check is skipped when the last sequenced datagram did not end with a `'Q'`, because an event may be split around the snapshot. The L3 check stops after a gap.
+- **`--check`:** keeps an L3 book from `'A'`/`'E'`/`'X'` and checks every `'Q'` against it, and every snapshot `'Q'` against the last sequenced `'Q'`; this second check is skipped when the last sequenced datagram did not end with a `'Q'`, because an event may be split around the snapshot. The L3 check stops after a gap, and when the listener joins mid-stream (its first datagram is not seq 1), since orders added before that are unknown; it resumes at the next epoch. Start `oec md` before the exchange for a full check.
 
 ### log-dump
 
@@ -121,7 +125,7 @@ Event codes:
 | 0x20 | 2 | stop | open orders / interrupted / skipped |
 | 0x30 | 1 | timeout | token / 0 = order, 1 = cancel, 2 = replay ref missing / ref |
 | 0x30 | 2 | socket error | errno / 0 send, 1 OE recv, 2 MD recv |
-| 0x30 | 3 | MD gap | expected / 0 gap, 1 backwards / lost / expected, got |
+| 0x30 | 3 | MD gap | expected / 0 gap, 1 backwards, 2 joined mid-stream / lost / expected, got |
 | 0x30 | 4 | malformed datagram | bytes / count / src ip / magic, version |
 | 0x30 | 5 | MD epoch change | expected / old epoch / new epoch / old, new, seq |
 | 0x30 | 6 | L3 / snapshot check mismatch | seq / sym / ref or 1 |
@@ -130,6 +134,7 @@ Event codes:
 | 0x30 | 9 | cancel rejected (not `'R'`), order kept | token / sym / rejects so far / reason, J symbol, ref |
 | 0x30 | 10 | flow cleanup incomplete | open orders / 0 / 0 / never acked, cancel pending, rejected 3x, other |
 | 0x30 | 11 | non-MD datagram on the MD port | bytes / count / src ip / magic, version |
+| 0x30 | 12 | receive socket dropped datagrams (kernel, buffer full) | new drops / 0 / total |
 | 0x40 | 1 | flow stats (every --stats-ms) | open / 0 / elapsed ms / O, X, A, E, C, J, fill qty, timeouts |
 | 0x40 | 2 | md stats (1 s, and final with w24 = 1) | next seq / 0 or 1 / 0 / dgrams, msgs, snapshots, gaps, lost, resets, malformed, mismatches |
 

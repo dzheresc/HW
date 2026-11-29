@@ -10,6 +10,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 namespace oec {
@@ -137,6 +138,7 @@ bool OeSession::open(const Common& c) {
   int sz = 4 << 20;
   setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
   setsockopt(fd_, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+  enable_drop_count(fd_);
   // Fixed source port = session key at the exchange. No SO_REUSEADDR: on Linux it would let a
   // second oec bind the same UDP port silently and steal half of the responses.
   if ((!c.bind_ip.empty() || c.src_port > 0) && !bind_local(fd_, c.bind_ip, uint16_t(c.src_port > 0 ? c.src_port : 0))) {
@@ -194,8 +196,14 @@ int OeSession::recv(std::vector<tp::Msg>& out, int64_t timeout_ns) {
   int pr = ppoll(&p, 1, &ts, nullptr);
   if (pr <= 0) return pr < 0 && errno != EINTR ? -1 : 0;
   uint8_t buf[2048];
-  ssize_t r = ::recv(fd_, buf, sizeof buf, 0);
+  uint32_t drops = sock_drops;
+  ssize_t r = recv_counted(fd_, buf, sizeof buf, nullptr, &drops);
   uint64_t t = now_ns();
+  if (drops != sock_drops) {  // responses lost in the kernel before we could read them
+    g_log.event(tp::kLogError, kErrSockDrop, drops - sock_drops, 0, drops);
+    fprintf(stderr, "oec: receive socket dropped %u datagrams (buffer full; total %u)\n", drops - sock_drops, drops);
+    sock_drops = drops;
+  }
   if (r < 0) {
     if (errno == EINTR || errno == EAGAIN) return 0;
     // ECONNREFUSED: nothing listens at the exchange port (localhost exsim not running).
@@ -253,6 +261,27 @@ int OeSession::recv(std::vector<tp::Msg>& out, int64_t timeout_ns) {
   return h.count;
 }
 
+void enable_drop_count(int fd) {
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_RXQ_OVFL, &one, sizeof one);
+}
+ssize_t recv_counted(int fd, void* buf, size_t n, sockaddr_in* src, uint32_t* drops) {
+  iovec iov{buf, n};
+  char ctl[CMSG_SPACE(sizeof(uint32_t))];
+  msghdr mh{};
+  mh.msg_name = src;
+  mh.msg_namelen = src ? sizeof *src : 0;
+  mh.msg_iov = &iov;
+  mh.msg_iovlen = 1;
+  mh.msg_control = ctl;
+  mh.msg_controllen = sizeof ctl;
+  ssize_t r = recvmsg(fd, &mh, 0);
+  if (r >= 0 && drops)
+    for (cmsghdr* cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm))
+      if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SO_RXQ_OVFL) memcpy(drops, CMSG_DATA(cm), sizeof *drops);
+  return r;
+}
+
 int open_md_socket(const Common& c) {
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) return -1;
@@ -260,6 +289,7 @@ int open_md_socket(const Common& c) {
   // datagrams would go to only one of them.
   int sz = 8 << 20;
   setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+  enable_drop_count(fd);
   if (!bind_local(fd, c.bind_ip, c.md_port)) {
     if (errno == EADDRINUSE)
       fprintf(stderr, "oec md: port %u is in use: another market data listener is running\n", c.md_port);
@@ -472,6 +502,11 @@ std::string fmt_log(const tp::LogRecord& r) {
       const char* k = r.kind == tp::kLogDecision ? "DECIDE" : r.kind == tp::kLogState ? "STATE "
                     : r.kind == tp::kLogError ? "ERROR " : r.kind == tp::kLogStats ? "STATS " : "KIND? ";
       const char* name = "";
+      if (r.kind == tp::kLogState && r.code == 0x0100) {  // PCIe register write (FPGA components)
+        snprintf(b, sizeof b, "STATE  reg write 0x%03X = 0x%X", r.peer_ip, r.aux);
+        s += b;
+        break;
+      }
       if (r.component == tp::kCompClient) {
         if (r.kind == tp::kLogDecision)
           name = r.code == kEvMidMove ? "mid-move" : r.code == kEvEnter ? "enter" : r.code == kEvCancelOff ? "cancel-off-ladder"
@@ -483,7 +518,8 @@ std::string fmt_log(const tp::LogRecord& r) {
                : r.code == kErrMalformed ? "malformed" : r.code == kErrMdReset ? "md-seq-reset"
                : r.code == kErrBookCheck ? "book-check" : r.code == kErrUnmatched ? "unmatched-response"
                : r.code == kErrOeGap ? "oe-seq-gap" : r.code == kErrCancelRej ? "cancel-rejected"
-               : r.code == kErrCleanup ? "cleanup-incomplete" : r.code == kErrNotMd ? "not-md" : "";
+               : r.code == kErrCleanup ? "cleanup-incomplete" : r.code == kErrNotMd ? "not-md"
+               : r.code == kErrSockDrop ? "socket-drop" : "";
         else if (r.kind == tp::kLogStats) name = r.code == kStatFlow ? "flow" : r.code == kStatMd ? "md" : "";
       }
       uint32_t w[8];

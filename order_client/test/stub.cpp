@@ -5,8 +5,9 @@
 // for oec's regression tests: MD gaps (--drop-md N), an epoch change (--clear-after N), late
 // responses (--delay-every N --delay-ms D), rejected cancels ('J' 'W': --reject-first-cancel N = the first cancel of every Nth ref,
 // --reject-all-cancels), and
-// an event's MD split around a snapshot (--split-md). On SIGINT/SIGTERM it prints the number of
-// orders still resting ("resting N") and exits.
+// an event's MD split around a snapshot (--split-md), and silence (--no-respond: orders are
+// processed but no OE response is sent). On SIGINT/SIGTERM it prints the orders still resting
+// ("resting N") and the kernel's drop count on its OE socket ("rx_dropped N"), and exits.
 #include "../include/trading_proto.h"
 #include <arpa/inet.h>
 #include <csignal>
@@ -20,6 +21,7 @@
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <tuple>
 #include <unistd.h>
 #include <vector>
@@ -40,7 +42,8 @@ static uint32_t md_seq = 1, next_ref = 1, match_id = 1;
 static uint32_t drop_every = 0, md_dgrams = 0, clear_after = 0, n_in = 0;
 static bool fill_ioc = false, split_md = false;
 static uint32_t delay_every = 0, delay_ms = 0, reject_first = 0, n_orders = 0;
-static bool reject_all = false;
+static bool reject_all = false, no_respond = false;
+static uint32_t rx_drops = 0;
 static std::map<uint32_t, bool> rejected_once;
 static volatile sig_atomic_t g_quit = 0;
 struct Delayed { uint64_t due; std::tuple<uint32_t, uint16_t> sess; std::vector<tp::Msg> msgs; };
@@ -111,9 +114,10 @@ int main(int argc, char** argv) {
     else if (a == "--delay-ms") delay_ms = uint32_t(val());
     else if (a == "--reject-first-cancel") reject_first = uint32_t(val());
     else if (a == "--reject-all-cancels") reject_all = true;
+    else if (a == "--no-respond") no_respond = true;
     else {
       fprintf(stderr, "usage: oec-stub [--port 9000] [--md-port 9100] [--drop-md N] [--clear-after N] [--fill-ioc]\n"
-                      "                [--delay-every N --delay-ms D] [--reject-first-cancel N] [--reject-all-cancels] [--split-md]\n");
+                      "                [--delay-every N --delay-ms D] [--reject-first-cancel N] [--reject-all-cancels] [--no-respond] [--split-md]\n");
       return 2;
     }
   }
@@ -123,6 +127,11 @@ int main(int argc, char** argv) {
   a.sin_family = AF_INET;
   a.sin_port = htons(port);
   a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  int buf_sz = 8 << 20;  // capped by net.core.rmem_max / wmem_max
+  setsockopt(oe_fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof buf_sz);
+  setsockopt(oe_fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof buf_sz);
+  int one_ = 1;
+  setsockopt(oe_fd, SOL_SOCKET, SO_RXQ_OVFL, &one_, sizeof one_);
   if (bind(oe_fd, (sockaddr*)&a, sizeof a) < 0) return perror("bind"), 1;
   md_dst = a;
   md_dst.sin_port = htons(md_port);
@@ -141,7 +150,7 @@ int main(int argc, char** argv) {
   uint64_t last_md = now_ns();
   for (;;) {
     if (g_quit) {
-      printf("resting %zu\n", book.size());
+      printf("resting %zu\nrx_dropped %u\n", book.size(), rx_drops);
       fflush(stdout);
       return 0;
     }
@@ -169,7 +178,18 @@ int main(int argc, char** argv) {
     uint8_t buf[2048];
     sockaddr_in src{};
     socklen_t sl = sizeof src;
-    ssize_t r = recvfrom(oe_fd, buf, sizeof buf, 0, (sockaddr*)&src, &sl);
+    iovec iov{buf, sizeof buf};
+    char ctl[CMSG_SPACE(sizeof(uint32_t))];
+    msghdr mh{};
+    mh.msg_name = &src;
+    mh.msg_namelen = sl;
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = ctl;
+    mh.msg_controllen = sizeof ctl;
+    ssize_t r = recvmsg(oe_fd, &mh, 0);
+    for (cmsghdr* cm = r >= 0 ? CMSG_FIRSTHDR(&mh) : nullptr; cm; cm = CMSG_NXTHDR(&mh, cm))
+      if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SO_RXQ_OVFL) memcpy(&rx_drops, CMSG_DATA(cm), 4);
     tp::Header h;
     if (r < 16) continue;
     memcpy(&h, buf, 16);
@@ -267,7 +287,8 @@ int main(int argc, char** argv) {
         rej(tp::kRejType);
       }
     }
-    for (auto& kv : out) send_sess(kv.first, kv.second);
+    if (!no_respond)
+      for (auto& kv : out) send_sess(kv.first, kv.second);
     (void)ss;
     if (split_md && !md.empty()) {
       // Each event is L3 then 'Q': send the L3 part, a snapshot (current tops), then the 'Q's.

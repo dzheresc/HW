@@ -2,7 +2,8 @@
 # e2e-exsim.sh - oec end to end against exsim (ku5p_exchange/model) on localhost.
 # Usage: test/e2e-exsim.sh EXSIM [OUT_DIR] [FLOW_SECONDS]
 #   EXSIM: path to build/exsim; OUT_DIR keeps the logs (default: a new temp dir); FLOW_SECONDS: 60.
-# Ports 29000 (OE) / 29100 (MD), so it does not collide with a default exsim on 9000/9100.
+# Ports 29000 (OE) / 29100 (MD) by default, so it does not collide with a default exsim on 9000/9100;
+# set OE_PORT / MD_PORT to run a second copy at the same time.
 # Processes that run at the same time write separate logs (a shared log would interleave two
 # log_seq streams, which log-dump reports as gaps).
 # Exit code: number of failed checks.
@@ -12,8 +13,8 @@ FLOW_S=${3:-60}
 B=$(cd "$(dirname "$0")/.." && pwd)/build
 OEC=$B/oec
 mkdir -p "$OUT" && cd "$OUT" || exit 1
-OP=29000
-MP=29100
+OP=${OE_PORT:-29000}
+MP=${MD_PORT:-29100}
 fails=0
 trap '' PIPE   # the EXIT trap may write to the fifo after exsim has quit
 pass() { echo "PASS  $1"; }
@@ -25,7 +26,7 @@ mkfifo ctl
 "$EXSIM" --bind 127.0.0.1 --port $OP --md 127.0.0.1:$MP --log ex.log < ctl > exsim.out 2>&1 &
 EXPID=$!
 exec 3> ctl   # keeps exsim's stdin open; commands are written to fd 3
-trap 'echo quit >&3; sleep 0.3; kill $EXPID 2>/dev/null; kill $(jobs -p) 2>/dev/null' EXIT
+trap '{ echo quit >&3; } 2>/dev/null; sleep 0.3; kill $EXPID 2>/dev/null; kill $(jobs -p) 2>/dev/null' EXIT
 sleep 0.3
 "$OEC" --md-port $MP --log md.log md --check --quiet --duration $((FLOW_S + 25)) > md.out 2>&1 &
 MDPID=$!
@@ -125,7 +126,7 @@ cat md.out | tail -1
 check "md --check: 0 gaps, 0 L3 mismatches, epoch change seen" \
   'grep -q " 0 gaps" md.out && grep -q "L3 mismatches 0" md.out && grep -q "1 resets" md.out' "$(tail -1 md.out)"
 
-echo "quit" >&3; sleep 0.5
+{ echo quit >&3; } 2>/dev/null; sleep 0.5
 echo "== log-dump: client logs (commands, flow, taker, md) + exsim merged"
 "$OEC" log-dump cl.log flow.log tk.log md.log ex.log > merged.txt 2> merged.err
 cat merged.err

@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <netinet/in.h>
+#include <sys/types.h>
 #include "../include/trading_proto.h"
 
 namespace oec {
@@ -38,7 +40,7 @@ enum : uint16_t {
   kStStart = 1, kStStop = 2,                        // kind 0x20
   kErrTimeout = 1, kErrSocket = 2, kErrMdGap = 3,   // kind 0x30
   kErrMalformed = 4, kErrMdReset = 5, kErrBookCheck = 6, kErrUnmatched = 7, kErrOeGap = 8,
-  kErrCancelRej = 9, kErrCleanup = 10, kErrNotMd = 11,
+  kErrCancelRej = 9, kErrCleanup = 10, kErrNotMd = 11, kErrSockDrop = 12,
   kStatFlow = 1, kStatMd = 2,                       // kind 0x40
 };
 
@@ -93,9 +95,14 @@ class OeSession {
   uint8_t rx_epoch_ = 0;
  public:
   uint64_t rx_gaps = 0, rx_lost = 0;
+  uint32_t sock_drops = 0;  // kernel drops on our receive socket (responses lost before oec saw them)
 };
 
-int open_md_socket(const Common& c);  // bound to bind_ip:md_port, SO_REUSEADDR
+int open_md_socket(const Common& c);  // bound to bind_ip:md_port (no SO_REUSEADDR)
+// Socket receive with the kernel's drop counter (SO_RXQ_OVFL): *drops = datagrams the kernel dropped
+// on this socket so far because its receive buffer was full (unchanged if not reported).
+void enable_drop_count(int fd);
+ssize_t recv_counted(int fd, void* buf, size_t n, sockaddr_in* src, uint32_t* drops);
 
 // ---- message building / formatting -----------------------------------------------------------
 tp::Msg make_enter(uint8_t side, uint8_t tif, uint16_t sym, uint16_t user, uint32_t token,

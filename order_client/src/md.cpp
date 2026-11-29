@@ -61,6 +61,7 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
   uint64_t dgrams = 0, msgs = 0, hbs = 0, gaps = 0, missing = 0, resets = 0, bad = 0, mismatches = 0, backwards = 0;
   uint32_t expected = 0;  // next expected seq (0 = unknown, first datagram)
   uint8_t epoch = 0;
+  uint32_t sock_drops = 0;  // kernel drops on the MD socket (they show up as seq gaps too)
   bool last_ended_q = true;  // last sequenced datagram ended with a 'Q' (event complete)
   bool book_ok = true;
   std::map<uint16_t, L3> books;
@@ -113,7 +114,8 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
     if (pr <= 0) continue;
     sockaddr_in src{};
     socklen_t sl = sizeof src;
-    ssize_t r = recvfrom(fd, buf, sizeof buf, 0, (sockaddr*)&src, &sl);
+    (void)sl;
+    ssize_t r = recv_counted(fd, buf, sizeof buf, &src, &sock_drops);
     uint64_t t = now_ns();
     if (r < 0) {
       if (errno == EINTR) continue;
@@ -170,6 +172,14 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
         g_log.event(tp::kLogError, kErrMdGap, expected, 1, 0, w, 2);
         if (!top) printf("!! MD seq went back: expected %u, got %u (duplicate or reordered)\n", expected, h.seq);
       }
+    }
+    if (!expected && h.seq != 1 && check && book_ok) {
+      // Joined mid-stream (the first datagram of this epoch we see is not seq 1): orders added before
+      // it are unknown, so the L3 book can't be trusted until the next epoch. Tops are fine (next 'Q').
+      book_ok = false;
+      uint32_t w[2] = {1, h.seq};
+      g_log.event(tp::kLogError, kErrMdGap, 1, 2, h.seq - 1, w, 2);
+      if (!top) printf("!! joined mid-stream at seq %u: L3 check off until the next epoch\n", h.seq);
     }
     if (!expected || h.seq >= expected) expected = h.seq + (snap ? 0 : h.count);
     if (snap) {
@@ -279,10 +289,10 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
   if (top) draw(true);
   close(fd);
   printf("md: %llu datagrams, %llu messages, %llu heartbeats, %llu gaps (%llu lost), %llu backwards, %llu resets, "
-         "%llu malformed%s\n",
+         "%llu malformed, socket drops %u%s\n",
          (unsigned long long)dgrams, (unsigned long long)msgs, (unsigned long long)hbs, (unsigned long long)gaps,
          (unsigned long long)missing, (unsigned long long)backwards, (unsigned long long)resets,
-         (unsigned long long)bad,
+         (unsigned long long)bad, sock_drops,
          check ? (", L3 mismatches " + std::to_string(mismatches)).c_str() : "");
   uint32_t w[8] = {uint32_t(dgrams), uint32_t(msgs), uint32_t(hbs), uint32_t(gaps),
                    uint32_t(missing), uint32_t(resets), uint32_t(bad), uint32_t(mismatches)};
