@@ -37,8 +37,8 @@ On the FPGA the RTL logger makes the copies and the 0x10 decisions are not emitt
 | 0x10 | 6 | user cancel | order ref | 0 | canceled qty | input |
 | 0x40 | 1 | stats snapshot, every 100 ms | rx messages | sessions | drops | see below |
 
-Transport codes start at 16 so that they don't collide with the engine's 0x30 codes in one
-component log.
+Transport codes are 0x0110..0x0117: on the FPGA they come from the RTL front end, which owns codes
+0x0100 and up (protocol.md "Event code ranges"), so they can't collide with the engine's 0x30 codes.
 
 ### Stats record (kind 0x40, code 1)
 
