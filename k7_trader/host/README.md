@@ -5,7 +5,7 @@
 - It appends the raw 64-byte records to a file and/or decodes them to stdout.
 - It warns on `log_seq` gaps and reports `LOG_DROPS`.
 
-The core is `fpgalog.h` (sha256 prefix `a3544d73c03dd16c`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `trlog.cpp` only names the target.
+The core is `fpgalog.h` (sha256 prefix `8b1802bef87d327e`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `trlog.cpp` only names the target.
 
 ## Build
 
@@ -45,7 +45,7 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
 
 - **Device check:** before touching the FIFO, trlog checks the PCI ID, the BAR0 ID register (0x000), the VERSION family (`VERSION >> 16` = `0x0011`) and MAGIC (0xE28 = "TRDR" (0x54524452)). It refuses any other design, because a `LOG_DATA` read on a wrong design could have side effects. `--expect-major 0xNNNN` overrides the family, for bring-up only.
 - **Link down:** a BAR that reads all-ones (link down) stops the tool.
-- **One drainer per card:** `LOG_DATA` pops and a `LOG_COUNT` read restarts the head record, so two readers would corrupt each other's records. The tool takes an exclusive `flock` on `/run/lock/fpgalog-<bdf>.lock` and refuses to run if another exlog/trlog holds it.
+- **One drainer per card:** `LOG_DATA` pops and a `LOG_COUNT` read restarts the head record, so two readers would corrupt each other's records. The tool takes an exclusive `flock` on `/run/lock/fpgalog-<bdf>.lock` for any run that touches the FIFO (drain, `--clear`, `--enable`) and refuses if another exlog/trlog holds it. `--stats` reads no FIFO register and runs without the lock, also next to a running drainer.
 - **Access width:** every register access is a single 32-bit volatile load or store; a 64-bit read of `LOG_DATA` would also hit the next register.
 - **Writes:** trlog writes only `LOG_CTRL`, and only with an explicit flag:
   - `--clear` sets LOG_CLEAR (bit 31): this empties the FIFO and zeroes LOG_DROPS, and the bit self-clears; log_seq continues.
@@ -93,3 +93,27 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
 - records of another component;
 - `--clear` (byte-exact expected output), a gap explained by LOG_CLEAR against a real loss, `--enable` filtering, register-write decoding, and the tail drop seen via LOG_SEQ;
 - optionally, a real log of component 2 (trader) pushed through the fake FIFO (`exsim`'s log for exlog).
+
+## trctl (control)
+
+`trctl` writes the trader's parameters and switches (R3's k7_trader/README.md "BAR0 registers") on oldgamer, as root. It shares `fpgalog.h`, which does the device selection and refuses anything that isn't k7_trader (ID, VERSION 0x0011, MAGIC "TRDR"), plus `fpgactl.h` (write helpers). Both headers are byte-identical in both folders.
+
+    trctl show                                     kill, user, rate, ack timeout, link, exchange IP/MAC, per-symbol parameters
+    trctl set SYM [fv=T] [edge=T] [clip=Q] [max_pos=Q]
+    trctl enable SYM on|off                        on needs fv, clip and max_pos > 0 (fv = 0, the reset value, would sell down to -max_pos)
+    trctl kill on|off                              global kill switch (orders dropped by the kill gate)
+    trctl user N | rate N | ack-timeout US | ex-ip A.B.C.D | ex-mac XX:XX:XX:XX:XX:XX | t2t-clear
+
+- **Ordering:** `set` on an enabled symbol disables it first, writes the parameters, and re-enables it last. It stays disabled if a write was not applied or fv/clip/max_pos is 0, so the strategy never trades on a half-written set. If the disabling write itself fails or is lost, `set` aborts before writing any parameter and exits 1.
+- **Read-back:** every RW write is read back, and a mismatch is `FAIL ... not applied`, exit 1. The read-back is polled for up to 10 ms, because a write is applied a little after it is issued (on the trader about 0.2 µs, longer when its write queue is busy; a kill release goes through the same queue). Only then is a mismatch a failure. Tests use `--fake-apply-delay-us N` for this lag.
+  - **Shell read-back:** since tx-k7-shell 4645433 the shell reads back the applied value.
+  - **Lost writes:** a write is also reported as **lost** if `WR_LOST` (0xFD0) grew or STATUS bit 1 became set during it (the 64-deep write queue was full; the shell logs 0x30/0x0120). A sticky STATUS bit 1 from an earlier loss is warned about at start.
+- **Write-only:** `T2T_CTRL` can't be read back; `t2t-clear` polls `T2T_COUNT` for up to 100 ms until it reads 0 (the clear applies later, and the count is a periodic snapshot).
+- **Validation:**
+  - user 1..65535, with a note outside the bot range 100..109;
+  - rate ≥ 1 (use `kill` / `enable off` to stop trading);
+  - ack-timeout ≥ 1.
+- **One writer per card:** writing commands take an exclusive lock, `/run/lock/fpgactl-<bdf>.lock`, so two exctl/trctl processes can't interleave their write sequences. `show`, dry runs and the drainer (its own lock) run alongside.
+- **Other options:** `-n` is a dry run (reads, prints the planned writes, writes nothing); `-d BDF` picks the card.
+- **Logging:** the FPGA logs every write (0x20/0x0100), and `trlog` shows them by register name.
+- **Tests:** `./test_trctl.sh build/trctl` runs 22 fake-BAR cases, covering the masked fields, the T2T clear, the set ordering in the dry run, and a lost write (the fake's test knob 0xFFC loses the next write).

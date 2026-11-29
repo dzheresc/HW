@@ -5,7 +5,7 @@
 - It appends the raw 64-byte records to a file and/or decodes them to stdout.
 - It warns on `log_seq` gaps and reports `LOG_DROPS`.
 
-The core is `fpgalog.h` (sha256 prefix `a3544d73c03dd16c`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `exlog.cpp` only names the target.
+The core is `fpgalog.h` (sha256 prefix `8b1802bef87d327e`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `exlog.cpp` only names the target.
 
 ## Build
 
@@ -40,7 +40,7 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
 
 - **Device check:** before touching the FIFO, exlog checks the PCI ID, the BAR0 ID register (0x000), the VERSION family (`VERSION >> 16` = `0x0010`) and MAGIC (0xE28 = "EXCH" (0x45584348)). It refuses any other design, because a `LOG_DATA` read on a wrong design could have side effects. `--expect-major 0xNNNN` overrides the family, for bring-up only.
 - **Link down:** a BAR that reads all-ones (link down) stops the tool.
-- **One drainer per card:** `LOG_DATA` pops and a `LOG_COUNT` read restarts the head record, so two readers would corrupt each other's records. The tool takes an exclusive `flock` on `/run/lock/fpgalog-<bdf>.lock` and refuses to run if another exlog/trlog holds it.
+- **One drainer per card:** `LOG_DATA` pops and a `LOG_COUNT` read restarts the head record, so two readers would corrupt each other's records. The tool takes an exclusive `flock` on `/run/lock/fpgalog-<bdf>.lock` for any run that touches the FIFO (drain, `--clear`, `--enable`) and refuses if another exlog/trlog holds it. `--stats` reads no FIFO register and runs without the lock, also next to a running drainer.
 - **Access width:** every register access is a single 32-bit volatile load or store; a 64-bit read of `LOG_DATA` would also hit the next register.
 - **Writes:** exlog writes only `LOG_CTRL`, and only with an explicit flag:
   - `--clear` sets LOG_CLEAR (bit 31): this empties the FIFO and zeroes LOG_DROPS, and the bit self-clears; log_seq continues.
@@ -88,3 +88,23 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
 - records of another component;
 - `--clear` (byte-exact expected output), a gap explained by LOG_CLEAR against a real loss, `--enable` filtering, register-write decoding, and the tail drop seen via LOG_SEQ;
 - optionally, a real log of component 1 (exchange) pushed through the fake FIFO (`exsim`'s log for exlog).
+
+## exctl (control)
+
+`exctl` writes the exchange's control registers (ku5p_exchange/README.md "BAR0 trading registers") on oldgamer, as root. It shares `fpgalog.h`, which does the device selection and refuses anything that isn't ku5p_exchange (ID, VERSION family, MAGIC), plus `fpgactl.h` (write helpers). Both headers are byte-identical in both folders.
+
+    exctl show                               epoch, snapshot period, LOG_CTRL, bands, halts, MD destinations
+    exctl band SYM BASE                      price band [BASE, BASE+4095]; the exchange refuses it while orders rest
+    exctl halt SYM on|off
+    exctl clear --yes                        CLEAR: cancels every resting order, new epoch (waits until EPOCH changes)
+    exctl md LANE [ip=A.B.C.D] [mac=XX:XX:XX:XX:XX:XX] [port=N] [on|off]
+    exctl snap-ms N                          1..1000 ms (0 = snapshots off, bring-up only)
+    exctl log-ctrl all|none|0x01,0x05,...    LOG_CTRL kind enables (exlog --clear for LOG_CLEAR)
+
+- **Read-back:** every write to an RW register is read back, and the registers read the **applied** value. The read-back is polled for up to 10 ms, because a write is applied a little after it is issued (on the trader about 0.2 µs, longer when its write queue is busy; a kill release goes through the same queue). Only then is a mismatch a failure. Tests use `--fake-apply-delay-us N` for this lag. A mismatch is printed as `FAIL ... not applied` and gives exit 1; for example, a band change while orders rest.
+- **Write-only:** `CLEAR` (`"CLR!"`) can't be read back. `exctl clear` waits until `EPOCH` changes instead, and needs `--yes`.
+- **MD destinations:** a lane that is enabled is disabled first while its fields change and re-enabled last. If any field was not applied, it stays disabled. If the disabling write fails, `md` aborts before writing any field and exits 1.
+- **One writer per card:** writing commands take an exclusive lock, `/run/lock/fpgactl-<bdf>.lock`, so two exctl/trctl processes can't interleave their write sequences. `show`, dry runs and exlog (its own lock) run alongside.
+- **Other options:** `-n` prints the planned writes and writes nothing (reads still happen); `-d BDF` picks the card.
+- **Logging:** the FPGA logs every write (kind 0x20 code 0x0100), so `exlog` shows the session's changes by register name.
+- **Tests:** `./test_exctl.sh build/exctl` runs 15 fake-BAR cases. The fake models the applied-value semantics: the band is refused while RESTING > 0, HALT reads 1/0, CLEAR reads 0 and bumps EPOCH, SNAP_MS is clamped.
