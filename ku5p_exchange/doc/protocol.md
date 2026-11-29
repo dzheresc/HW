@@ -372,7 +372,12 @@ record when it is written and a code-2 record when the engine applies it. Regist
 **always** logged, independent of `LOG_CTRL`. The logged writes are exactly the trading registers in
 0xE00–0xFFC (log control included); SPI-flash, REBOOT and the other pre-existing registers are
 **not** logged, so `fpgaflash` cannot flood the log. A `LOG_CTRL` / `LOG_CLEAR` write is logged
-**after** it takes effect, so the record of a `LOG_CLEAR` follows the gap it explains. Replay is only exact when there is
+**after** it takes effect, so the record of a `LOG_CLEAR` follows the gap it explains.
+
+Event code ranges (all kinds): **1..0xFF** belong to the component's core (HLS engine or strategy;
+tables in each component's README); **0x0100..0xFFFF** belong to the RTL shell / host side. Shell
+codes defined so far: 0x0100 register write (above); 0x0101 MD epoch change seen by a receiver
+(`peer_ip` = old epoch, `aux` = new epoch). Replay is only exact when there is
 no log sequence gap; replay tools must refuse or warn on gaps.
 
 Required coverage, all enabled by default:
