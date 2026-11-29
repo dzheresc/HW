@@ -305,14 +305,14 @@ restart.
 - **FCS hold (exchange and trader):** a received datagram's messages are released to the core only
   after its frame FCS is checked, since a core cannot undo a message from a bad frame (the receive
   buffer holds at least two maximum datagrams).
-- **Trader specifics:** messages are released to the core only after the frame FCS is checked (hold until frame end; a 1-message `'Q'` datagram costs ~2 beats). Tick-to-trade
+- **Trader specifics:** a 1-message `'Q'` datagram costs ~2 beats of FCS hold. Tick-to-trade
   = from the cycle the first beat of the MD frame leaves the RX MAC (after the clock-domain crossing)
   to the cycle the first beat of the OE frame enters the TX MAC; MAC and PCS are excluded.
 
 ### Received market data (trader, `oec md`)
 On the MD port 9100, accept only `magic` = MD and `version` = 2; drop anything else arriving on 9100
 with a log record. (OE responses arrive on the receiver's own OE source port: 9200 on the trader,
-9000 + user on `oec`, and are validated as OE.)
+9000 + user (or `--src-port`) on `oec`, and are validated as OE.)
 Track `epoch` (a change: all tops unknown, expect `seq` 1) and `seq` (gap: tops unknown, log 0x30).
 `SNAPSHOT` datagrams don't advance `seq`; their `'Q'`s refresh the tops.
 
