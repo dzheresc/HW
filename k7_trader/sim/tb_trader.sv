@@ -348,6 +348,14 @@ module tb_trader;
         begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(2, 2, m)); end
         expect_none("kill");
         wr(12'hE10, 0);
+        #1000;
+        if (shell.p_kill !== 1'b0) fail("KILL not released (empty write queue)");
+        // fast engage / release pairs: must always end released
+        for (int i = 0; i < 8; i++) begin
+            wr(12'hE10, 1);  repeat (i) @(posedge uclk);  wr(12'hE10, 0);
+        end
+        #1000;
+        if (shell.p_kill !== 1'b0) fail("KILL stuck after fast engage/release pairs");
         // 14. position limit: pos = 10 (one fill); max_pos 10 -> no buy
         wr(par(0, 3), 10);
         expect_none("pos limit (param write)");

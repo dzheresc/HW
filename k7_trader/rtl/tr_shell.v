@@ -202,11 +202,11 @@ module tr_shell #(
     wire        w_ok = (wix >= 7'h03 && wix <= 7'h09) || wix == 7'h0E || wix == 7'h0F ||
                        (wix >= 7'h10 && wix < 7'h30 && wpo[2:0] <= 3'd4);
     wire        u_wr = req & we & (addr[11:9] == 3'b111) & w_ok;
-    wire        w_v;  wire [38:0] w_d;  wire w_pop;  wire w_rdy;
-    axis_async_fifo #(.DEPTH(64), .DATA_WIDTH(39), .KEEP_ENABLE(0), .LAST_ENABLE(0), .USER_ENABLE(0),
+    wire        w_v;  wire [42:0] w_d;  wire w_pop;  wire w_rdy;
+    axis_async_fifo #(.DEPTH(64), .DATA_WIDTH(43), .KEEP_ENABLE(0), .LAST_ENABLE(0), .USER_ENABLE(0),
         .FRAME_FIFO(0)) u_wcdc (
         .s_clk(uclk), .s_rst(urst),
-        .s_axis_tdata({addr[8:2], wdata}), .s_axis_tkeep(5'h1F), .s_axis_tvalid(u_wr), .s_axis_tready(w_rdy),
+        .s_axis_tdata({u_eseq_nx, addr[8:2], wdata}), .s_axis_tkeep(6'h3F), .s_axis_tvalid(u_wr), .s_axis_tready(w_rdy),
         .s_axis_tlast(1'b1), .s_axis_tid(8'd0), .s_axis_tdest(8'd0), .s_axis_tuser(1'b0),
         .m_clk(clk), .m_rst(rst),
         .m_axis_tdata(w_d), .m_axis_tkeep(), .m_axis_tvalid(w_v), .m_axis_tready(w_pop),
@@ -220,16 +220,27 @@ module tr_shell #(
     wire [31:0] wv = w_d[31:0];
     wire [6:0]  wo = wa - 7'h10;           // parameter word: symbol wo[4:3], field wo[2:0]
 
-    // KILL: engaging is immediate and never lost, releasing is in order. p_kill = level | fifo:
-    // the level (2-flop sync of the uclk register) engages it within 2 cycles, ahead of queued
-    // writes, whatever happens to the write FIFO; kill_fifo is set / cleared by the KILL writes as
-    // they are applied in order, so a release takes effect (and its id-16 beat reaches the core)
-    // only after every write queued before it. A lost KILL=0 leaves the kill engaged (fail safe).
+    // KILL: engaging is immediate and never lost, releasing is in order. p_kill = kill_fifo | eng_pend.
+    // kill_fifo is set / cleared by the KILL writes as they are applied in order, so a release
+    // takes effect (and its id-16 beat reaches the core) only after every write queued before it.
+    // eng_pend covers the time until the engaging write gets there: uclk counts every 0->1 of its
+    // KILL register in u_eseq (also when the write itself is lost) and sends it Gray-coded through
+    // a 2-flop sync (e_seq); every queued write carries u_eseq as it is after the write, and a
+    // popped KILL write sets p_seq to it. eng_pend = e_seq != p_seq. So engaging takes ~3 cycles,
+    // ahead of queued writes and even with the FIFO full; a release takes effect when the KILL=0
+    // write pops (in order), whichever CDC path is faster, and also after a lost KILL=1.
     // A write that finds the FIFO full is counted (WR_LOST, STATUS[1] sticky) and logged here as
     // 0x30 code 0x0120 (peer_ip = offset, aux = value of the last one lost, msg word 0 = total).
     reg  [31:0] u_kill = 32'd0;
-    (* ASYNC_REG = "TRUE" *) reg [1:0] kill_s = 2'b00;
     reg         kill_pend = 1'b0, kill_fifo = 1'b0;
+    reg  [3:0]  u_eseq = 4'd0, u_eseq_g = 4'd0;
+    wire        u_eng = u_wr && addr[8:2] == 7'h04 && wdata[0] && !u_kill[0];
+    wire [3:0]  u_eseq_nx = u_eseq + u_eng;
+    (* ASYNC_REG = "TRUE" *) reg [3:0] eg_s1 = 4'd0, eg_s2 = 4'd0;
+    wire [3:0]  e_seq = {eg_s2[3], eg_s2[3] ^ eg_s2[2], eg_s2[3] ^ eg_s2[2] ^ eg_s2[1],
+                         eg_s2[3] ^ eg_s2[2] ^ eg_s2[1] ^ eg_s2[0]};
+    reg  [3:0]  p_seq = 4'd0;
+    wire        eng_pend = e_seq != p_seq;
     reg  [31:0] u_lost = 32'd0;
     reg  [6:0]  u_lost_a = 7'd0;
     reg  [31:0] u_lost_v = 32'd0;
@@ -238,6 +249,8 @@ module tr_shell #(
     reg         lost_pend = 1'b0;
     always @(posedge uclk) begin
         if (u_wr && addr[8:2] == 7'h04) u_kill <= {31'd0, wdata[0]};
+        u_eseq <= u_eseq_nx;
+        u_eseq_g <= u_eseq_nx ^ (u_eseq_nx >> 1);
         if (u_wr && !w_rdy) begin
             u_lost <= u_lost + 1'b1;  u_lost_a <= addr[8:2];  u_lost_v <= wdata;  u_lost_t <= ~u_lost_t;
         end
@@ -278,8 +291,9 @@ module tr_shell #(
                 7'h03: p_kind_en <= wv[8:0];
                 7'h0F: begin p_ack_to <= wv;  pf_push <= 1'b1;  pf_d <= {8'd19, 8'd0, wv}; end
                 7'h04: begin               // in order: release only here, and its beat here
-                    kill_fifo <= wv[0];  p_kill <= kill_s[1] | wv[0];
-                    pf_push <= 1'b1;  pf_d <= {8'd16, 8'd0, 31'd0, kill_s[1] | wv[0]};
+                    kill_fifo <= wv[0];
+                    p_seq <= w_d[42:39];
+                    pf_push <= 1'b1;  pf_d <= {8'd16, 8'd0, 31'd0, wv[0] | (e_seq != w_d[42:39])};
                 end
                 7'h05: begin p_user <= wv[15:0];  pf_push <= 1'b1;  pf_d <= {8'd17, 8'd0, wv}; end
                 7'h06: begin p_rate <= wv;  pf_push <= 1'b1;  pf_d <= {8'd18, 8'd0, wv}; end
@@ -325,15 +339,16 @@ module tr_shell #(
         if (ev_gap) n_gap <= n_gap + 1'b1;
         if (ev_epoch) n_epoch <= n_epoch + 1'b1;
         // KILL level and its param beat (lower priority than a write's beat)
-        kill_s <= {kill_s[0], u_kill[0]};
-        if (kill_s[1] & ~p_kill) begin p_kill <= 1'b1;  kill_pend <= 1'b1; end   // engage now
-        else if (kill_pend && !pf_push_w && pf_room) begin
+        eg_s1 <= u_eseq_g;  eg_s2 <= eg_s1;
+        p_kill <= kill_fifo | eng_pend;
+        if (eng_pend & ~p_kill) kill_pend <= 1'b1;                             // engage now: beat
+        if (kill_pend && !pf_push_w && pf_room) begin
             kill_pend <= 1'b0;  pf_push <= 1'b1;  pf_d <= {8'd16, 8'd0, 31'd0, p_kill};
         end
         lost_s <= {lost_s[1:0], u_lost_t};
         if (lost_s[2] != lost_s[1]) lost_pend <= 1'b1;
         if (rst) begin
-            p_en <= 4'd0;  p_kill <= 1'b0;  kill_pend <= 1'b0;  kill_fifo <= 1'b0;  p_kind_en <= 9'h1FF;  st_pend <= 1'b0;  st_cnt <= 32'd0;
+            p_en <= 4'd0;  p_kill <= 1'b0;  kill_pend <= 1'b0;  kill_fifo <= 1'b0;  p_seq <= e_seq;  p_kind_en <= 9'h1FF;  st_pend <= 1'b0;  st_cnt <= 32'd0;
         end
     end
 
