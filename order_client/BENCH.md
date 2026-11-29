@@ -1,6 +1,17 @@
 # oec bench prep (phase 5): zlab ↔ KU5P
 
-The first live session runs oec on zlab against `ku5p_exchange` on the KU5P card, over KU5P QSFP lane 2 ↔ zlab ConnectX-3 port A (`ens6`). This file covers only the client side and log capture. Loading or flashing the KU5P is a separate step with its own gates (architecture.md "Bench"). Nothing here changes the hardware.
+The first live session runs oec on zlab against `ku5p_exchange` on the KU5P card, over KU5P QSFP lane 2 ↔ zlab ConnectX-3 port A (`ens6`).
+
+This file covers only the client side and log capture. Loading or flashing the KU5P is a separate step with its own gates (architecture.md "Bench"). Nothing here changes the hardware.
+
+**Session name:** pick it **once**, on the VM, and set the same value in every shell you use, including each zlab/oldgamer login:
+
+    export S=2026-11-30-1400        # the session name; the same in every shell
+    R=tsim_runs/$S                  # relative to $HOME on each host (ssh starts in $HOME)
+
+Steps that **change state** on a host or the exchange are marked ⚠. Everything else only reads or writes files in `~/tsim_runs/$S`.
+
+Opening a ssh shell on zlab and on oldgamer, and running the session commands there directly, is the simplest way to work.
 
 | | zlab (client) | KU5P (exchange) |
 |---|---|---|
@@ -10,7 +21,7 @@ The first live session runs oec on zlab against `ku5p_exchange` on the KU5P card
 
 ## 1. Deploy oec to zlab
 
-oec is one static binary (glibc and libstdc++ linked in). Use one of two ways. Both give the **bit-identical** binary, because the same `hw-cxx:1` image builds it on both hosts: for main a952fba, `oec` sha256 starts `49983b551ec6fc51`. Both were checked on zlab on 2026-11-29: `regress.sh` 16/16 PASS with each binary, the zlab build in `~/build/oec-aace`.
+oec is one static binary (glibc and libstdc++ linked in). Use one of two ways. Both give the **bit-identical** binary, because the same `hw-cxx:1` image builds it on both hosts: for main 5866cf3, `oec` sha256 starts `257515f5e21632f4`. Both were checked on zlab on 2026-11-29 at that commit: `regress.sh` 18/18 PASS with each binary, the zlab build in `~/build/oec-MAFX`.
 
 **A. Build on the VM, copy the binary** (the default: the binary is the one the tests ran):
 
@@ -42,7 +53,8 @@ oec is one static binary (glibc and libstdc++ linked in). Use one of two ways. B
     ip route get 10.30.0.1                # dev ens6 src 10.30.0.2
     ping -c 3 10.30.0.1                   # the KU5P keeps ARP/ping on every lane
     ping -c 3 -M do -s 1472 10.30.0.1     # 1500-byte frames, DF
-    sudo ufw status                       # inactive (2026-11-29); else allow udp 9100 from 10.30.0.1
+    sudo ufw status                       # inactive (2026-11-29). If active: ⚠ allowing udp 9100 from 10.30.0.1
+                                          # changes the host firewall: ask the user first
 
 - **MTU:** ens6 is at **MTU 9000**, which is fine. The protocol never sends more than 16 + 40 × 32 = 1296 B of UDP payload, so every datagram fits in a 1500-byte frame both ways, and the exchange needs no jumbo support. Don't change the MTU during a session: on the CX3 (mlx4) a change bounces the link and loses about one packet.
 - **No ping reply:** check `ip neigh show dev ens6`, which should show 10.30.0.1 → 02:4b:55:00:03:01, and the KU5P lane-2 block lock (`qsfp10g` / `exlog --stats` lane counters on oldgamer) before going further.
@@ -54,7 +66,7 @@ On oldgamer, as root (passwordless sudo). The ssh launch must not hold the chann
     # once: deploy exlog (static, built on the VM)
     scp ~/work/HW/ku5p_exchange/host/build/exlog oldgamer:exlog/   # mkdir -p ~/exlog first
     # per session
-    R=~/tsim_runs/$(date +%F-%H%M); ssh oldgamer "mkdir -p $R"
+    ssh oldgamer "mkdir -p $R"                 # $R as defined at the top (same $S everywhere)
     ssh oldgamer "sudo ~/exlog/exlog --stats > $R/stats-before.txt"            # counters, read-only
     ssh oldgamer "cd $R || exit 1; sudo nohup ~/exlog/exlog -o ex.log --follow > exlog.out 2>&1 < /dev/null & echo \$! > exlog.pid"; date
 
@@ -65,13 +77,13 @@ On oldgamer, as root (passwordless sudo). The ssh launch must not hold the chann
 
   The PID is that of the root `sudo` wrapper, hence `sudo kill`; sudo passes the SIGINT on to exlog. This works because exlog installs its own SIGINT/SIGTERM handlers: a job started with `&` from a non-interactive shell otherwise ignores SIGINT. That was checked on oldgamer on 2026-11-29 with a stand-in that installs handlers; a plain `sleep` really does ignore it. exlog then prints the record count, log_seq gaps and LOG_DROPS to `exlog.out`, and exits 1 if anything was lost. Then run `sudo ~/exlog/exlog --stats > $R/stats-after.txt`.
 - The PID file lives in the session directory `$R`, not in `~`, so two sessions can't overwrite each other's.
-- Don't use `--clear` during a session: its gap is explained, but it throws away the queued records.
+- ⚠ Don't use `exlog --clear` during a session: its gap is explained, but it throws away the queued records.
 
 ## 4. First live session (zlab)
 
 Run everything from the session directory, each process with its **own** `--log`, because processes running at the same time must not share a log file. tmux keeps the windows visible: `tmux new -s bench`.
 
-    R=~/tsim_runs/$(date +%F-%H%M); mkdir -p $R && cd $R
+    mkdir -p ~/$R && cd ~/$R      # $S set as at the top: the same session name as on oldgamer
     OEC=~/oec/bin/oec          # defaults: --host 10.30.0.1 --port 9000 --md-port 9100
 
 1. **Market data first** (window 1). Start it before any order, otherwise its L3 check is off ("joined mid-stream").
@@ -111,8 +123,9 @@ Run everything from the session directory, each process with its **own** `--log`
 
 - **If something goes wrong:**
   - **Timeouts with no response at all:** check `exlog.out` and `exlog --stats`. The lane-2 `drop`/`fcs` counters and `CNT_IN_DROPS` show where the datagrams died.
-  - **Orders left resting** after a failed cleanup: `flow` reports them. Don't reuse the same `--seed` until they are gone (the same tokens on the same session would be misattributed). CLEAR over PCIe removes them.
-- **Sessions:** each user/source port is one of the exchange's 16 session entries until CLEAR.
+  - **Orders left resting** after a failed cleanup: `flow` reports them. Don't reuse the same `--seed` until they are gone (the same tokens on the same session would be misattributed).
+  - ⚠ **CLEAR** over PCIe (`exctl clear --yes` on oldgamer) removes them, but it acts on the **whole exchange**: every session's resting orders are canceled (including the K7 trader's), the epoch changes, and MD seq, refs and the session table restart. **Warn the lead and R3 before using it**, and note the time in `notes.txt`.
+- **Sessions:** each user/source port is one of the exchange's 16 session entries until a CLEAR.
 
 ## 5. What to capture
 
@@ -126,8 +139,8 @@ Run everything from the session directory, each process with its **own** `--log`
 
 Afterwards, copy both directories to the VM and merge the logs there:
 
-    scp -r zlab:$R ~/tsim/zlab-$(basename $R); scp -r oldgamer:$R ~/tsim/oldgamer-$(basename $R)
-    oec log-dump zlab-*/cl.log zlab-*/flow.log zlab-*/md.log --offset $OFF oldgamer-*/ex.log --rel > merged.txt
+    scp -r zlab:$R ~/tsim/zlab-$S; scp -r oldgamer:$R ~/tsim/oldgamer-$S
+    cd ~/tsim && oec log-dump zlab-$S/cl.log zlab-$S/flow.log zlab-$S/md.log --offset $OFF oldgamer-$S/ex.log --rel > merged-$S.txt
 
 - **Clock offset:** the client's ts is CLOCK_REALTIME ns, while the exchange's is ns since the FPGA's reset. `--offset` applies to the next file. Take it from one known pair: the client's `OE-out O enter ... tok T` and the exchange's `OE-in O enter ... tok T`. Then `OFF ≈ ts_client − ts_exchange` (this includes the one-way wire time, a few µs).
 - **Gaps:** `log-dump` warns about `log_seq` gaps per file. Together with exlog's summary that tells whether the exchange log is complete. For replay it must be.
