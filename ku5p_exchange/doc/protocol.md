@@ -15,7 +15,9 @@ and a PR that changes one copy must change all three.
   exchange and **saturate** at `2^32-1` on the wire. Symbols are `u16` ids `0..NSYM-1` (v1: `NSYM = 4`).
 - Reserved bytes are sent as 0 and ignored on receive.
 - Timestamps are nanoseconds since the sending FPGA's last reset (from its own free-running
-  156.25 MHz cycle counter: `ns = cycles * 32 / 5`, truncated; **not** reset by `CLEAR`; the two FPGAs
+  cycle counter of **156.25 M counted edges per second**: `ns = cycles * 32 / 5`, truncated. On the
+  K7 the core clock is a BUFGCE-gated 161.13 MHz (32 of 33 edges), so timing closes at 6.206 ns and
+  HLS cores for the K7 target 6.2 ns; the counter counts the gated edges, so the formula holds; **not** reset by `CLEAR`; the two FPGAs
   are not synchronised). `order_client` and `exsim` use `CLOCK_REALTIME` ns. Message fields are
   `u64`; the datagram header carries the low 48 bits.
 - HLS code must not use the packed structs or `union Msg` of `trading_proto.h` (host-only); it uses
@@ -293,6 +295,11 @@ restart.
   input message carry the same `ts`: the engine's clock latched when it **starts** processing that
   input message (the C++ model takes it as a call argument; HLS-vs-model comparisons mask `ts` and
   check instead that all outputs of one input share one value).
+
+- **Trader specifics:** a received datagram's messages are released to the core only after its
+  frame FCS is checked (hold until frame end; a 1-message `'Q'` datagram costs ~2 beats). Tick-to-trade
+  = from the cycle the first beat of the MD frame leaves the RX MAC (after the clock-domain crossing)
+  to the cycle the first beat of the OE frame enters the TX MAC; MAC and PCS are excluded.
 
 ### Received market data (trader, `oec md`)
 Accept only UDP to 9100 with `magic` = MD and `version` = 2; drop anything else with a log record.
