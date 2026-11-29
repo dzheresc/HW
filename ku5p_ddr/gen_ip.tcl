@@ -1,5 +1,5 @@
 # Generate IP once: vivado -mode batch -source gen_ip.tcl [-tclargs [DDR_PERIOD_PS] [debug]]
-# Needs Kintex UltraScale+ support (oldgamer: /opt/Xilinx/Vivado/2017.4).
+# Needs Vivado 2024.2 with Kintex UltraScale+ support (build VM: /opt/Xilinx/Vivado/2024.2).
 #
 # pcie_ku    pcie4_uscale_plus as in ku5p_pcie (Gen3 x8 capable, 256-bit @ 250 MHz, 10ee:9021,
 #            BAR0 4 KB) plus client tags for the DMA requester (RQ/RC).

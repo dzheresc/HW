@@ -32,7 +32,7 @@ always be re-flashed over PCIe) and adds the board's 2 GB of DDR4.
 - `rtl/spi_regs.v`, `pcie_cq_pio.v`, `fpga_reboot.v` unchanged from ku5p_pcie.
 - `sim/tb_ddr.sv`      Datapath test against a behavioral MIG (random ready, 20-40 cycle read
                        latency) and a host model (RCB splitting, interleaved completions):
-                       `bash sim/run_ddr.sh` on oldgamer.
+                       `sim/run_sim.sh` (see Simulation).
 - `host/ku5pddr.cpp`   Linux tool: `status`, `memtest`, `dmatest` (random data over all 2 GB from
                        the host, read back, verify, bandwidth), `write`/`read` a file, `peek`/`poke`,
                        `recal`. DMA buffers are 2 MB hugepages (root, no IOMMU, like k7cap).
@@ -45,16 +45,36 @@ memory test found errors.
     vivado -mode batch -source build.tcl       # -> build/top.bit, build/top.bin
     g++ -O2 -std=c++17 -o bin/ku5pddr host/ku5pddr.cpp
 
+## Simulation (Vivado 2024.2 xsim)
+`sim/run_sim.sh` runs `tb_ddr` and prints PASS or FAIL. It uses only the RTL and the precompiled XPM
+library, so it needs no `gen_ip.tcl`. The build VM has no gcc, so run it in Docker from this folder:
+
+    docker run --rm --cpuset-cpus=0-13 --cpuset-mems=0 -u $(id -u):$(id -g) -e HOME=/tmp \
+      -v /usr/lib/locale/locale-archive:/usr/lib/locale/locale-archive:ro \
+      -v /opt/Xilinx:/opt/Xilinx:ro -v $PWD:/w -w /w/sim node:22-bookworm sh -c \
+      'mkdir -p /tmp/lib && ln -sf /usr/lib/x86_64-linux-gnu/libtinfo.so.6 /tmp/lib/libtinfo.so.5 && LD_LIBRARY_PATH=/tmp/lib ./run_sim.sh'
+
+Result 2026-11-29 (2024.2): PASS, 0 failures, 38.9 us simulated, 32 s wall including the compile.
+The 4 memtest modes, 3 DMA passes in each direction of 8 KB (16-96 MRd, up to 256-byte MWr), and the
+bad-argument error code are all checked.
+
+`sim/mig/run_mig_sim.sh [numa node] [DDR_PERIOD_PS]` runs `ddr_memtest` on the real MIG RTL and the Micron
+DDR4 model from the MIG example design. Run it natively on the build VM. Vivado (numactl-pinned) creates
+`ddr4_0` (same settings as `gen_ip.tcl`), opens its example project in `sim/mig/work/` (gitignored), swaps in
+`sim/mig/example_tb.sv` and writes the xsim scripts. xsim then runs in Docker pinned to the same node. Prints PASS or FAIL.
+Result 2026-11-29 (2024.2, 833 ps): PASS, calibration done, memtest modes 0-2 with 0 errors, 16 us
+simulated, 160 s wall (about 110 s of it is IP and example-project generation).
+
 ## Status (2026-11-21)
 - Latest build, in 2024.2 with the die temperature register (0xC74): timing met, WNS +0.221 ns,
   WHS +0.010 ns. No hardware result for the 2024.2 build is recorded here.
 - **The MIG from Vivado 2017.4 does not work on this board**: calibration passes but every read returns
   a corrupt lower half of the burst (the writes are correct, checked with an ILA). 1250 MT/s did not calibrate.
-- Datapath simulation passes. A host to DDR DMA timed out once on hardware (2017.4 build) and was not
+- Datapath simulation passes (2024.2, see Simulation). A host to DDR DMA timed out once on hardware (2017.4 build) and was not
   debugged; counters were added at 0xC60..0xC70 (`ku5pddr regs` dumps them).
 - Debug aids: `build.tcl -tclargs debug` (with `gen_ip.tcl ... debug`) and `mig_report.tcl`;
   `build.tcl -tclargs ila` and `ila_capture.tcl`. `sim/mig` runs the memory test on the real MIG RTL
-  (needs the MIG example project; its path is hard-coded in `run_mig_sim.tcl`).
+  (see Simulation).
 
 ## Load and run
 Normal path (no JTAG): write the image with the ku5p_pcie tool, then reload the FPGA from flash with
