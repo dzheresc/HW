@@ -31,14 +31,18 @@ module tb_front;
     wire        mv;  wire [287:0] md;  wire [63:0] mts;  reg mrdy = 1;
     wire        hv;  wire [255:0] hd;
     wire        lgp_m;  wire [511:0] lgr_m;
+    // header side FIFO: popped like the tap does (a heartbeat at the head, or a first message)
+    wire hpop = hv & (hd[255] | (mv & mrdy & md[282]));
+    integer nhb = 0;
+    always @(posedge clk) if (hpop && hd[255]) nhb = nhb + 1;
     reg [3:0] bidx = 0;  wire [97:0] baddr;  reg clr_done = 0;  wire clr_busy;
     wire [4:0]  nsess;
     ex_merge mg (.clk(clk), .rst(rst), .l_valid(ev), .l_data(ed), .l_pop(epop),
         .c_valid(cv), .c_msg(cmsg), .c_ready(crdy),
         .m_valid(mv), .m_data(md), .m_ts(mts), .m_ready(mrdy),
-        .h_valid(hv), .h_data(hd), .h_pop(hv & mv & mrdy & md[282]),
+        .h_valid(hv), .h_data(hd), .h_pop(hpop),
         .lg_push(lgp_m), .lg_rec(lgr_m), .lg_room(1'b1),
-        .b_idx(bidx), .b_addr(baddr), .clr_done(clr_done), .clr_busy(clr_busy),
+        .b_idx(bidx), .b_addr(baddr), .b2_idx(4'd0), .b2_addr(), .clr_done(clr_done), .clr_busy(clr_busy),
         .sessions(nsess),
         .ev_in_drop(), .ev_sess_drop(), .ev_lane_drop(), .ev_msg());
 
@@ -153,8 +157,7 @@ module tb_front;
         build(MAC1, 48'h024B3700006E, IP1, 32'h0A140001, 16'd9200, OE_PORT, 16'h454F, 2, 0, 0, 0, 8'h45, 0, 0, 0); send(0);
         repeat (20) @(negedge clk);
         expect_eq("n after hb", ng, 4); expect_eq("sessions", nsess, 2);
-        expect_eq("hb record", nl - l0, 1); expect_eq("hb kind", lrecs[nl-1][79:72], K_HDR);
-        expect_eq("hb dgram id", lrecs[nl-1][127:112], 3);
+        expect_eq("hb: no record from the merge", nl - l0, 0); expect_eq("hb header entry", nhb, 1);
         // 4. 40 messages lane 1 (max)
         build(MAC1, 48'h024B3700006E, IP1, 32'h0A140001, 16'd9200, OE_PORT, 16'h454F, 2, 40, 40, 0, 8'h45, 0, 0, 8'h33); send(0);
         repeat (120) @(negedge clk);

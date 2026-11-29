@@ -1,3 +1,4 @@
+`timescale 1ns / 1ps
 // ku5p_exchange event log, v1 PIO transport (protocol.md "Logging", "Transport to the host").
 // Core clock side: NS source ports, each with a 16-record FIFO (port 0 = the engine-boundary tap,
 // already in processing order). A round-robin arbiter takes one record per cycle, applies the kind
@@ -25,6 +26,7 @@ module ex_log #(
     input  wire [NS-1:0]     push,
     input  wire [NS*512-1:0] rec,
     output wire [NS-1:0]     room,
+    output wire [NS-1:0]     room2,
     input  wire [8:0]        kind_en,     // 0x01 0x02 0x03 0x04 0x05 0x10 0x20 0x30 0x40
     input  wire              clr_v,
     input  wire [511:0]      clr_rec,
@@ -44,13 +46,14 @@ module ex_log #(
     wire [NS-1:0]       hv;
     wire [NS*512-1:0]   hq;
     reg  [NS-1:0]       pop;
-    wire [NS-1:0]       src_room;
+    wire [NS-1:0]       src_room, src_room2;
+    assign room2 = src_room2;
     assign room = src_room;
     reg  [31:0]         src_drops = 32'd0;
     genvar g;
     generate for (g = 0; g < NS; g = g + 1) begin : src
         ex_lfifo #(.W(512), .AW(4)) f (.clk(clk), .rst(rst), .push(push[g]),
-            .d({rec[512*g + 64 +: 448], now_ns}), .room(src_room[g]),
+            .d({rec[512*g + 64 +: 448], now_ns}), .room(src_room[g]), .room2(src_room2[g]),
             .valid(hv[g]), .q(hq[512*g +: 512]), .pop(pop[g]));
     end endgenerate
     // pushes refused by a full source FIFO (the tap never pushes without room)

@@ -1,3 +1,4 @@
+`timescale 1ns / 1ps
 // ku5p_exchange engine-boundary tap (core clock). Sits on all four engine streams and makes the
 // log records that protocol.md takes "at the engine boundary", in processing order:
 //   input  (merge -> engine): 0x05 code 1 header record (from the merge's header side FIFO) then

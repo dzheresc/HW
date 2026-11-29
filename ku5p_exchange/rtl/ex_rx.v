@@ -1,3 +1,4 @@
+`timescale 1ns / 1ps
 // ku5p_exchange order-entry front end for one lane (core clock): OE datagrams = UDP to
 // local_ip:9000 at local_mac, protocol.md "Datagram validation and overload".
 //

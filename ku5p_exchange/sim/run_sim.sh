@@ -1,0 +1,42 @@
+#!/bin/sh
+# ku5p_exchange simulations with Vivado 2024.2 xsim. Each prints PASS or FAIL.
+#   tb_front  ex_rx x2 + ex_merge: OE validation, sessions, whole-datagram drops, CTRL, CLEAR hold
+#   tb_ex     ex_core + the HLS match_engine RTL + real MACs per lane (see the TB header)
+# Needs the HLS IP: (cd hls/match_engine && NODE=0 ./run.sh csynth && NODE=0 ./run.sh package).
+# The build VM has no gcc: run it in Docker from the ku5p_exchange folder (node 0 shown):
+#   docker run --rm --init --cpuset-cpus=0-13 --cpuset-mems=0 -u $(id -u):$(id -g) -e HOME=/tmp \
+#     -v /usr/lib/locale/locale-archive:/usr/lib/locale/locale-archive:ro -v /opt/Xilinx:/opt/Xilinx:ro \
+#     -v $PWD:/w -w /w/sim node:22-bookworm sh -c \
+#     'mkdir -p /tmp/lib && ln -sf /usr/lib/x86_64-linux-gnu/libtinfo.so.6 /tmp/lib/libtinfo.so.5 && LD_LIBRARY_PATH=/tmp/lib ./run_sim.sh [tb_front|tb_ex]'
+set -e
+cd "$(dirname "$0")"
+V=${VIVADO_BIN:-/opt/Xilinx/Vivado/2024.2/bin}
+FILT="^#\|^INFO\|^Vivado\|^\*\*\*\|^Copyright\|^$\|Time resolution\|^source\|^ *$\|^ok "
+judge() {  # judge <xsim log> <xsim exit code> <pass regex> <fail regex> <name>
+  grep -v "$FILT" "$1" || true
+  if [ "$2" -eq 0 ] && grep -q "$3" "$1" && ! grep -q "$4" "$1" && ! grep -Eq "^(ERROR|FATAL|Fatal|Error)" "$1"; then
+    echo "run_sim: PASS $5"; return 0; fi
+  echo "run_sim: FAIL $5 (xsim exit $2)"; return 1
+}
+R=../rtl; E=../rtl/verilog-ethernet; H=../hls/match_engine/work/hls/impl/ip/hdl/verilog
+f=0
+for tb in ${1:-tb_front tb_ex}; do
+  echo "== $tb"
+  case $tb in
+    tb_front) SRC="tb_front.sv $R/ex_rx.v $R/ex_merge.v" ;;
+    tb_ex)
+      [ -d "$H" ] || { echo "run_sim: FAIL tb_ex (no HLS IP in $H)"; f=1; continue; }
+      cp $H/*.dat . 2>/dev/null || true
+      SRC="tb_ex.sv $R/ex_core.v $R/ex_rx.v $R/ex_merge.v $R/ex_tap.v $R/ex_tx.v $R/ex_log.v $R/ex_regs.v $R/ex_lfifo.v
+           $R/link_port.v $R/echo_core.v $E/eth_mac_10g_fifo.v $E/eth_mac_10g.v $E/axis_xgmii_rx_64.v $E/axis_xgmii_tx_64.v
+           $E/lfsr.v $E/axis_fifo.v $E/axis_async_fifo.v $E/axis_async_fifo_adapter.v $E/axis_adapter.v $E/ptp_clock_cdc.v
+           $H/*.v $V/../data/verilog/src/glbl.v" ;;
+    *) echo "unknown $tb"; exit 2 ;;
+  esac
+  $V/xvlog -sv -i $R $SRC > xvlog.out 2>&1 || { grep -E "ERROR" xvlog.out | head; exit 1; }
+  $V/xelab -debug off -L unisims_ver -L xpm $tb glbl -s $tb > xelab.out 2>&1 || { grep -E "ERROR" xelab.out | head; exit 1; }
+  rc=0; $V/xsim $tb -R > xsim.out 2>&1 || rc=$?
+  cp xsim.out $tb.xsim.out
+  judge xsim.out $rc "^PASS" "^FAIL" $tb || f=1
+done
+exit $f

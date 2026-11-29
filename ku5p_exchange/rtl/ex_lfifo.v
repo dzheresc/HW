@@ -1,3 +1,4 @@
+`timescale 1ns / 1ps
 // Small synchronous FIFO (LUTRAM, first word fall-through) for log records and messages
 // (from k7_trader's tr_lfifo). Pushing into a full FIFO drops the entry; `room` says when not to.
 `default_nettype none
@@ -9,6 +10,7 @@ module ex_lfifo #(
     input  wire         push,
     input  wire [W-1:0] d,
     output wire         room,
+    output wire         room2,          // at least two free entries
     output wire         valid,
     output wire [W-1:0] q,
     input  wire         pop
@@ -16,6 +18,7 @@ module ex_lfifo #(
     (* ram_style = "distributed" *) reg [W-1:0] mem [0:(1<<AW)-1];
     reg [AW:0] wp = 0, rp = 0;
     assign room  = (wp - rp) != (1 << AW);
+    assign room2 = (wp - rp) <= (1 << AW) - 2;
     assign valid = wp != rp;
     assign q     = mem[rp[AW-1:0]];
     always @(posedge clk) begin

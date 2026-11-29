@@ -1,3 +1,4 @@
+`timescale 1ns / 1ps
 // ku5p_exchange trading registers, BAR0 0xE00..0xFFC (ku5p_exchange/README.md), and the core-side
 // control: CTRL messages into the engine stream, the SNAP_MS snapshot timer, the 100 ms stats
 // record, the counters.
@@ -25,7 +26,7 @@ module ex_regs (
     input  wire         req, we,
     input  wire [11:2]  addr,
     input  wire [31:0]  wdata,
-    output reg  [31:0]  rdata = 32'd0,          // valid the cycle after req; 0 outside 0xE00..0xFFC
+    output wire [31:0]  rdata,                  // valid the cycle after req; 0 outside 0xE00..0xFFC
     output wire         log_rd_count, log_rd_data,
     input  wire [31:0]  log_rdata,
     output wire         log_clear_u,             // LOG_CLEAR, user side (the logger starts draining)
@@ -69,6 +70,10 @@ module ex_regs (
     localparam [96:0] DST2 = {1'b1, 48'h248A076E19B0, 32'h0A1E0002, 16'd9100};
     localparam [96:0] DST0 = {1'b0, 48'd0, 32'd0, 16'd9100};
     localparam [96:0] DST3 = {1'b0, 48'd0, 32'd0, 16'd9100};
+    reg  [31:0] rdata_r = 32'd0;
+    reg         log_q = 1'b0;                // the previous cycle was a LOG_COUNT / LOG_DATA read
+    // the logger's read data is valid the cycle after its strobe, like ours
+    assign rdata = log_q ? log_rdata : rdata_r;
     reg  [8:0]  u_logctrl = 9'h1FF;
     reg  [31:0] u_snap = 32'd1;
     reg  [4*97-1:0] u_dst = {DST3, DST2, DST1, DST0};
@@ -133,31 +138,37 @@ module ex_regs (
             endcase
         end
         // reads
-        rdata <= 32'd0;
+        rdata_r <= 32'd0;
+        log_q <= req & ~we & (off == 12'hE00 || off == 12'hE04);
         if (req && !we && tr) begin
-            if (off == 12'hE00 || off == 12'hE04) rdata <= log_rdata;
-            else if (off == 12'hE34) rdata <= seq_u;
-            else if (off == 12'hE0C) rdata <= {23'd0, u_logctrl};
-            else if (off == 12'hE14) rdata <= u_snap;
-            else if (off == 12'hE28) rdata <= MAGIC;
+            if (off == 12'hE00 || off == 12'hE04) rdata_r <= 32'd0;
+            else if (off == 12'hE34) rdata_r <= seq_u;
+            else if (off == 12'hE0C) rdata_r <= {23'd0, u_logctrl};
+            else if (off == 12'hE14) rdata_r <= u_snap;
+            else if (off == 12'hE28) rdata_r <= MAGIC;
             else if (w_dst) case (off[3:2])
-                2'd0: rdata <= u_dst[97*off[5:4] + 16 +: 32];
-                2'd1: rdata <= u_dst[97*off[5:4] + 48 +: 32];
-                2'd2: rdata <= {u_dst[97*off[5:4] + 96], 15'd0, u_dst[97*off[5:4] + 80 +: 16]};
-                2'd3: rdata <= {16'd0, u_dst[97*off[5:4] +: 16]};
+                2'd0: rdata_r <= u_dst[97*off[5:4] + 16 +: 32];
+                2'd1: rdata_r <= u_dst[97*off[5:4] + 48 +: 32];
+                2'd2: rdata_r <= {u_dst[97*off[5:4] + 96], 15'd0, u_dst[97*off[5:4] + 80 +: 16]};
+                2'd3: rdata_r <= {16'd0, u_dst[97*off[5:4] +: 16]};
             endcase
             else if (dead && (off == 12'hE08 || off == 12'hE38 || w_band || w_halt || off[11:8] == 4'hF))
-                rdata <= 32'hDEADBEEF;
-            else if (off == 12'hE08) rdata <= S(0);                           // LOG_DROPS
-            else if (off == 12'hE38) rdata <= S(1);                           // EPOCH
-            else if (w_band) rdata <= S(2 + off[5:4]);                        // applied base
-            else if (w_halt) rdata <= S(6 + off[5:4]);                        // applied halt
-            else if (off[11:8] == 4'hF && off[7:6] == 2'b00 && off[5:2] <= 4'd9) rdata <= S(10 + off[5:2]);  // 0xF00..0xF24
+                rdata_r <= 32'hDEADBEEF;
+            else if (off == 12'hE08) rdata_r <= S(0);                           // LOG_DROPS
+            else if (off == 12'hE38) rdata_r <= S(1);                           // EPOCH
+            else if (w_band) rdata_r <= S(2 + off[5:4]);                        // applied base
+            else if (w_halt) rdata_r <= S(6 + off[5:4]);                        // applied halt
+            else if (off[11:8] == 4'hF && off[7:6] == 2'b00 && off[5:2] <= 4'd9) rdata_r <= S(10 + off[5:2]);  // 0xF00..0xF24
             else if (off[11:6] == 6'b1111_01) begin                           // 0xF40 + 0x10 l: RX TX DROP FCS
-                if (off[3:2] == 2'd3) rdata <= port_st[256*off[5:4] + 32 +: 32];   // MAC RX_BAD_FCS (user clock)
-                else rdata <= S(20 + 3*off[5:4] + off[3:2]);
+                // RX / TX frames and bad FCS: the lane MAC's own counters (user clock); DROP: shell
+                case (off[3:2])
+                    2'd0: rdata_r <= port_st[256*off[5:4] +: 32];          // RX_GOOD
+                    2'd1: rdata_r <= port_st[256*off[5:4] + 224 +: 32];    // TX_FRAMES
+                    2'd2: rdata_r <= S(22 + 3*off[5:4]);
+                    2'd3: rdata_r <= port_st[256*off[5:4] + 32 +: 32];     // RX_BAD_FCS
+                endcase
             end
-            else if (off[11:6] == 6'b1111_10 && off[5:2] <= 4'd8) rdata <= S(32 + off[5:2]);   // 0xF80 + 4 i
+            else if (off[11:6] == 6'b1111_10 && off[5:2] <= 4'd8) rdata_r <= S(32 + off[5:2]);   // 0xF80 + 4 i
         end
         if (urst) begin
             u_logctrl <= 9'h1FF;  u_snap <= 32'd1;  u_dst <= {DST3, DST2, DST1, DST0};  alive <= 18'd0;

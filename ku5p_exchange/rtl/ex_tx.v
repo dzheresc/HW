@@ -1,3 +1,4 @@
+`timescale 1ns / 1ps
 // ku5p_exchange back end (core clock): OE response datagrams and MD datagrams, built as Ethernet
 // frames and handed to the lanes' TX paths (whole frames, OE before MD).
 //
