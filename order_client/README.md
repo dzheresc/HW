@@ -67,7 +67,7 @@ The mid moves ±1 tick at random, `--walk-hz` times per second per symbol. The l
 - **Rejected cancel:** a `'J'` `'R'` to a cancel means the order is gone. Any other `'J'` keeps the order, which is retried later. After 3 rejected cancels the order is left alone and reported.
 - **Cleanup:** when the run ends (`--no-cleanup` skips this), every open order is canceled, including orders acked during cleanup, until nothing is open or nothing has progressed for max(2 s, 2 × `--timeout`). A cleanup that leaves orders open says how many and why (never acked, cancel unanswered, cancel rejected 3×), logs 0x30 code 10, and exits 1.
 
-Options: `--syms 0,1` (0), `--mid T` (band middle), `--band-base T` (10000), `--spread T` (2), `--depth N` (5), `--size Q` (10; each order is random in size/2 .. 1.5·size), `--rate MSG/S` (100), `--duration S` (10), `--walk-hz F` (5), `--replace F` (1.0), `--seed N` (clock; it fixes the random stream only, not a replayable run, since decisions also depend on response timing and tokens on the clock), `-v` (print every message). Flow trades as user 2 (source port 9002) unless `--user` is given.
+Options: `--syms 0,1` (0), `--mid T` (band middle), `--band-base T` (10000), `--spread T` (2), `--depth N` (5), `--size Q` (10; each order is random in size/2 .. 1.5·size), `--rate MSG/S` (100), `--duration S` (10), `--walk-hz F` (5), `--replace F` (1.0), `--seed N` (clock; see Determinism below), `-v` (print every message). Flow trades as user 2 (source port 9002) unless `--user` is given.
 
 Replay CSV:
 
@@ -87,6 +87,8 @@ Events are sent at `t_us` after the start. Replay leaves orders resting unless `
 
 Line 6 cancels the sell entered on line 4 and line 7 the buy of line 5; the IOC on line 8 is matched or canceled by the exchange.
 
+**Determinism.** With `--seed`, every random draw (mid walk, sizes, the replace choice) comes from the seed, and so do the tokens. A seeded run against an exchange that answers the same way in the same timing therefore repeats exactly. What stays nondeterministic is anything that depends on when responses arrive relative to the send schedule: a slot sees a level as empty or full, and an order as acked or not, according to the responses that have arrived by then, and a late `'A'` makes a zombie. On a busy host or a real network, two seeded runs agree on the random choices, but the message sequence can differ after the first such timing difference. For an exactly repeatable order stream, use `--replay`.
+
 ### md
 
 Binds `--md-port` and decodes every MD datagram. It prints one line per message, or a live top-of-book screen with `--top`.
@@ -102,7 +104,7 @@ Reads 64-byte records from any component (oec, exlog, trlog) and merges them by 
 
 ## Log (component 3)
 
-Every OE datagram sent or received is logged: a header record (kind 0x05, code 1 = in, 2 = out), followed by one record per message (0x02 OE out, 0x01 OE in), all with the same `dgram_id`. In `md`, every MD datagram is logged the same way (0x05, then 0x04 per message, snapshots included, about 5 records per ms when idle). `ts` is the client clock: `CLOCK_REALTIME` ns; the header carries its low 48 bits. `peer_ip` is the numeric IPv4 (10.30.0.1 = 0x0A1E0001). `port` is 0, and `aux` is 0 on message copies.
+Every OE datagram sent or received is logged: a header record (kind 0x05, code 1 = in, 2 = out), followed by one record per message (0x02 OE out, 0x01 OE in), all with the same `dgram_id`. In `md`, every MD datagram is logged the same way (0x05, then 0x04 per message, snapshots included, about 5 records per ms when idle). `ts` is the client clock: `CLOCK_REALTIME` ns; the header carries its low 48 bits. `peer_ip` is the numeric IPv4 (10.30.0.1 = 0x0A1E0001). `port` is 0. On message copies, `aux` is 0, except on the first response to a request (`'A'`/`'J'` for `'O'`, `'C'`/`'J'` for `'X'`), where it is the latency in **ns** from sending the request (log-dump shows `lat N ns`).
 
 Event codes:
 
@@ -133,6 +135,6 @@ Event codes:
 
 ## Status
 
-- Tested against `oec-stub` on localhost: every command, flow at 500 msg/s with MD loss and CLEAR injected, replay, log-dump merging, and `test/regress.sh` (11 cases).
+- Tested against `oec-stub` on localhost: every command, flow at 500 msg/s with MD loss and CLEAR injected, replay, log-dump merging, and `test/regress.sh` (13 cases).
 - End to end against `exsim`: pending.
 - Not deployed to zlab yet.

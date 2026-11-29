@@ -88,6 +88,7 @@ class OeSession {
   uint32_t peer_ip_ = 0;
   uint16_t peer_port_ = 0;
   uint32_t tx_seq_ = 0;
+  std::map<uint32_t, uint64_t> pending_;  // request token -> send ns, for the first response's aux
   uint32_t rx_next_ = 0;   // expected seq of the next response message (0 = unknown)
   uint8_t rx_epoch_ = 0;
  public:
@@ -119,6 +120,7 @@ bool parse_side(const std::string& s, uint8_t& side);
 bool parse_tif(const std::string& s, uint8_t& tif);
 std::vector<std::string> split(const std::string& s, char sep);
 uint32_t next_token();
+void set_token_base(uint32_t base);  // flow --seed: tokens repeat from run to run
 extern volatile int g_stop;  // set by SIGINT/SIGTERM
 
 // ---- commands --------------------------------------------------------------------------------

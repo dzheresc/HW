@@ -450,8 +450,16 @@ int cmd_flow(Common& c, std::vector<std::string>& a) {
   o.dbl("--replace", f.replace_frac);
   uint32_t sm = 0;
   int64_t seed = 0;
-  if (o.i64("--seed", seed)) f.seed = uint64_t(seed);
-  else f.seed = now_ns() & 0xffffffff;
+  if (o.i64("--seed", seed)) {
+    f.seed = uint64_t(seed);
+    // Tokens from the seed too (splitmix64), so a seeded run sends the same tokens every time.
+    uint64_t z = f.seed + 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    set_token_base(uint32_t(z ^ (z >> 31)) & ~0xfffu);
+  } else {
+    f.seed = now_ns() & 0xffffffff;
+  }
   f.user = c.user;  // main sets 2 for flow unless --user was given
   if (o.u32("--stats-ms", sm) && sm) f.stats_ms = int(sm);
   f.cleanup = !o.flag("--no-cleanup");

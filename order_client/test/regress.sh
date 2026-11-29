@@ -30,7 +30,7 @@ stop_stub() {
   wait "$SPID" 2>/dev/null
   sed -n 's/^resting //p' stub.out
 }
-oec() { timeout 30 "$OEC" --host 127.0.0.1 --port "$OP" --md-port "$MP" --log cl.log "$@"; }
+oec() { timeout 30 "$OEC" --host 127.0.0.1 --port "$OP" --md-port "$MP" --log "${LOG:-cl.log}" "$@"; }
 
 # 1. Numbers are decimal: a leading zero is not octal (review MEDIUM 1).
 start_stub
@@ -120,6 +120,25 @@ stop_stub > /dev/null
 if [ "$r1$r2$r3$r4" = 0001 ] && grep -q 'reason I' <<< "$o2" && grep -q 'reason U' <<< "$o3" && grep -q 'reason R' <<< "$o4"; then
   pass "buy / IOC / cancel / cancel-unknown"
 else fail "basics" "rc $r1$r2$r3$r4"; fi
+
+# 9. --seed repeats the run: same orders and tokens (stub answers at once, low rate) (LOW).
+seq_of() { "$OEC" log-dump "$1" --kind 2 2>/dev/null | grep 'OE-out  O' | sed 's/^[0-9]* //; s/ \[.*//' | cut -c24-; }
+start_stub
+LOG=s1.log oec flow --rate 100 --duration 1 --seed 42 --quiet > /dev/null 2>&1
+stop_stub > /dev/null
+start_stub
+LOG=s2.log oec flow --rate 100 --duration 1 --seed 42 --quiet > /dev/null 2>&1
+stop_stub > /dev/null
+n1=$(seq_of s1.log | wc -l)
+if [ "$n1" -gt 50 ] && diff <(seq_of s1.log) <(seq_of s2.log) > /dev/null; then pass "--seed 42 twice: identical $n1 orders (prices, sizes, tokens)"
+else fail "seed determinism" "$n1 orders, diff: $(diff <(seq_of s1.log) <(seq_of s2.log) | head -2)"; fi
+
+# 10. The first response carries the request latency in aux (log-dump "lat N ns").
+start_stub
+LOG=lat.log oec buy 0 1@10100 > /dev/null 2>&1
+stop_stub > /dev/null
+if "$OEC" log-dump lat.log 2>/dev/null | grep -q 'A accept.* lat [0-9]* ns'; then pass "aux latency on the first response"
+else fail "aux latency" "$("$OEC" log-dump lat.log 2>/dev/null | grep 'OE-in' | head -1)"; fi
 
 echo "$fails failed"
 exit $fails

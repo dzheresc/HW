@@ -171,7 +171,11 @@ bool OeSession::send(const tp::Msg* msgs, int n) {
   memcpy(buf, &h, sizeof h);
   if (n) memcpy(buf + sizeof h, msgs, size_t(n) * 32);
   g_log.hdr(true, t, peer_ip_, peer_port_, h);
-  for (int i = 0; i < n; i++) g_log.msg(tp::kLogOeOut, t, peer_ip_, peer_port_, msgs[i]);
+  for (int i = 0; i < n; i++) {
+    g_log.msg(tp::kLogOeOut, t, peer_ip_, peer_port_, msgs[i]);
+    if (msgs[i].type == tp::kEnter || msgs[i].type == tp::kCancel) pending_[msgs[i].enter.token] = t;
+  }
+  if (pending_.size() > 100000) pending_.clear();  // requests that never got an answer
   ssize_t r = ::send(fd_, buf, sizeof h + size_t(n) * 32, 0);
   if (r < 0) {
     fprintf(stderr, "oec: send: %s\n", strerror(errno));
@@ -232,7 +236,17 @@ int OeSession::recv(std::vector<tp::Msg>& out, int64_t timeout_ns) {
   for (int i = 0; i < h.count; i++) {
     tp::Msg m;
     memcpy(m.raw, buf + tp::kHdrBytes + i * 32, 32);
-    g_log.msg(tp::kLogOeIn, t, peer_ip_, peer_port_, m);
+    // aux = ns from sending the request to its first response ('A'/'J' for 'O', 'C'/'J' for 'X';
+    // all of them echo the request's token at offset 8). The client clock is ns, not cycles.
+    uint32_t aux = 0;
+    if (m.type == tp::kAccepted || m.type == tp::kRejected || m.type == tp::kCanceled) {
+      auto it = pending_.find(m.accepted.token);
+      if (it != pending_.end()) {
+        aux = uint32_t(std::min<uint64_t>(t - it->second, 0xffffffffull));
+        pending_.erase(it);
+      }
+    }
+    g_log.msg(tp::kLogOeIn, t, peer_ip_, peer_port_, m, aux);
     out.push_back(m);
   }
   return h.count;
@@ -431,9 +445,12 @@ std::string fmt_log(const tp::LogRecord& r) {
   switch (r.kind) {
     case tp::kLogOeIn:
       s += "OE-in   " + fmt_msg(is_exch ? Dir::Request : Dir::Response, m) + peer();
+      if (r.aux) s += r.component == tp::kCompClient ? " lat " + std::to_string(r.aux) + " ns"
+                                                     : " lat " + std::to_string(r.aux) + " cyc";
       break;
     case tp::kLogOeOut:
       s += "OE-out  " + fmt_msg(is_exch ? Dir::Response : Dir::Request, m) + peer();
+      if (r.aux) s += " lat " + std::to_string(r.aux) + (r.component == tp::kCompClient ? " ns" : " cyc");
       break;
     case tp::kLogMdOut:
       s += "MD-out  " + fmt_msg(Dir::Md, m) + peer();
@@ -560,11 +577,17 @@ std::vector<std::string> split(const std::string& s, char sep) {
   }
   return v;
 }
+static uint32_t g_tok = 0;
+static bool g_tok_set = false;
+void set_token_base(uint32_t base) {
+  g_tok = base;
+  g_tok_set = true;
+}
 uint32_t next_token() {
-  // Per-run counter seeded from the clock (milliseconds x 4096, mod 2^32): runs started >= 1 ms
-  // apart with < 4096 orders each get disjoint tokens (the pattern repeats every ~17.9 min).
-  static uint32_t t = uint32_t((now_ns() / 1000000ull) << 12);
-  return ++t ? t : ++t;
+  // Default: per-run counter seeded from the clock (milliseconds x 4096, mod 2^32): runs started
+  // >= 1 ms apart with < 4096 orders each get disjoint tokens (the pattern repeats every ~17.9 min).
+  if (!g_tok_set) set_token_base(uint32_t((now_ns() / 1000000ull) << 12));
+  return ++g_tok ? g_tok : ++g_tok;
 }
 
 // ---- options -----------------------------------------------------------------------------------
