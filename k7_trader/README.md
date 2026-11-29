@@ -5,6 +5,11 @@ Fair-value arbitrage market taker on the K7 card, event log over PCIe. Part of t
 Status: phase 4, the RTL shell. The strategy core is still a stub (`rtl/tr_strat_stub.v`); the HLS
 `strategy` core replaces it with the same interface. Simulation PASS. Not loaded on hardware.
 
+Build 2026-11-29 (Vivado 2024.2, agentic VM, node 1, 28 min): WNS +0.228 ns, WHS +0.038 ns,
+0 critical warnings; 20.3k LUTs (10 %), 87 BRAM tiles (20 %). The first build missed by
+1.98 ns: the stub's one-cycle decision did not fit 6.2 ns, so the HLS core should give the rule
+about 3 pipeline stages.
+
 `include/trading_proto.h` is a byte-identical copy of the canonical `ku5p_exchange/include/trading_proto.h` (sha256 prefix `17bc4acf34d6d9b4`); change all three copies together.
 
 ## Design
