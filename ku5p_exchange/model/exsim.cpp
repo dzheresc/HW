@@ -71,7 +71,11 @@ struct Dest {  // one MD destination = one lane's MD_DST_* registers
   uint32_t ip;
   uint16_t port;
   bool en = true;
-  uint32_t mac_lo = 0, mac_hi = 0;  // kept for read-back fidelity; UDP sockets don't use them
+  bool cli = true;                  // from --md-dest (no MAC); false once configured through MD_DST_* registers
+  uint32_t mac_lo = 0, mac_hi = 0;  // UDP sockets don't use them, but the zero-MAC rule does
+  // ku5p_exchange/README.md: an enabled destination with an all-zero MAC is never sent to (register-configured
+  // lanes only: a --md-dest destination has no MAC)
+  bool sends() const { return en && (cli || mac_lo != 0 || (mac_hi & 0xFFFF) != 0); }
 };
 
 // BAR0 trading registers that exsim implements (ku5p_exchange/README.md "BAR0 trading registers")
@@ -211,7 +215,7 @@ struct ExSim {
       tp::Header h = hdr(tp::kMagicMD, uint8_t(n), md_seq, epoch);
       md_seq += uint32_t(n);
       for (auto& d : md_dst) {
-        if (!d.en) continue;
+        if (!d.sends()) continue;
         send_dgram(d.ip, d.port, h, &out.md[b], n, md_fd);
         hdrs.push_back({h, d.ip, d.port, id, now_ns()});
       }
@@ -275,14 +279,14 @@ struct ExSim {
     me->snapshot(ts, out, lane);  // CTRL 'S': one 'Q' per symbol
     const uint16_t id = next_dgram();
     tp::Header h = hdr(tp::kMagicMD, uint8_t(out.md.size()), md_seq, me->epoch(), tp::kFlagSnapshot);
-    for (auto& d : md_dst) if (d.en) send_dgram(d.ip, d.port, h, out.md.data(), int(out.md.size()), md_fd);
+    for (auto& d : md_dst) if (d.sends()) send_dgram(d.ip, d.port, h, out.md.data(), int(out.md.size()), md_fd);
     for (auto& m : out.md) {
       tp::LogRecord r = rec(tp::kLogMdOut, 0, ts);
       r.dgram_id = id;
       std::memcpy(r.msg, m.raw, 32);
       write_log(r);
     }
-    for (auto& d : md_dst) if (d.en) log_hdr(h, kEvHdrOut, id, d.ip, d.port, ts);
+    for (auto& d : md_dst) if (d.sends()) log_hdr(h, kEvHdrOut, id, d.ip, d.port, ts);
   }
 
   // Stats record (kind 0x40 code 1): msg words orders, fills, cancels, rejects, live, next MD seq, rx dgrams,
@@ -340,15 +344,17 @@ struct ExSim {
       }
     } else if (off >= kRegMdDst && off < kRegMdDst + 0x40 && (off & 3) == 0) {
       logw();
-      if (md_dst.size() <= lane) md_dst.resize(lane + 1, Dest{0, tp::kPortMD, false});
+      if (md_dst.size() <= lane) md_dst.resize(lane + 1, Dest{0, tp::kPortMD, false, false});
       Dest& d = md_dst[lane];
+      d.cli = false;
       switch (off & 0xF) {
         case 0x0: d.ip = v; break;
         case 0x4: d.mac_lo = v; break;
         case 0x8: d.mac_hi = v; d.en = (v >> 31) & 1; break;
         case 0xC: d.port = uint16_t(v); break;
       }
-      std::printf("MD lane %u: %s:%u %s\n", lane, ip_str(d.ip).c_str(), d.port, d.en ? "enabled" : "disabled");
+      std::printf("MD lane %u: %s:%u %s%s\n", lane, ip_str(d.ip).c_str(), d.port, d.en ? "enabled" : "disabled",
+                  d.en && !d.sends() ? " (all-zero MAC: not sent)" : "");
     } else {
       std::printf("0x%03x: read-only or reserved, write ignored (not logged)\n", off);
     }

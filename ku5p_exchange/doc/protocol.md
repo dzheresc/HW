@@ -286,7 +286,7 @@ then, after **all** the cancels of **every** symbol, one `'Q'` per symbol that h
 order (old epoch), so the MD of a CLEAR is `X X … X Q Q …`, never interleaved per symbol. Then: epoch +1, MD seq, match id, the free
 list and high-water mark, the session table (it lives in the RTL front end, which `CLEAR` resets too)
 and per-session OE seq all restart. Slot generations, timestamps and log sequence numbers do **not**
-restart.
+restart, and the band bases and halt states are left unchanged.
 
 ### Datagram validation and overload
 - Accepted only if: IPv4 with IHL = 5, IP total length = 20 + UDP length, not fragmented, UDP to 9000 (OE), `magic` = OE,
