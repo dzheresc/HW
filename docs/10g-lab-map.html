@@ -135,7 +135,7 @@ svg .dot { fill: var(--ok); }
       <text class="t-mono" x="970" y="179">eno1 1G · 192.168.1.187</text>
       <rect class="card" x="970" y="230" width="190" height="160" rx="8"/>
       <text class="t-card" x="1000" y="252">ConnectX-3 Pro</text>
-      <text class="t-mono" x="1000" y="312">10.30.0.2/24*</text>
+      <text class="t-mono" x="1000" y="312">10.30.0.2/24</text>
       <text class="t-mono" x="1000" y="392" dy="-10">10.10.0.2/24</text>
       <rect class="card" x="970" y="410" width="190" height="96" rx="8"/>
       <text class="t-card" x="990" y="434">ConnectX-4 Lx · 25G</text>
@@ -191,7 +191,6 @@ svg .dot { fill: var(--ok); }
       <span><i class="sw"></i>10GBASE-R (DAC / breakout)</span>
       <span><i class="sw one"></i>1G LAN</span>
       <span><i class="sw jtag"></i>JTAG (USB)</span>
-      <span>* runtime-only address, lost on reboot</span>
     </div>
   </section>
 
@@ -203,7 +202,7 @@ svg .dot { fill: var(--ok); }
         <tbody>
           <tr><td>KU5P end 1</td><td class="m">192.168.1.110</td><td>LAN switch</td><td>ping from oldgamer 3/3, 49 µs</td><td><span class="pill ok">passes frames</span></td></tr>
           <tr><td>KU5P end 2</td><td class="m">10.20.0.2</td><td>K7 SFP A <span class="m">10.20.0.1</span></td><td>K7 ARP heartbeat 1/s, every one answered</td><td><span class="pill ok">passes frames</span></td></tr>
-          <tr><td>KU5P end 3</td><td class="m">10.30.0.1</td><td>zlab ens6 <span class="m">10.30.0.2*</span></td><td>ping 5/5, 63 µs; 1472 B DF 3/3</td><td><span class="pill ok">passes frames</span></td></tr>
+          <tr><td>KU5P end 3</td><td class="m">10.30.0.1</td><td>zlab ens6 <span class="m">10.30.0.2</span></td><td>ping 5/5, 63 µs; 1472 B DF 3/3</td><td><span class="pill ok">passes frames</span></td></tr>
           <tr><td>KU5P end 4</td><td class="m">10.40.0.1</td><td>Proxmox vmbr1 <span class="m">10.40.0.2</span></td><td>ping from Proxmox 26/26</td><td><span class="pill ok">passes frames</span></td></tr>
           <tr><td>K7 SFP B</td><td class="m">10.10.0.1</td><td>zlab ens6d1 <span class="m">10.10.0.2</span></td><td>ping 3/3, 0.06 ms; jumbo 8972 B DF OK</td><td><span class="pill ok">passes frames</span></td></tr>
           <tr><td>zlab CX4 Lx</td><td class="m">—</td><td>ens4f0np0 / ens4f1np1</td><td>no modules or cables</td><td><span class="pill off">empty</span></td></tr>
@@ -233,7 +232,7 @@ svg .dot { fill: var(--ok); }
       <li>MACs: KU5P end <i>n</i> is <span class="m">02:4B:55:00:0n:01</span> (settable with <span class="m">qsfp10g mac</span>); K7 A <span class="m">02:4B:37:00:00:6E</span>, K7 B <span class="m">02:4B:37:00:01:01</span>.</li>
       <li>Both cards reflash over PCIe with <span class="m">fpgaflash -b ku5p|k7</span>. Only the K7 has a JTAG cable.</li>
       <li>Rollback images on oldgamer: KU5P <span class="m">~/ku5p_flash_backup_ku5pddr_2026-11-28.bin</span>, K7 <span class="m">~/k7_cap/build2024/top.bin</span>.</li>
-      <li>zlab ens6 10.30.0.2 was added by hand; zlab ens6d1 10.10.0.2 is permanent (netplan 61-10g-fpga.yaml).</li>
+      <li>Persistent config: KU5P and K7 addresses are in their flash images; zlab ens6 10.30.0.2 (netplan 63-10g-ku5p.yaml) and ens6d1 10.10.0.2 (61-10g-fpga.yaml) are static; zlab eno1 and oldgamer enp3s0 take DHCP from 192.168.0.1 and have kept the same address across reboots.</li>
       <li>Which physical switch port and Proxmox NIC carry the 1G links is not known here; the 1G lines show subnet membership only.</li>
     </ul>
   </section>

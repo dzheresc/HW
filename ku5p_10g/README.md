@@ -11,7 +11,7 @@ responder (as in k7_link). License-free: GT wizard + open-source PCS and MAC (ve
 |---|---|---|---|---|---|---|
 | 0 | 1 | X0Y12 | LAN switch | 192.168.1.110/23 LAN | 02:4B:55:00:01:01 | LAN hosts |
 | 1 | 2 | X0Y13 | K7 card SFP A (k7_link) | 10.20.0.2 | 02:4B:55:00:02:01 | K7 10.20.0.1 |
-| 2 | 3 | X0Y14 | zlab ConnectX-3 port A (`ens6`) | 10.30.0.1 | 02:4B:55:00:03:01 | zlab 10.30.0.2 (runtime only) |
+| 2 | 3 | X0Y14 | zlab ConnectX-3 port A (`ens6`) | 10.30.0.1 | 02:4B:55:00:03:01 | zlab 10.30.0.2 (netplan `63-10g-ku5p.yaml`) |
 | 3 | 4 | X0Y15 | Proxmox main host (`vmbr1`, MTU 1500) | 10.40.0.1 | 02:4B:55:00:04:01 | Proxmox 10.40.0.2 |
 
 ## Board facts (vendor package `XCKU5P-FFVB676`, schematic sheet 11, `Demo/ibert_25gx4`)
@@ -103,7 +103,7 @@ TX clock now reads 156.250001 MHz.
 |---|---|---|---|
 | 1 | LAN switch | ping 192.168.1.110 from oldgamer | 3/3, 49 µs |
 | 2 | K7 SFP A | k7_link 0x00050001 sends an ARP request for 10.20.0.2 every second | every one answered (621/621 ARP replies after ~10 min) |
-| 3 | zlab `ens6` (10.30.0.2/24 added by hand) | ping 10.30.0.1 | 5/5, 63 µs; 1472-byte DF pings 3/3 |
+| 3 | zlab `ens6` (10.30.0.2/24) | ping 10.30.0.1 | 5/5, 63 µs; 1472-byte DF pings 3/3 |
 | 4 | Proxmox `vmbr1` (10.40.0.2/24) | ping 10.40.0.1 | 26/26 |
 
 The bad-frame / bad-FCS counts that appear on a port come from its link going up or down (the
