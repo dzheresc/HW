@@ -2,7 +2,7 @@
 # Behavioural sim of link_port (MAC + responder) with Vivado 2024.2 xsim, run twice: plain
 # (reply-only) and with the ARP heartbeat (+define+HB). Prints PASS or FAIL for each.
 # The build VM has no gcc: run it in Docker, e.g.
-#   docker run --rm -u $(id -u):$(id -g) -e HOME=/tmp -v /usr/lib/locale/locale-archive:/usr/lib/locale/locale-archive:ro \
+#   docker run --rm --cpuset-cpus=14-27 --cpuset-mems=1 -u $(id -u):$(id -g) -e HOME=/tmp -v /usr/lib/locale/locale-archive:/usr/lib/locale/locale-archive:ro \
 #     -v /opt/Xilinx:/opt/Xilinx:ro -v $PWD/..:/w -w /w/sim node:22-bookworm sh -c \
 #     'mkdir -p /tmp/lib && ln -sf /usr/lib/x86_64-linux-gnu/libtinfo.so.6 /tmp/lib/libtinfo.so.5 && LD_LIBRARY_PATH=/tmp/lib ./run_sim.sh'
 set -e
