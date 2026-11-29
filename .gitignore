@@ -79,6 +79,15 @@ cong/
 /udp/udp_sender/
 /udp_2/udp_sender/
 
+# k7_echo host tool (static binary, built in Docker)
+k7_echo/host/k7echo
+
+# HLS test projects: HLS output, host binaries
+**/hls/prj/
+**/hls/hls.out
+**/hls/logs/
+k7_hls/host/hlstest
+ku5p_hls/host/hlstest
 # Build timing and timing-report dumps
 build.time
 *setup_hold_pins.txt
