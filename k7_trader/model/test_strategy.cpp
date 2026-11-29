@@ -96,8 +96,8 @@ static void test_fire_and_respond() {
   CHECK_EQ(o.user, 100); CHECK_EQ(o.token, 1u); CHECK_EQ(o.price, 997u); CHECK_EQ(o.qty, 5u);  // clip
   CHECK_EQ(h.last_dec(), kDecFired);
   const auto& d = h.out.log[1];
-  CHECK_EQ(d.kind, tp::kLogDecision); CHECK_EQ(d.peer_ip, 1000u); CHECK_EQ(d.peer_port, 0); CHECK_EQ(d.aux, 5u);
-  CHECK_EQ(d.rsvd0, tp::kBuy); CHECK(std::memcmp(d.msg, h.out.orders[0].raw, 32) == 0);
+  CHECK_EQ(d.kind, tp::kLogDecision); CHECK_EQ(d.peer_ip, 1000u); CHECK_EQ(d.aux, 5u);
+  CHECK_EQ(d.peer_port, tp::kBuy << 8 | 0); CHECK_EQ(d.rsvd0, 0); CHECK(std::memcmp(d.msg, h.out.orders[0].raw, 32) == 0);
   CHECK_EQ(h.out.log.back().kind, tp::kLogOeOut);
   CHECK(h.st.outstanding(0).active);
   h.Q(0, 990, 10, 997, 10);                                 // one outstanding per symbol
@@ -196,7 +196,7 @@ static void test_position_limit() {
   h.E(2, 2, 990, 0);
   h.tick(); h.Q(2, 900, 50, 990, 50);
   CHECK_EQ(h.last_dec(), kDecPositionLimit); CHECK(h.out.orders.empty());
-  CHECK_EQ(h.out.log.back().rsvd0, tp::kBuy);
+  CHECK_EQ(h.out.log.back().peer_port >> 8, tp::kBuy);
   h.tick(); h.Q(2, 1100, 50, 1200, 50);                     // selling is still allowed
   CHECK_EQ(h.out.orders[0].enter.qty, 10u);
   h.E(2, 10, 1100, 0);
@@ -304,23 +304,34 @@ static void test_unmatched_and_bad_params() {
   g_test = "unmatched";
   H h;
   h.setup(0, 1000, 0, 5, 100);
-  tp::Msg m{}; m.executed.type = 'E'; m.executed.symbol = 0; m.executed.token = 77; m.executed.qty = 1;
+  // an 'E' that matches no order still moves the position (and the edge, against the current fv)
+  tp::Msg m{}; m.executed.type = 'E'; m.executed.side = tp::kSell; m.executed.symbol = 0; m.executed.token = 77;
+  m.executed.qty = 2; m.executed.price = 1010;
   h.st.on_oe(m, h.now, h.out);                              // no outstanding order
-  CHECK_EQ(h.out.log.back().kind, tp::kLogError); CHECK_EQ(h.out.log.back().code, kErrUnmatched);
-  CHECK_EQ(h.out.log.back().peer_ip, 77u);
-  CHECK_EQ(h.st.position(0), 0);
+  CHECK_EQ(h.out.log[1].kind, tp::kLogError); CHECK_EQ(h.out.log[1].code, kErrUnmatchedFill);
+  CHECK_EQ(h.out.log[1].peer_ip, 77u); CHECK_EQ(h.out.log[1].aux, 2u);
+  CHECK_EQ(h.out.log.back().code, kStPosition);
+  CHECK_EQ(h.st.position(0), -2);
+  CHECK_EQ(h.st.edge_sell(0), 20);                          // (1010 - 1000) * 2
   h.Q(0, 900, 5, 990, 5);
-  m.executed.token = h.tok(0) + 1;                          // wrong token
+  CHECK(h.st.outstanding(0).active);
+  m.executed.token = h.tok(0) + 1;                          // wrong token: moves the position, not the order state
+  m.executed.side = tp::kBuy; m.executed.qty = 1; m.executed.price = 990;
   h.st.on_oe(m, h.now, h.out);
-  CHECK_EQ(h.out.log.back().code, kErrUnmatched); CHECK_EQ(h.st.position(0), 0);
-  m.executed.symbol = 9;
+  CHECK_EQ(h.out.log[1].code, kErrUnmatchedFill); CHECK_EQ(h.st.position(0), -1);
+  CHECK(h.st.outstanding(0).active);
+  m.executed.side = 0;                                      // no B/S side: logged, no move
+  h.st.on_oe(m, h.now, h.out);
+  CHECK_EQ(h.out.log.back().code, kErrUnmatchedFill); CHECK_EQ(h.st.position(0), -1);
+  CHECK_EQ(h.st.stats().unmatched_fills, 3u);
+  m.executed.symbol = 9;                                    // symbol >= NSYM: unmatched, no position
   h.st.on_oe(m, h.now, h.out);
   CHECK_EQ(h.out.log.back().code, kErrUnmatched);
   tp::Msg x{}; x.type = 'X'; x.raw[8] = uint8_t(h.tok(0)); // a type the exchange never sends the trader
   h.st.on_oe(x, h.now, h.out);
   CHECK_EQ(h.out.log.back().code, kErrUnmatched);
   CHECK(h.st.outstanding(0).active);
-  CHECK_EQ(h.st.stats().unmatched, 4u);
+  CHECK_EQ(h.st.stats().unmatched, 2u);
   h.P(kPFv, 4, 1);                                          // bad symbol
   CHECK_EQ(h.out.log.size(), 1u); CHECK_EQ(h.out.log[0].kind, tp::kLogError); CHECK_EQ(h.out.log[0].code, kErrBadParam);
   h.P(99, 0, 1);                                            // bad id
@@ -383,6 +394,34 @@ static void test_timeout_and_late() {
   CHECK(!h.st.timed_out(0));
   CHECK_EQ(h.out.orders.size(), 1u);                        // and re-evaluates: fires
   CHECK_EQ(h.out.aux.size(), 1u); CHECK_EQ(h.out.aux[0], 0u);  // fired by a param write: no t2t start
+  // two timeouts on one symbol: a fill for the older order still moves the position (as an unmatched fill)
+  const uint32_t tok2 = h.tok(0);                           // the order the enable write fired
+  h.now += 2 * MS;
+  h.Q(1, 900, 5, 1100, 5);                                  // times out tok2
+  CHECK(h.st.timed_out(0));
+  const int64_t p0 = h.st.position(0);
+  e.executed.token = tok; e.executed.qty = 1; e.executed.leaves = 0; e.executed.side = tp::kBuy;
+  h.st.on_oe(e, h.now, h.out);                              // the first order again (its late slot is gone)
+  CHECK_EQ(h.out.log[1].code, kErrUnmatchedFill);
+  CHECK_EQ(h.st.position(0), p0 + 1);
+  e.executed.token = tok2; e.executed.qty = 3; e.executed.leaves = 2;
+  h.st.on_oe(e, h.now, h.out);                              // the second one: a late response
+  CHECK_EQ(h.out.log[1].code, kErrLate);
+  CHECK_EQ(h.st.position(0), p0 + 4);
+  h.P(kPEnable, 0, 1);
+  // a final response 1 ns past the deadline, with no input in between, is late: the check runs before the input
+  h.C(0, 5);                                                // (settle the order the enable write fired)
+  h.now += 2 * MS;
+  h.Q(0, 900, 5, 990, 5);
+  CHECK_EQ(h.out.orders.size(), 1u);
+  const uint32_t tok3 = h.tok(0);
+  h.now += 1000001;
+  tp::Msg fc{}; fc.canceled.type = 'C'; fc.canceled.symbol = 0; fc.canceled.token = tok3; fc.canceled.qty = 5;
+  h.st.on_oe(fc, h.now, h.out);
+  CHECK_EQ(h.out.log[1].code, kErrTimeout);                 // timed out first ...
+  CHECK_EQ(h.out.log[2].code, kErrLate);                    // ... so the 'C' is a late response
+  CHECK(h.st.timed_out(0));
+  h.P(kPEnable, 0, 1);
   // ack_timeout 0 = never
   h.P(kPAckTimeout, 0, 0);
   CHECK_EQ(h.out.log[0].code, kStParam); CHECK_EQ(h.out.log[0].peer_ip, uint32_t(kPAckTimeout));

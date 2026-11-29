@@ -52,15 +52,16 @@ t2t start of order i (low 32 bits of `rx_ts`, or 0 for a parameter-triggered ord
 
 ## Log codes (core range 1..0xFF; 0x0100+ belong to the shell)
 
-Component 2, `port` 0 (SFP A). Decision records are deduped (see Rules). Message copies: 0x04 MD in, 0x01 OE in, 0x02 OE out (with `aux` =
+Component 2, `port` 0 (SFP A). Decision records are deduped (see Rules); byte 11 stays reserved (0), the side
+is in `peer_port`'s high byte. Message copies: 0x04 MD in, 0x01 OE in, 0x02 OE out (with `aux` =
 tick-to-trade). Headers: 0x05 code 1 in, 2 out.
 
 | kind | code | name | peer_ip | peer_port | aux | byte 11 | msg |
 |---|---|---|---|---|---|---|---|
-| 0x10 | 1 | fired | fv | symbol | order qty | side | the order |
+| 0x10 | 1 | fired | fv | 'B'/'S' << 8 \| symbol | order qty | 0 | the order |
 | 0x10 | 2 | edge not met | fv | symbol | 0 | 0 | the top used |
-| 0x10 | 3 | position limit | fv | symbol | 0 | side | the top used |
-| 0x10 | 4 | rate limit | fv | symbol | the qty it would have sent | side | the top used |
+| 0x10 | 3 | position limit | fv | side << 8 \| symbol | 0 | 0 | the top used |
+| 0x10 | 4 | rate limit | fv | side << 8 \| symbol | the qty it would have sent | 0 | the top used |
 | 0x10 | 5 | order outstanding | fv | symbol | 0 | 0 | the top used |
 | 0x10 | 6 | kill switch | fv | symbol | 0 | 0 | the top used |
 | 0x10 | 7 | disabled (enable 0, clip 0, or timed out) | fv | symbol | 0 | 0 | the top used |
@@ -72,7 +73,8 @@ tick-to-trade). Headers: 0x05 code 1 in, 2 out.
 | 0x30 | 1 | unmatched OE response | token | symbol | | | the response |
 | 0x30 | 2 | bad parameter (id or symbol) | param id | symbol | value | | |
 | 0x30 | 3 | order timeout (symbol disabled until the next enable write) | token | symbol | filled qty so far | | |
-| 0x30 | 4 | late response to a timed-out order (position still updated) | token | symbol | fill qty (0 if not an `'E'`) | | the response |
+| 0x30 | 4 | late response to the latest timed-out order of the symbol | token | symbol | fill qty (0 if not an `'E'`) | | the response |
+| 0x30 | 5 | unmatched fill: an `'E'` for no known order (it still moves the position, at the current fv) | token | symbol | fill qty | | the `'E'` |
 | 0x20 | 0x0100 | register write (shell / trsim) | BAR0 offset | | value | | |
 | 0x20 | 0x0101 | MD epoch change (shell / trsim) | old epoch | | new epoch | | |
 | 0x30 | 0x0110..0x0113, 0x0117 | transport drops (shell / trsim; same codes as the exchange: bad magic, version, length, count; socket) | peer | peer port | value | | first 32 bytes |
@@ -83,8 +85,8 @@ tick-to-trade). Headers: 0x05 code 1 in, 2 out.
 Parameter ids: 1 fv, 2 edge, 3 clip, 4 max_pos, 5 enable, 16 kill, 17 user, 18 rate, 19 ack_timeout_us. R3's shell
 also logs 0x20/0x0100 register writes and 0x20/0x0101 MD epoch changes, and trsim does the same. Every
 parameter goes through a register write with R3's map: E0C LOG_CTRL, E10 KILL, E14 USER, E18 RATE, E1C/E20
-EX_MAC, E24 T2T_CTRL, E3C ACK_TIMEOUT, and per symbol E40 + 0x14·s + {0 fv, 4 edge, 8 clip, C max_pos, 10 enable}.
-The per-symbol stride 0x14 is provisional until R3's k7_trader/README.md is pushed. On the FPGA, a PCIe
+EX_MAC, E24 T2T_CTRL, E3C ACK_TIMEOUT, and per symbol E40 + 0x20·s + {0 fv, 4 edge, 8 clip, C max_pos, 10 enable}
+(k7_trader/README.md, R3's shell). On the FPGA, a PCIe
 write is also logged with its address (protocol.md).
 
 Log volume: a decision record per `'Q'`, so a quiet book with the 1 ms snapshots gives 4 records/ms (about
@@ -93,7 +95,7 @@ so v1 may need the log-control enable bit for kind 0x10, or to skip decisions on
 
 ## Checks
 
-- `test_strategy`: 203 checks. They cover:
+- `test_strategy`: 220 checks. They cover:
   - every decision code and the check order;
   - the edge boundaries (equal fires, one tick short doesn't), one-sided and empty books, and signed
     fv ± edge at both ends of u32;
@@ -105,6 +107,8 @@ so v1 may need the log-control enable bit for kind 0x10, or to skip decisions on
     response;
   - `on_word` flag mapping and per-order aux;
   - decision dedup per symbol (fired always logged; repeated reasons counted only);
+  - position from every fill (unmatched fills, an older timed-out order's fill, a fill without a side),
+    and a final response 1 ns past the deadline being late;
   - unmatched responses, bad params, and log options.
 - `fuzz_strategy`: a separately written shadow trader predicts every decision (code, side, qty), every
   order (side, price, qty, user, token), the positions and the realised edge.
@@ -118,8 +122,9 @@ so v1 may need the log-control enable bit for kind 0x10, or to skip decisions on
     - nothing fires on an unknown top, under kill, or when disabled/timed out;
     - orders per window ≤ rate;
     - every evaluation counted, and a 0x10 record exactly when the order fires or the reason changed.
-- Results (zlab, native g++ 13): 4 seeds × 10M events (2 without and 2 with `-shrink`) PASS, with about 1M orders, 29k timeouts
-  and 145k late-fill qty checked exactly.
+- Results (zlab, native g++ 13): 4 seeds × 10M events (2 without and 2 with `-shrink`) PASS, with about 2.7M orders,
+  375k timeouts and 2.5M late/unmatched fill qty checked exactly. Kill and disabled are now about a quarter of the
+  evaluations (the fuzz operator re-enables timed-out symbols soon).
 - Mutation check: 21 strategy mutations (incl. the timeout boundary, the timeout latch, late fills,
   clip 0); every one is caught by the unit tests, and all but the timeout boundary by the fuzz.
 

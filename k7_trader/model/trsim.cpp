@@ -72,10 +72,11 @@ enum : uint16_t {
 };
 enum : uint16_t { kEvHdrIn = 1, kEvHdrOut = 2, kEvStats = 1, kEvStatsDecisions = 2 };
 
-// Trader BAR0 registers (R3's shell; per-symbol stride 0x14 is provisional until k7_trader/README.md has the map)
+// Trader BAR0 registers (k7_trader/README.md, R3's shell): per symbol at E40 + 0x20*s (+0 fv, +4 edge, +8 clip,
+// +C max_pos, +10 enable; +14..+1C reserved)
 enum : uint32_t {
   kRegLogCtrl = 0xE0C, kRegKill = 0xE10, kRegUser = 0xE14, kRegRate = 0xE18, kRegExMacLo = 0xE1C, kRegExMacHi = 0xE20,
-  kRegT2tCtrl = 0xE24, kRegAckTimeout = 0xE3C, kRegSym = 0xE40, kSymStride = 0x14,
+  kRegT2tCtrl = 0xE24, kRegAckTimeout = 0xE3C, kRegSym = 0xE40, kSymStride = 0x20,
 };
 
 struct TrSim {
@@ -284,7 +285,8 @@ struct TrSim {
     else if (off == kRegUser) id = kPUser;
     else if (off == kRegRate) id = kPRate;
     else if (off == kRegAckTimeout) id = kPAckTimeout;
-    else if (off >= kRegSym && off < kRegSym + kSymStride * tp::kNumSymbols && (off & 3) == 0) {
+    else if (off >= kRegSym && off < kRegSym + kSymStride * tp::kNumSymbols && (off & 3) == 0 &&
+             (off - kRegSym) % kSymStride < 0x14) {
       sym = uint16_t((off - kRegSym) / kSymStride);
       id = sym_ids[((off - kRegSym) % kSymStride) / 4];
     }

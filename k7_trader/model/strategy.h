@@ -37,8 +37,8 @@ struct MdFlags {
 // Log codes (component 2; the core's codes are 1..0xFF, 0x0100+ are the shell's). Table: k7_trader/model/README.md
 enum : uint16_t {
   // kind 0x10: per evaluation, but only written when it fires or when the reason differs from the last one logged
-  // for that symbol (every evaluation is counted in Stats::decisions); peer_port = symbol, peer_ip = fv, aux = order qty (fired) or 0,
-  // rsvd0 (byte 11) = side considered ('B' / 'S' / 0), msg = the order (fired) or the top used (else 0)
+  // for that symbol (every evaluation is counted in Stats::decisions); peer_port = side << 8 | symbol (side 'B' / 'S'
+  // / 0), peer_ip = fv, aux = order qty (fired) or 0, msg = the order (fired) or the top used (else 0)
   kDecFired = 1, kDecEdgeNotMet = 2, kDecPositionLimit = 3, kDecRateLimit = 4, kDecOutstanding = 5,
   kDecKill = 6, kDecDisabled = 7, kDecTopUnknown = 8,
   // kind 0x20 state change
@@ -51,8 +51,10 @@ enum : uint16_t {
   kErrBadParam = 2,    // unknown param id or symbol >= NSYM: peer_ip = id, peer_port = symbol, aux = value
   kErrTimeout = 3,     // no final response within ack_timeout_us: peer_ip = token, peer_port = symbol, aux = filled
                        //   qty so far; the symbol is disabled until the next enable write
-  kErrLate = 4,        // response to a timed-out order (position still updated): peer_ip = token, peer_port = symbol,
-                       //   aux = fill qty (0 if not an 'E'), msg = the response
+  kErrLate = 4,        // response to a timed-out order: peer_ip = token, peer_port = symbol, aux = fill qty (0 if not
+                       //   an 'E'), msg = the response
+  kErrUnmatchedFill = 5,  // an 'E' that matches no known order (it still moves the position): peer_ip = token,
+                          //   peer_port = symbol, aux = fill qty, msg = the 'E'
 };
 
 struct LogOptions {
@@ -75,7 +77,7 @@ struct SymParams {
 
 struct Stats {
   uint32_t orders = 0, fills = 0, filled_qty = 0, rejects = 0, gaps = 0, epochs = 0, unmatched = 0, timeouts = 0,
-           late = 0;
+           late = 0, unmatched_fills = 0;
   uint32_t decisions[9] = {};  // every evaluation, by decision code (logged or not)
 };
 
@@ -118,10 +120,10 @@ class Strategy {
   void evaluate(uint16_t s, uint64_t now, Output& out, uint32_t aux);
   void check_timeouts(uint64_t now, Output& out);
   void log(uint8_t kind, uint16_t code, uint64_t now, uint32_t w20, uint16_t w24, uint32_t aux, const void* msg,
-           Output& out, uint8_t b11 = 0);
+           Output& out);
   void copy(uint8_t kind, const tp::Msg& m, uint64_t now, Output& out);
   void done(uint16_t s, const tp::Msg& m, uint64_t now, Output& out);
-  void fill(uint16_t s, Outstanding& o, const tp::Executed& e, uint64_t now, Output& out, const tp::Msg& m);
+  void fill(uint16_t s, uint8_t side, uint32_t fv, const tp::Executed& e, uint64_t now, Output& out, const tp::Msg& m);
 
   SymParams p_[tp::kNumSymbols];
   bool kill_ = false;

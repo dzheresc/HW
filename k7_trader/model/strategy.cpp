@@ -15,12 +15,11 @@ T zero() {
 }  // namespace
 
 void Strategy::log(uint8_t kind, uint16_t code, uint64_t now, uint32_t w20, uint16_t w24, uint32_t aux,
-                   const void* msg, Output& out, uint8_t b11) {
+                   const void* msg, Output& out) {
   auto r = zero<tp::LogRecord>();
   r.ts = now;
   r.component = tp::kCompTrader;
   r.kind = kind;
-  r.rsvd0 = b11;
   r.code = code;
   r.peer_ip = w20;
   r.peer_port = w24;
@@ -78,7 +77,7 @@ void Strategy::evaluate(uint16_t s, uint64_t now, Output& out, uint32_t aux) {
     st_.decisions[code]++;
     if (code != kDecFired && code == last_logged_[s] && !log_opts.all_decisions) return;
     last_logged_[s] = code;
-    log(tp::kLogDecision, code, now, p.fv, s, qty, msg, out, side);
+    log(tp::kLogDecision, code, now, p.fv, uint16_t(side << 8 | s), qty, msg, out);
   };
   if (!known_[s]) return decide(kDecTopUnknown, 0, 0, nullptr);
   const tp::MdTop& t = top_[s];
@@ -133,13 +132,13 @@ void Strategy::done(uint16_t s, const tp::Msg& m, uint64_t now, Output& out) {
   out_[s].active = false;
 }
 
-void Strategy::fill(uint16_t s, Outstanding& os, const tp::Executed& e, uint64_t now, Output& out, const tp::Msg& m) {
+// Position comes from fills (architecture.md): every 'E' moves the position and the realised edge, whatever the order
+// state. The edge uses the fv stored with the order the 'E' belongs to, or the current fv if it matches none.
+void Strategy::fill(uint16_t s, uint8_t side, uint32_t fv, const tp::Executed& e, uint64_t now, Output& out,
+                    const tp::Msg& m) {
   const int64_t q = e.qty;
-  pos_[s] += os.side == tp::kBuy ? q : -q;
-  // realised edge per side, positive = good, against the fv at order time
-  if (os.side == tp::kBuy) edge_buy_[s] += (int64_t(os.fv) - int64_t(e.price)) * q;
-  else edge_sell_[s] += (int64_t(e.price) - int64_t(os.fv)) * q;
-  os.filled += e.qty;
+  if (side == tp::kBuy) { pos_[s] += q; edge_buy_[s] += (int64_t(fv) - int64_t(e.price)) * q; }
+  else { pos_[s] -= q; edge_sell_[s] += (int64_t(e.price) - int64_t(fv)) * q; }
   st_.fills++;
   st_.filled_qty += e.qty;
   log(tp::kLogState, kStPosition, now, uint32_t(int32_t(pos_[s])), s, e.qty, m.raw, out);
@@ -148,32 +147,47 @@ void Strategy::fill(uint16_t s, Outstanding& os, const tp::Executed& e, uint64_t
 void Strategy::on_oe(const tp::Msg& m, uint64_t now, Output& out) {
   out.clear();
   copy(tp::kLogOeIn, m, now, out);
-  check_timeouts(now, out);
+  check_timeouts(now, out);  // first: a response that arrives after the deadline is late
   uint16_t s;
   uint32_t token;
   std::memcpy(&s, m.raw + 4, 2);  // symbol and token sit at offsets 4 and 8 in every OE response
   std::memcpy(&token, m.raw + 8, 4);
-  if (s < tp::kNumSymbols && late_[s].active && late_[s].token == token &&
-      (m.type == tp::kAccepted || m.type == tp::kExecuted || m.type == tp::kCanceled || m.type == tp::kRejected)) {
-    // a response to a timed-out order: the position still moves; a final response ends it
-    Outstanding& lo = late_[s];
-    st_.late++;
-    log(tp::kLogError, kErrLate, now, token, s, m.type == tp::kExecuted ? m.executed.qty : 0, m.raw, out);
-    if (m.type == tp::kExecuted) fill(s, lo, m.executed, now, out, m);
-    if (m.type == tp::kCanceled || m.type == tp::kRejected || (m.type == tp::kExecuted && m.executed.leaves == 0))
-      lo.active = false;
-    return;
-  }
-  if (s >= tp::kNumSymbols || !out_[s].active || out_[s].token != token) {
+  if (s >= tp::kNumSymbols) {
     st_.unmatched++;
     log(tp::kLogError, kErrUnmatched, now, token, s, 0, m.raw, out);
     return;
   }
   Outstanding& os = out_[s];
+  Outstanding& lo = late_[s];
+  const bool live = os.active && os.token == token, late = !live && lo.active && lo.token == token;
+  const bool exec = m.type == tp::kExecuted;
+  // the position moves on every 'E', matched or not (MODEL-CHOICE: an 'E' with a side other than B/S moves nothing)
+  if (exec && !live && !late) {
+    st_.unmatched_fills++;
+    log(tp::kLogError, kErrUnmatchedFill, now, token, s, m.executed.qty, m.raw, out);
+    if (m.executed.side == tp::kBuy || m.executed.side == tp::kSell) fill(s, m.executed.side, p_[s].fv, m.executed, now, out, m);
+    return;
+  }
+  if (late) {
+    const bool known = m.type == tp::kAccepted || exec || m.type == tp::kCanceled || m.type == tp::kRejected;
+    if (known) {
+      st_.late++;
+      log(tp::kLogError, kErrLate, now, token, s, exec ? m.executed.qty : 0, m.raw, out);
+      if (exec) { lo.filled += m.executed.qty; fill(s, lo.side, lo.fv, m.executed, now, out, m); }
+      if (m.type == tp::kCanceled || m.type == tp::kRejected || (exec && m.executed.leaves == 0)) lo.active = false;
+      return;
+    }
+  }
+  if (!live) {
+    st_.unmatched++;
+    log(tp::kLogError, kErrUnmatched, now, token, s, 0, m.raw, out);
+    return;
+  }
   switch (m.type) {
     case tp::kAccepted: os.ref = m.accepted.order_ref; break;
     case tp::kExecuted:
-      fill(s, os, m.executed, now, out, m);
+      os.filled += m.executed.qty;
+      fill(s, os.side, os.fv, m.executed, now, out, m);
       if (m.executed.leaves == 0) done(s, m, now, out);
       break;
     case tp::kCanceled: done(s, m, now, out); break;

@@ -9,7 +9,7 @@
 //  - never more than one outstanding order per symbol; nothing fires on an unknown top, under kill, or disabled
 //  - orders per 1 ms window <= rate; every evaluation is counted; a 0x10 record is written exactly when the order
 //    fires or the reason changed for that symbol (dedup)
-//  - position and realised edge equal the shadow's, which are computed from the fills it generated
+//  - position and realised edge equal the shadow's, computed from every fill it generated (matched or not)
 //  - order timeouts (ack_timeout_us, incl. 0 = never) and late responses: answers can be slow or lost
 #include <cstdarg>
 #include <cstdio>
@@ -41,6 +41,14 @@ struct Shadow {
   struct O { bool on = false; uint32_t token = 0, qty = 0, fv = 0; uint8_t side = 0; uint64_t sent = 0; } o[NS], late[NS];
   uint64_t n_timeout = 0, late_qty = 0;
   uint16_t last_logged[NS] = {};  // reason of the last 0x10 record per symbol
+  // Every 'E' moves the position: side and fv from its order if it has one, else the 'E' side and the current fv;
+  // an 'E' without a B/S side moves nothing.
+  void apply_fill(int s, const O* ord, const tp::Executed& e) {
+    const uint8_t side = ord ? ord->side : e.side;
+    const int64_t f = ord ? ord->fv : fv[s], q = e.qty, px = e.price;
+    if (side == 'B') { pos[s] += q; eb[s] += (f - px) * q; }
+    else if (side == 'S') { pos[s] -= q; es[s] += (px - f) * q; }
+  }
   uint32_t count[9] = {};         // every evaluation by reason
   // at the start of every input: an order older than ack_us without a final answer is dropped, its symbol disabled
   void timeouts(uint64_t now) {
@@ -122,8 +130,10 @@ struct Fuzz {
         sh.last_logged[s] = e.code;
         if (di >= dec.size()) return fail("symbol %d: decision %u not logged", s, e.code);
         const tp::LogRecord& d = *dec[di++];
-        if (d.code != e.code || d.peer_port != s || d.rsvd0 != e.side || d.aux != e.qty || d.peer_ip != fv_now)
-          return fail("symbol %d: decision %u side %c qty %u, want %u side %c qty %u", s, d.code, d.rsvd0 ? d.rsvd0 : '-',
+        const unsigned dside = d.peer_port >> 8;
+        if (d.code != e.code || (d.peer_port & 0xFF) != s || dside != e.side || d.aux != e.qty || d.peer_ip != fv_now ||
+            d.rsvd0 != 0)
+          return fail("symbol %d: decision %u side %c qty %u, want %u side %c qty %u", s, d.code, dside ? dside : '-',
                       d.aux, e.code, e.side ? e.side : '-', e.qty);
       }
       if (e.code != kDecFired) continue;
@@ -138,7 +148,9 @@ struct Fuzz {
       // a buy never ends above +max_pos, a sell never below -max_pos (a reducing order may leave |pos| > max_pos
       // after max_pos was lowered; that's what -shrink exercises)
       if (o.side == 'B' ? after > int64_t(sh.maxpos[s]) : after < -int64_t(sh.maxpos[s])) return fail("order can breach max_pos");
-      if (!shrink && (after > int64_t(sh.maxpos[s]) || after < -int64_t(sh.maxpos[s]))) return fail("order outside max_pos");
+      // fills outside any live order (late / unmatched) can leave |pos| past max_pos: that slack only
+      if (!shrink && (after > int64_t(sh.maxpos[s]) + int64_t(sh.late_qty) || after < -int64_t(sh.maxpos[s]) - int64_t(sh.late_qty)))
+        return fail("order outside max_pos");
       if (++per_window[now / 1000000] > sh.rate) return fail("rate limit exceeded");
       n_fired++;
       schedule(s, o);
@@ -204,14 +216,11 @@ struct Fuzz {
     std::memcpy(&tok, m.raw + 8, 4);
     Shadow::O* o = sh.o[s].on && sh.o[s].token == tok ? &sh.o[s] : sh.late[s].on && sh.late[s].token == tok ? &sh.late[s] : nullptr;
     const bool late = o == &sh.late[s];
-    if (o && m.type == 'E') {
-      int64_t q = m.executed.qty;
-      sh.pos[s] += o->side == 'B' ? q : -q;
-      if (o->side == 'B') sh.eb[s] += (int64_t(o->fv) - int64_t(m.executed.price)) * q;
-      else sh.es[s] += (int64_t(m.executed.price) - int64_t(o->fv)) * q;
+    if (m.type == 'E') {
+      sh.apply_fill(s, o, m.executed);  // position from every fill, matched or not
       n_fill++;
-      if (late) sh.late_qty += m.executed.qty;
-      if (m.executed.leaves == 0) o->on = false;
+      if (late || !o) sh.late_qty += m.executed.qty;
+      if (o && m.executed.leaves == 0) o->on = false;
     } else if (o && (m.type == 'C' || m.type == 'J')) {
       o->on = false;
       n_j += m.type == 'J';
@@ -248,13 +257,17 @@ struct Fuzz {
       v = uint32_t(r(200));
       if (!shrink && v < sh.maxpos[s]) v = sh.maxpos[s];
     }
-    else if (k < 84) { id = kPEnable; v = chance(800) ? 1 : 0; }
-    else if (k < 88) { id = kPKill; v = sh.kill ? 0 : (chance(300) ? 1 : 0); }
+    else if (k < 84) { id = kPEnable; v = chance(950) ? 1 : 0; }
+    else if (k < 88) { id = kPKill; v = sh.kill ? 0 : (chance(100) ? 1 : 0); }
     else if (k < 94) { id = kPRate; v = uint32_t("\x00\x01\x01\x02\x03\x05\x64"[r(7)]); }
     else if (k < 96) { id = kPUser; v = 100 + uint32_t(r(10)); }
     else if (k < 97) { id = kPAckTimeout; v = uint32_t("\x00\x01\x04\x14"[r(4)]) * 50 * (chance(500) ? 1 : 100); }
     else { id = uint8_t(chance(500) ? 6 + r(10) : 200); v = 1; s = uint16_t(r(8)); }  // bad id
     if (chance(20)) s = uint16_t(NS + r(4));                                            // bad symbol
+    apply_param(id, s, v);
+  }
+
+  void apply_param(uint8_t id, uint16_t s, uint32_t v) {
     // shadow
     const bool per = id >= kPFv && id <= kPEnable, glob = id == kPKill || id == kPUser || id == kPRate || id == kPAckTimeout;
     std::vector<int> syms;
@@ -298,10 +311,23 @@ struct Fuzz {
       if (failed) break;
       uint64_t k = r(1000);
       if (k < 20) { param(); continue; }
-      if (k < 23) {  // an unmatched response
+      bool reenabled = false;  // the operator re-enables a timed-out symbol soon (keeps "disabled" from dominating)
+      for (uint16_t s = 0; s < NS && !reenabled; s++)
+        if (sh.tdis[s] && chance(20)) { apply_param(kPEnable, s, 1); reenabled = true; }
+      if (reenabled) continue;
+      if (k < 23) {  // an unmatched response: an 'E' (moves the position) or another type
         tp::Msg m{};
-        m.executed.type = 'E'; m.executed.symbol = uint16_t(r(NS + 2)); m.executed.token = uint32_t(rng()); m.executed.qty = 1;
+        m.executed.type = chance(700) ? 'E' : "ACJ"[r(3)];
+        m.executed.symbol = uint16_t(r(NS + 1));
+        m.executed.token = uint32_t(rng());
+        m.executed.side = chance(50) ? 0 : (r(2) ? 'B' : 'S');
+        m.executed.qty = uint32_t(1 + r(3));
+        m.executed.price = mid[m.executed.symbol % NS] + uint32_t(r(5)) - 2;
         sh.timeouts(now);
+        if (m.type == 'E' && m.executed.symbol < NS) {
+          sh.apply_fill(m.executed.symbol, nullptr, m.executed);
+          sh.late_qty += m.executed.qty;
+        }
         st.on_oe(m, now, out);
         check_call({});
         continue;
