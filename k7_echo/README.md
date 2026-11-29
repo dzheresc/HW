@@ -85,6 +85,10 @@ the map is as in `k7_link`.
     vivado -mode batch -source upgrade_ip.tcl               # once per checkout
     vivado -mode batch -source build.tcl                    # build/top.bit, build/top.bin
 
+Build 2026-11-29, Vivado 2024.2 on the agentic VM, `timed_build.sh k7_echo 2024.2 0 upgrade_ip build` (node 0):
+24 min (upgrade_ip 30 s, build 24 min 5 s), WNS +0.183 ns, WHS +0.040 ns, 0 critical warnings, 13.2k LUTs,
+15.5 BRAM tiles. This rebuild was not loaded onto hardware.
+
 The VM has no gcc: run the simulation and build `k7echo` in Docker (`node:22-bookworm`,
 `g++ -O2 -std=c++23 -static`), see `sim/run_sim.sh`. Copy the static binary to the card's PC.
 
