@@ -77,19 +77,19 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
            c.md_port, epoch, expected, (unsigned long long)dgrams, (unsigned long long)msgs, (unsigned long long)hbs,
            (unsigned long long)gaps, (unsigned long long)missing, (unsigned long long)resets,
            check ? (book_ok ? "  L3 ok" : "  L3 unreliable (gap)") : "");
-    printf("%4s %10s %10s | %-10s %10s | %10s %10s %8s\n", "sym", "bid qty", "bid", "ask", "ask qty", "last",
+    printf("%4s %10s %16s | %-16s %10s | %10s %10s %8s\n", "sym", "bid qty", "bid", "ask", "ask qty", "last",
            "last qty", "msgs");
     for (auto& kv : tops) {
       auto& t = kv.second;
-      char bq[16] = "", bp[16] = "--", ap[16] = "--", aq[16] = "";
+      char bq[16] = "", bp[24] = "--", ap[24] = "--", aq[16] = "";
       if (!t.have) {
-        printf("%4u %10s %10s | %-10s %10s | %10u %10u %8llu\n", kv.first, "?", "unknown", "unknown", "?", t.last_px,
+        printf("%4u %10s %16s | %-16s %10s | %10u %10u %8llu\n", kv.first, "?", "unknown", "unknown", "?", t.last_px,
                t.last_qty, (unsigned long long)t.msgs);
         continue;
       }
-      if (t.q.flags & tp::kTopBidValid) snprintf(bq, 16, "%u", t.q.bid_qty), snprintf(bp, 16, "%u", t.q.bid_px);
-      if (t.q.flags & tp::kTopAskValid) snprintf(ap, 16, "%u", t.q.ask_px), snprintf(aq, 16, "%u", t.q.ask_qty);
-      printf("%4u %10s %10s | %-10s %10s | %10u %10u %8llu\n", kv.first, bq, bp, ap, aq, t.last_px, t.last_qty,
+      if (t.q.flags & tp::kTopBidValid) snprintf(bq, 16, "%u", t.q.bid_qty), snprintf(bp, 24, "%s", px_str(t.q.bid_px).c_str());
+      if (t.q.flags & tp::kTopAskValid) snprintf(ap, 24, "%s", px_str(t.q.ask_px).c_str()), snprintf(aq, 16, "%u", t.q.ask_qty);
+      printf("%4u %10s %16s | %-16s %10s | %10u %10u %8llu\n", kv.first, bq, bp, ap, aq, t.last_px, t.last_qty,
              (unsigned long long)t.msgs);
     }
     if (check) printf("\nL3 vs Q mismatches: %llu\n", (unsigned long long)mismatches);
@@ -150,7 +150,7 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
       books.clear();
       for (auto& kv : tops) kv.second.have = false;
       book_ok = true;
-      expected = 0;
+      expected = 1;  // a new epoch starts at seq 1 (a later first seq is a gap)
     }
     epoch = h.epoch;
     // ---- sequence check: seq = first message's number; snapshot: next number (not consumed) ----

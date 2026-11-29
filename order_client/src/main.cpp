@@ -18,8 +18,9 @@ static void usage() {
           "  log-dump [--offset NS] FILE... [--kind ..] [--rel]      decode / merge 64-byte log records\n"
           "common options:\n"
           "  --host IP (10.30.0.1)  --port N (9000)  --md-port N (9100)  --bind IP  --src-port N\n"
-          "  --user N (1)  --log FILE (oec-<date>.log)  --no-log  --wait MS (200)  --timeout MS (1000)  --quiet\n"
-          "PRICE: integer = ticks, with a decimal point = units of 0.01 (12.34 = 1234 ticks).\n");
+          "  --user N (1; flow 2)  --tick T (0.01)  --log FILE (oec-<date>.log)  --no-log  --wait MS (200)  --timeout MS (1000)  --quiet\n"
+          "PRICE: integer = ticks; with a decimal point = price / tick (12.34 = 1234 ticks at --tick 0.01).\n"
+          "Source port: 9000 + user (users 1..99), else --src-port.\n");
 }
 
 int main(int argc, char** argv) {
@@ -30,7 +31,7 @@ int main(int argc, char** argv) {
   }
   // The command is the first word that is not an option or an option's value.
   static const char* with_val[] = {"--host", "--port", "--md-port", "--bind", "--user", "--log",
-                                   "--wait", "--timeout", "--src-port"};
+                                   "--wait", "--timeout", "--src-port", "--tick"};
   size_t ci = 0;
   while (ci < a.size() && a[ci].size() > 1 && a[ci][0] == '-') {
     bool v = false;
@@ -59,9 +60,26 @@ int main(int argc, char** argv) {
   if (o.u32("--wait", v)) c.wait_ms = int(v);
   if (o.u32("--timeout", v)) c.timeout_ms = int(v);
   c.quiet = o.flag("--quiet") || o.flag("-q");
-  // Fixed default source ports: the exchange keys sessions by (src ip, src port) and its table
-  // (16 entries) is only emptied by CLEAR, so ephemeral ports would use up the table.
-  if (c.src_port < 0) c.src_port = cmd == "flow" ? 9002 : 9001;
+  std::string tick;
+  if (o.str("--tick", tick) && !set_tick(tick)) return fprintf(stderr, "oec: bad --tick %s\n", tick.c_str()), 2;
+  // Flow trades as user 2 unless --user is given (README).
+  bool user_given = false;
+  for (int i = 1; i < argc; i++) user_given = user_given || !strcmp(argv[i], "--user") || !strncmp(argv[i], "--user=", 7);
+  if (cmd == "flow" && !user_given) c.user = 2;
+  // Fixed source port 9000 + user (protocol.md "Sessions"): the exchange keys sessions by source
+  // port and frees them only at CLEAR. 9100 is the MD port, so users >= 100 need --src-port.
+  if (c.src_port < 0 && (cmd == "buy" || cmd == "sell" || cmd == "cancel" || cmd == "batch" || cmd == "flow")) {
+    if (c.user < 1 || c.user > 99) {
+      fprintf(stderr, "oec: --user %u needs an explicit --src-port (default 9000+user is only for users 1..99)\n",
+              c.user);
+      return 2;
+    }
+    c.src_port = tp::kClientSrcPortBase + c.user;
+  }
+  if (c.src_port == tp::kPortMD || c.src_port == tp::kPortOE) {
+    fprintf(stderr, "oec: --src-port %d is reserved (OE 9000 / MD 9100)\n", c.src_port);
+    return 2;
+  }
 
   signal(SIGINT, on_sig);
   signal(SIGTERM, on_sig);

@@ -375,7 +375,7 @@ int Flow::run_replay() {
 }  // namespace
 
 // oec flow [--syms 0,1] [--mid T (default band middle)] [--band-base T (default 10000)] [--spread T] [--depth N] [--size Q] [--rate MSG/S]
-//          [--duration S] [--walk-hz F] [--replace F] [--seed N] [--flow-user N] [--no-cleanup] [-v]
+//          [--duration S] [--walk-hz F] [--replace F] [--seed N] [--no-cleanup] [-v]
 //          [--stats-ms N] | --replay file.csv [--cleanup]
 int cmd_flow(Common& c, std::vector<std::string>& a) {
   Opts o(a);
@@ -402,12 +402,11 @@ int cmd_flow(Common& c, std::vector<std::string>& a) {
   o.dbl("--duration", f.duration);
   o.dbl("--walk-hz", f.walk_hz);
   o.dbl("--replace", f.replace_frac);
-  uint32_t u = 0, sm = 0;
+  uint32_t sm = 0;
   int64_t seed = 0;
   if (o.i64("--seed", seed)) f.seed = uint64_t(seed);
   else f.seed = now_ns() & 0xffffffff;
-  f.user = c.user == 1 ? 2 : c.user;  // flow default user 2 unless --user was given
-  if (o.u32("--flow-user", u)) f.user = uint16_t(u);
+  f.user = c.user;  // main sets 2 for flow unless --user was given
   if (o.u32("--stats-ms", sm) && sm) f.stats_ms = int(sm);
   f.cleanup = !o.flag("--no-cleanup");
   if (o.str("--replay", f.replay)) f.cleanup = o.flag("--cleanup");
@@ -417,7 +416,7 @@ int cmd_flow(Common& c, std::vector<std::string>& a) {
   if (!a.empty() || f.rate <= 0 || f.depth == 0 || f.depth > 64 || f.size == 0 || f.spread == 0 || f.syms.empty()) {
     fprintf(stderr, "usage: oec flow [--syms 0,1] [--mid T] [--band-base T] [--spread T>=1] [--depth 1..64]\n"
                     "                [--size Q] [--rate MSG/S] [--duration S] [--walk-hz F] [--replace 0..1]\n"
-                    "                [--seed N] [--flow-user N] [--no-cleanup] [--stats-ms N] [-v]\n"
+                    "                [--seed N] [--no-cleanup] [--stats-ms N] [-v]\n"
                     "       oec flow --replay file.csv [--cleanup] [-v]\n");
     return 2;
   }

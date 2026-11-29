@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <ctime>
 #include <netinet/in.h>
@@ -115,7 +116,9 @@ static bool bind_local(int fd, const std::string& ip, uint16_t port) {
   a.sin_port = htons(port);
   a.sin_addr.s_addr = ip.empty() ? htonl(INADDR_ANY) : htonl(parse_ip(ip));
   if (bind(fd, (sockaddr*)&a, sizeof a) < 0) {
-    fprintf(stderr, "oec: bind %s:%u: %s\n", ip.empty() ? "0.0.0.0" : ip.c_str(), port, strerror(errno));
+    int e = errno;
+    fprintf(stderr, "oec: bind %s:%u: %s\n", ip.empty() ? "0.0.0.0" : ip.c_str(), port, strerror(e));
+    errno = e;
     return false;
   }
   return true;
@@ -133,9 +136,12 @@ bool OeSession::open(const Common& c) {
   int sz = 4 << 20;
   setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
   setsockopt(fd_, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+  // Fixed source port = session key at the exchange. No SO_REUSEADDR: on Linux it would let a
+  // second oec bind the same UDP port silently and steal half of the responses.
   if ((!c.bind_ip.empty() || c.src_port > 0) && !bind_local(fd_, c.bind_ip, uint16_t(c.src_port > 0 ? c.src_port : 0))) {
     if (errno == EADDRINUSE)
-      fprintf(stderr, "oec: source port %d is in use (another oec running?); pick another with --src-port\n", c.src_port);
+      fprintf(stderr, "oec: source port %d is in use: another oec for this user is running; use --src-port\n",
+              c.src_port);
     return false;
   }
   sockaddr_in a{};
@@ -146,7 +152,8 @@ bool OeSession::open(const Common& c) {
     fprintf(stderr, "oec: connect %s:%u: %s\n", c.host.c_str(), c.port, strerror(errno));
     return false;
   }
-  return true;
+  // count = 0 heartbeat: creates the session before the first order (no response).
+  return send(nullptr, 0);
 }
 
 bool OeSession::send(const tp::Msg* msgs, int n) {
@@ -161,7 +168,7 @@ bool OeSession::send(const tp::Msg* msgs, int n) {
   uint64_t t = now_ns();
   tp::set_ts48(h, t);
   memcpy(buf, &h, sizeof h);
-  memcpy(buf + sizeof h, msgs, size_t(n) * 32);
+  if (n) memcpy(buf + sizeof h, msgs, size_t(n) * 32);
   g_log.hdr(true, t, peer_ip_, peer_port_, h);
   for (int i = 0; i < n; i++) g_log.msg(tp::kLogOeOut, t, peer_ip_, peer_port_, msgs[i]);
   ssize_t r = ::send(fd_, buf, sizeof h + size_t(n) * 32, 0);
@@ -311,8 +318,8 @@ std::string fmt_msg(Dir d, const tp::Msg& m) {
   if (d == Dir::Request) {
     if (m.type == tp::kEnter) {
       auto& e = m.enter;
-      snprintf(b, sizeof b, "O enter   sym %u %c %s %u@%u user %u tok %u", e.symbol, pc(e.side),
-               tif_s(e.tif), e.qty, e.price, e.user, e.token);
+      snprintf(b, sizeof b, "O enter   sym %u %c %s %u@%s user %u tok %u", e.symbol, pc(e.side),
+               tif_s(e.tif), e.qty, px_str(e.price).c_str(), e.user, e.token);
     } else if (m.type == tp::kCancel) {
       auto& x = m.cancel;
       snprintf(b, sizeof b, "X cancel  sym %u ref %u user %u tok %u", x.symbol, x.order_ref, x.user, x.token);
@@ -323,15 +330,15 @@ std::string fmt_msg(Dir d, const tp::Msg& m) {
     switch (m.type) {
       case tp::kAccepted: {
         auto& a = m.accepted;
-        snprintf(b, sizeof b, "A accept  sym %u %c %s %u@%u user %u tok %u ref %u ts %llu", a.symbol,
-                 pc(a.side), tif_s(a.tif), a.qty, a.price, a.user, a.token, a.order_ref,
+        snprintf(b, sizeof b, "A accept  sym %u %c %s %u@%s user %u tok %u ref %u ts %llu", a.symbol,
+                 pc(a.side), tif_s(a.tif), a.qty, px_str(a.price).c_str(), a.user, a.token, a.order_ref,
                  (unsigned long long)a.ts);
         break;
       }
       case tp::kExecuted: {
         auto& e = m.executed;
-        snprintf(b, sizeof b, "E exec    sym %u %c %u@%u %s user %u tok %u ref %u match %u leaves %u",
-                 e.symbol, pc(e.side), e.qty, e.price,
+        snprintf(b, sizeof b, "E exec    sym %u %c %u@%s %s user %u tok %u ref %u match %u leaves %u",
+                 e.symbol, pc(e.side), e.qty, px_str(e.price).c_str(),
                  e.liquidity == tp::kLiqAdded ? "added" : e.liquidity == tp::kLiqRemoved ? "removed" : "liq?",
                  e.user, e.token, e.order_ref, e.match_id, e.leaves);
         break;
@@ -357,14 +364,14 @@ std::string fmt_msg(Dir d, const tp::Msg& m) {
     switch (m.type) {
       case tp::kMdAdd: {
         auto& a = m.md_add;
-        snprintf(b, sizeof b, "A add     sym %u %c %u@%u ref %u ts %llu", a.symbol, pc(a.side), a.qty, a.price,
+        snprintf(b, sizeof b, "A add     sym %u %c %u@%s ref %u ts %llu", a.symbol, pc(a.side), a.qty, px_str(a.price).c_str(),
                  a.order_ref, (unsigned long long)a.ts);
         break;
       }
       case tp::kMdExec: {
         auto& e = m.md_exec;
-        snprintf(b, sizeof b, "E exec    sym %u %c %u@%u ref %u match %u ts %llu", e.symbol, pc(e.side), e.qty,
-                 e.price, e.order_ref, e.match_id, (unsigned long long)e.ts);
+        snprintf(b, sizeof b, "E exec    sym %u %c %u@%s ref %u match %u ts %llu", e.symbol, pc(e.side), e.qty,
+                 px_str(e.price).c_str(), e.order_ref, e.match_id, (unsigned long long)e.ts);
         break;
       }
       case tp::kMdCancel: {
@@ -376,8 +383,8 @@ std::string fmt_msg(Dir d, const tp::Msg& m) {
       case tp::kMdTop: {
         auto& q = m.md_top;
         char bid[40] = "--", ask[40] = "--";
-        if (q.flags & tp::kTopBidValid) snprintf(bid, sizeof bid, "%u@%u", q.bid_qty, q.bid_px);
-        if (q.flags & tp::kTopAskValid) snprintf(ask, sizeof ask, "%u@%u", q.ask_qty, q.ask_px);
+        if (q.flags & tp::kTopBidValid) snprintf(bid, sizeof bid, "%u@%s", q.bid_qty, px_str(q.bid_px).c_str());
+        if (q.flags & tp::kTopAskValid) snprintf(ask, sizeof ask, "%u@%s", q.ask_qty, px_str(q.ask_px).c_str());
         snprintf(b, sizeof b, "Q top     sym %u bid %s ask %s ts %llu", q.symbol, bid, ask,
                  (unsigned long long)q.ts);
         break;
@@ -474,20 +481,32 @@ bool parse_u32(const std::string& s, uint32_t& v) {
   v = uint32_t(x);
   return true;
 }
-bool parse_price(const std::string& s, uint32_t& t) {
+double g_tick = 0.01;
+static int g_tick_dec = 2;  // decimals shown for g_tick
+
+bool set_tick(const std::string& s) {
+  char* e;
+  double v = strtod(s.c_str(), &e);
+  if (*e || !(v > 0) || v > 1e6) return false;
+  g_tick = v;
   size_t dot = s.find('.');
-  if (dot == std::string::npos) return parse_u32(s, t);
-  std::string ip = s.substr(0, dot), fp = s.substr(dot + 1);
-  if (fp.size() > 2 || fp.empty()) return false;
-  while (fp.size() < 2) fp += '0';
-  uint32_t a = 0, f;
-  if (!ip.empty() && !parse_u32(ip, a)) return false;
-  if (!parse_u32(fp, f) && fp != "00") return false;
-  if (fp == "00") f = 0;
-  unsigned long long x = 100ull * a + f;
-  if (x > 0xffffffffull) return false;
-  t = uint32_t(x);
+  g_tick_dec = dot == std::string::npos ? 0 : int(s.size() - dot - 1);
   return true;
+}
+bool parse_price(const std::string& s, uint32_t& t) {
+  if (s.find('.') == std::string::npos) return parse_u32(s, t);
+  char* e;
+  double v = strtod(s.c_str(), &e);
+  if (*e || s.empty() || v < 0) return false;
+  double ticks = v / g_tick, r = std::floor(ticks + 0.5);
+  if (std::fabs(ticks - r) > 1e-6 * std::max(1.0, r) || r > 4294967295.0) return false;  // not a tick multiple
+  t = uint32_t(r);
+  return true;
+}
+std::string px_str(uint32_t ticks) {
+  char b[48];
+  snprintf(b, sizeof b, "%u(%.*f)", ticks, g_tick_dec, ticks * g_tick);
+  return b;
 }
 bool parse_qty_px(const std::string& s, uint32_t& q, uint32_t& p) {
   size_t at = s.find('@');

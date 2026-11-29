@@ -19,7 +19,7 @@ This produces `build/oec` and `build/oec-stub`, both static, so they run on zlab
 
     oec [common options] COMMAND ...
 
-Common options: `--host IP` (10.30.0.1), `--port N` (9000), `--md-port N` (9100), `--bind IP` (local address, e.g. 10.30.0.2 on zlab), `--src-port N`, `--user N` (1), `--log FILE` (`oec-<date>.log`, appended), `--no-log`, `--wait MS` (200), `--timeout MS` (1000), `--quiet`.
+Common options: `--host IP` (10.30.0.1), `--port N` (9000), `--md-port N` (9100), `--bind IP` (local address, e.g. 10.30.0.2 on zlab), `--src-port N` (9000 + user), `--user N` (1; flow 2), `--tick T` (0.01), `--log FILE` (`oec-<date>.log`, appended), `--no-log`, `--wait MS` (200), `--timeout MS` (1000), `--quiet`.
 
 | command | what |
 |---|---|
@@ -31,10 +31,15 @@ Common options: `--host IP` (10.30.0.1), `--port N` (9000), `--md-port N` (9100)
 | `md [--top] [--check] [--hb] [--duration S] [--count N] [--from IP]` | market data listener |
 | `log-dump [--offset NS] FILE [[--offset NS] FILE ...] [--kind 1,2] [--comp ex,tr,cl] [--rel] [--no-merge] [--raw]` | decode and merge logs |
 
-- **SYM** is the numeric symbol id (0..3). **PRICE** in integer ticks, or with a decimal point in units of 0.01 (`12.34` = 1234 ticks). Output shows ticks.
+- **SYM** is the numeric symbol id (0..3). **PRICE** is integer ticks, or a decimal price that must be a multiple of `--tick` (`12.34` = 1234 ticks at the default 0.01). Output shows ticks with the decimal price in parentheses: `10125(101.25)`.
+- **Users:** 1 for manual commands, 2 for flow (both changed with `--user`); bots use 100+.
 - **Token:** if not given, a per-run counter seeded from the clock (milliseconds × 4096).
 - **Done:** a command ends when every order is settled: `'J'`, fully filled, IOC with its final `'C'`, or DAY with an `'A'`. Then it waits `--wait` ms for late fills. An order with no response within `--timeout` ms is a timeout (exit code 1, log kind 0x30).
-- **Source port and sessions:** the exchange keys sessions by (source IP, source port), and its 16-entry table is only emptied by `CLEAR`. So `oec` uses **fixed source ports**: 9001 for buy/sell/cancel/batch and 9002 for flow. Repeated runs therefore reuse one session. Two oec processes that send orders at the same time need different `--src-port`s. Responses to orders entered by an earlier run (late fills) show as `(unmatched)`.
+- **Source port and sessions** (protocol.md "Sessions"): the exchange keys sessions by (lane, source IP, source port), and its 16-entry table is only emptied by `CLEAR`. So `oec` binds a **fixed source port 9000 + user** (users 1..99; `--user` ≥ 100 needs `--src-port`; 9000 and 9100 are refused), and repeated runs of one user share one session.
+  - **Busy port:** a second oec for the same user at the same time fails with "source port in use"; give it another `--src-port`. The socket deliberately has no `SO_REUSEADDR`: on Linux that would let the second process bind the same UDP port silently and take some of the responses.
+  - **Heartbeat:** every OE command first sends a `count = 0` heartbeat, which creates the session before the first order.
+  - **Late fills:** responses to orders entered by an earlier run show as `(unmatched)`.
+- **Receive checks:** every datagram must have the right magic, `version` = 2, `count` ≤ 40 and a UDP payload of exactly `16 + 32 × count` bytes. Anything else is dropped and logged (0x30 code 4). Ethernet padding never reaches a host socket.
 
 ### flow
 
@@ -46,21 +51,33 @@ Rests DAY orders on both sides of a drifting mid and keeps cancel/replacing them
 
 The mid moves ±1 tick at random, `--walk-hz` times per second per symbol. The ladder is `depth` levels per side: bids at `mid - spread/2 - i`, asks at `best bid + spread + i`, clamped to the band. When the run ends, every resting order is canceled (`--no-cleanup` keeps them). A status line is printed every `--stats-ms`.
 
-Options: `--syms 0,1` (0), `--mid T` (band middle), `--band-base T` (10000), `--spread T` (2), `--depth N` (5), `--size Q` (10; each order is random in size/2 .. 1.5·size), `--rate MSG/S` (100), `--duration S` (10), `--walk-hz F` (5), `--replace F` (1.0), `--seed N` (clock), `--flow-user N` (2), `-v` (print every message).
+Options: `--syms 0,1` (0), `--mid T` (band middle), `--band-base T` (10000), `--spread T` (2), `--depth N` (5), `--size Q` (10; each order is random in size/2 .. 1.5·size), `--rate MSG/S` (100), `--duration S` (10), `--walk-hz F` (5), `--replace F` (1.0), `--seed N` (clock), `-v` (print every message). Flow trades as user 2 (source port 9002) unless `--user` is given.
 
 Replay CSV:
 
 - `t_us,O,side,sym,qty,price[,tif[,user[,token]]]` enters an order.
 - `t_us,X,sym,REF` cancels. REF is an order ref, or `#N` for the order on line N of the same file (physical line number); if that order has no ref yet, the cancel is skipped and counted.
 
-Events are sent at `t_us` after the start. Replay leaves orders resting unless `--cleanup` is given.
+Events are sent at `t_us` after the start. Replay leaves orders resting unless `--cleanup` is given. Example (`test/replay-example.csv`):
+
+    # comment lines and the header are skipped
+    t_us,action
+    0,O,B,0,10,10100
+    1000,O,S,0,5,101.10,DAY
+    2000,O,B,1,7,10050,0,1,777
+    50000,X,0,#4
+    60000,X,1,#5
+    70000,O,B,0,2,10200,IOC
+
+Line 6 cancels the sell entered on line 4 and line 7 the buy of line 5; the IOC on line 8 is matched or canceled by the exchange.
 
 ### md
 
 Binds `--md-port` and decodes every MD datagram. It prints one line per message, or a live top-of-book screen with `--top`.
 
 - **Sequence:** `seq` is the number of the first message. A forward jump is a gap: it is reported, logged (0x30 code 3) and makes the top of book unknown until the next `'Q'`. A `SNAPSHOT` datagram (the 1 ms heartbeat) carries the next number and doesn't consume it; its `'Q'`s refresh the top of book. Pass `--hb` to print snapshot lines.
-- **Epoch:** an epoch change (CLEAR) resets all state.
+- **Epoch:** an epoch change (CLEAR) resets all state and expects `seq` 1 next.
+- Snapshots arrive every 1 ms even under traffic. Anything on the MD port that isn't `magic` MD / `version` 2 is dropped with a log record.
 - **`--check`:** keeps an L3 book from `'A'`/`'E'`/`'X'` and checks every `'Q'` against it, and every snapshot `'Q'` against the last sequenced `'Q'`. The L3 check stops after a gap.
 
 ### log-dump

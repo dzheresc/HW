@@ -130,7 +130,7 @@ int main(int argc, char** argv) {
     tp::Header h;
     if (r < 16) continue;
     memcpy(&h, buf, 16);
-    if (h.magic != tp::kMagicOE || h.version != 1 || h.count > 40 || r != 16 + 32 * h.count) continue;
+    if (h.magic != tp::kMagicOE || h.version != tp::kVersion || h.count > 40 || r != 16 + 32 * h.count) continue;
     auto key = std::make_tuple(ntohl(src.sin_addr.s_addr), ntohs(src.sin_port));
     auto& ss = sessions[key];
     std::map<std::tuple<uint32_t, uint16_t>, std::vector<tp::Msg>> out;  // per session

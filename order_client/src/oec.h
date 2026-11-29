@@ -19,7 +19,7 @@ struct Common {
   std::string host = "10.30.0.1";
   uint16_t port = tp::kPortOE;
   uint16_t md_port = tp::kPortMD;
-  int src_port = -1;             // OE source port; -1 = command default (session key, see README)
+  int src_port = -1;             // OE source port; -1 = kClientSrcPortBase + user (session key)
   std::string bind_ip;           // local address (empty = any)
   uint16_t user = 1;
   std::string log_path;          // empty = default oec-<date>.log
@@ -108,7 +108,10 @@ std::string reason_str(uint8_t type, uint8_t reason);
 
 // ---- helpers ---------------------------------------------------------------------------------
 bool parse_u32(const std::string& s, uint32_t& v);
-bool parse_price(const std::string& s, uint32_t& ticks);  // "1234" ticks or "12.34" (x100)
+bool parse_price(const std::string& s, uint32_t& ticks);  // "1234" ticks, or "12.34" = 12.34 / g_tick
+std::string px_str(uint32_t ticks);                       // "1234(12.34)"
+bool set_tick(const std::string& s);                      // --tick
+extern double g_tick;
 bool parse_qty_px(const std::string& s, uint32_t& qty, uint32_t& px);  // QTY@PRICE
 bool parse_side(const std::string& s, uint8_t& side);
 bool parse_tif(const std::string& s, uint8_t& tif);
