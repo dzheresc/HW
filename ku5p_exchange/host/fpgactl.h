@@ -21,8 +21,15 @@ struct Ctl {
   std::function<uint32_t()> lost_count;
 
   uint32_t rd(uint32_t off) { return bar->rd(off); }
+  // Optional sticky "a write was lost" status bit (trader: STATUS bit 1).
+  std::function<bool()> lost_flag;
+  // A write is applied some time after it is issued (the trader's write queue: ~0.2 us, longer when
+  // busy), so the read-back is polled for up to `settle_ms` before a mismatch counts.
+  int settle_ms = 10;
+
   // Writes `v` to `off` and reads it back. `expect` is the value the applied register must read
-  // (default: v, under `mask`). A mismatch means the design refused or did not apply the write.
+  // (default: v, under `mask`). A mismatch after settle_ms means the design refused or did not apply
+  // the write; a grown lost_count or a newly set lost_flag means the write was lost.
   bool wr(uint32_t off, uint32_t v, const char* name, uint32_t mask = 0xFFFFFFFFu, int64_t expect = -1) {
     uint32_t want = expect >= 0 ? uint32_t(expect) : (v & mask);
     if (dry) {
@@ -31,9 +38,15 @@ struct Ctl {
     }
     uint32_t before = bar->rd(off);
     uint32_t lost0 = lost_count ? lost_count() : 0;
+    bool flag0 = lost_flag ? lost_flag() : false;
     bar->wr(off, v);
-    uint32_t got = bar->rd(off) & mask;
-    bool lost = lost_count && lost_count() != lost0;
+    uint32_t got = 0;
+    auto lost_now = [&] { return (lost_count && lost_count() != lost0) || (lost_flag && !flag0 && lost_flag()); };
+    wait_for(settle_ms, [&] {
+      got = bar->rd(off) & mask;
+      return got == want || lost_now();
+    });
+    bool lost = lost_now();
     bool ok = got == want && !lost;
     if (!quiet || !ok)
       std::printf("%s 0x%03X %-16s %u -> %u%s\n", ok ? "set " : "FAIL", off, name, before & mask, got,
@@ -67,6 +80,7 @@ struct Ctl {
 struct Common {
   std::string bdf, fake_bar;
   int expect_major = -1;
+  uint32_t fake_delay_us = 0;  // fake BAR: writes take effect after this delay
   bool dry = false, quiet = false;
 };
 inline Common parse_common(std::vector<std::string>& a) {
@@ -80,6 +94,7 @@ inline Common parse_common(std::vector<std::string>& a) {
     };
     if (a[i] == "-d") c.bdf = take();
     else if (a[i] == "--fake-bar") c.fake_bar = take();
+    else if (a[i] == "--fake-apply-delay-us") c.fake_delay_us = fpgalog::num("--fake-apply-delay-us", take().c_str());
     else if (a[i] == "--expect-major") c.expect_major = int(fpgalog::num("--expect-major", take().c_str()) & 0xFFFF);
     else if (a[i] == "-n" || a[i] == "--dry-run") c.dry = true, a.erase(a.begin() + long(i));
     else if (a[i] == "-q" || a[i] == "--quiet") c.quiet = true, a.erase(a.begin() + long(i));
@@ -88,7 +103,7 @@ inline Common parse_common(std::vector<std::string>& a) {
   return c;
 }
 inline Ctl open_ctl(const fpgalog::Target& t, const Common& c) {
-  Ctl x{t, fpgalog::open_bar(t, c.bdf, c.fake_bar)};
+  Ctl x{t, fpgalog::open_bar(t, c.bdf, c.fake_bar, "", 0, 0, 0, c.fake_delay_us)};
   uint32_t ver = fpgalog::identify(*x.bar, t, c.expect_major);
   x.dry = c.dry;
   x.quiet = c.quiet;

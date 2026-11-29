@@ -180,6 +180,7 @@ class FakeBar : public Bar {
     close(fd_);
   }
   uint32_t rd(uint32_t off) override {
+    apply_due();  // delayed writes whose time has come (see apply_delay_ns)
     if (off == R_LOG_COUNT) {
       word_ = 0;  // restart a partial record
       arrive(visible_);  // up to `visible` more records arrive
@@ -198,7 +199,27 @@ class FakeBar : public Bar {
     }
     return p_[off / 4];
   }
+  // Writes take effect `apply_delay_ns` after they are issued (0 = at once), like the trader's write
+  // queue: until then the old value reads back.
   void wr(uint32_t off, uint32_t v) override {
+    if (apply_delay_ns == 0) return apply_write(off, v);
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    delayed_.push_back({uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_nsec) + apply_delay_ns, off, v});
+  }
+  uint64_t apply_delay_ns = 0;
+  void apply_due() {
+    if (delayed_.empty()) return;
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    uint64_t now = uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_nsec);
+    while (!delayed_.empty() && delayed_.front().due <= now) {  // in order, as a queue
+      auto d = delayed_.front();
+      delayed_.erase(delayed_.begin());
+      apply_write(d.off, d.v);
+    }
+  }
+  void apply_write(uint32_t off, uint32_t v) {
     writes.push_back({off, v});
     uint32_t old = p_[off / 4];
     if (off == R_LOG_CTRL) {
@@ -226,6 +247,8 @@ class FakeBar : public Bar {
     seq_shift_++;
     fifo_.push_back(r);
   }
+  struct Delayed { uint64_t due; uint32_t off, v; };
+  std::vector<Delayed> delayed_;
   uint8_t component_ = 0;              // for the register-write records (set by run())
   bool (*writable_)(uint32_t) = nullptr;  // the design's RW/WO registers (set by open_bar())
   void (*effects_)(volatile uint32_t*, uint32_t, uint32_t, uint32_t) = nullptr;  // design write effects
@@ -481,10 +504,11 @@ inline uint32_t num(const char* opt, const char* v) {
 // Opens BAR0 of the target (the single matching PCI function, or -d BDF), or a fake BAR file.
 inline std::unique_ptr<Bar> open_bar(const Target& t, const std::string& bdf_in, const std::string& fake_bar,
                                      const std::string& fake_fifo = "", uint32_t visible = 0, uint32_t drop_every = 0,
-                                     uint32_t preload = 0) {
+                                     uint32_t preload = 0, uint32_t apply_delay_us = 0) {
   std::unique_ptr<Bar> bar;
   if (!fake_bar.empty()) {
     auto* fb = new FakeBar(fake_bar, fake_fifo, visible, drop_every, preload);
+    fb->apply_delay_ns = uint64_t(apply_delay_us) * 1000;
     fb->component_ = t.component;
     fb->writable_ = t.writable;
     fb->effects_ = t.fake_effects;

@@ -106,6 +106,7 @@ int main(int argc, char** argv) {
     a.erase(a.begin());
     fpgactl::Ctl x = fpgactl::open_ctl(t, c);
     x.lost_count = [&x] { return x.rd(R_WR_LOST); };
+    x.lost_flag = [&x] { return (x.rd(R_STATUS) & kStatusWrLost) != 0; };
     if (x.rd(R_STATUS) & kStatusWrLost)
       std::fprintf(stderr, "trctl: warning: STATUS says a register write was lost earlier (WR_LOST %u); check "
                            "settings with 'trctl show'\n", x.rd(R_WR_LOST));

@@ -5,7 +5,7 @@
 - It appends the raw 64-byte records to a file and/or decodes them to stdout.
 - It warns on `log_seq` gaps and reports `LOG_DROPS`.
 
-The core is `fpgalog.h` (sha256 prefix `363e3de5f2cd8621`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `exlog.cpp` only names the target.
+The core is `fpgalog.h` (sha256 prefix `8b1802bef87d327e`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `exlog.cpp` only names the target.
 
 ## Build
 
@@ -99,9 +99,9 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
     exctl snap-ms N                          1..1000 ms (0 = snapshots off, bring-up only)
     exctl log-ctrl all|none|0x01,0x05,...    LOG_CTRL kind enables (exlog --clear for LOG_CLEAR)
 
-- **Read-back:** every write to an RW register is read back, and the registers read the **applied** value. A mismatch is printed as `FAIL ... not applied` and gives exit 1; for example, a band change while orders rest.
+- **Read-back:** every write to an RW register is read back, and the registers read the **applied** value. The read-back is polled for up to 10 ms, because a write is applied a little after it is issued (on the trader about 0.2 µs, longer when its write queue is busy; a kill release goes through the same queue). Only then is a mismatch a failure. Tests use `--fake-apply-delay-us N` for this lag. A mismatch is printed as `FAIL ... not applied` and gives exit 1; for example, a band change while orders rest.
 - **Write-only:** `CLEAR` (`"CLR!"`) can't be read back. `exctl clear` waits until `EPOCH` changes instead, and needs `--yes`.
 - **MD destinations:** a lane that is enabled is disabled first while its fields change and re-enabled last. If any field was not applied, it stays disabled.
 - **Other options:** `-n` prints the planned writes and writes nothing (reads still happen); `-d BDF` picks the card.
 - **Logging:** the FPGA logs every write (kind 0x20 code 0x0100), so `exlog` shows the session's changes by register name.
-- **Tests:** `./test_exctl.sh build/exctl` runs 12 fake-BAR cases. The fake models the applied-value semantics: the band is refused while RESTING > 0, HALT reads 1/0, CLEAR reads 0 and bumps EPOCH, SNAP_MS is clamped.
+- **Tests:** `./test_exctl.sh build/exctl` runs 13 fake-BAR cases. The fake models the applied-value semantics: the band is refused while RESTING > 0, HALT reads 1/0, CLEAR reads 0 and bumps EPOCH, SNAP_MS is clamped.

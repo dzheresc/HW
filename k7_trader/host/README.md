@@ -5,7 +5,7 @@
 - It appends the raw 64-byte records to a file and/or decodes them to stdout.
 - It warns on `log_seq` gaps and reports `LOG_DROPS`.
 
-The core is `fpgalog.h` (sha256 prefix `363e3de5f2cd8621`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `trlog.cpp` only names the target.
+The core is `fpgalog.h` (sha256 prefix `8b1802bef87d327e`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `trlog.cpp` only names the target.
 
 ## Build
 
@@ -103,9 +103,9 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
     trctl user N | rate N | ack-timeout US | ex-ip A.B.C.D | ex-mac XX:XX:XX:XX:XX:XX | t2t-clear
 
 - **Ordering:** `set` on an enabled symbol disables it first, writes the parameters, and re-enables it last. It stays disabled if a write was not applied or clip/max_pos is 0, so the strategy never trades on a half-written set.
-- **Read-back:** every RW write is read back, and a mismatch is `FAIL ... not applied`, exit 1.
+- **Read-back:** every RW write is read back, and a mismatch is `FAIL ... not applied`, exit 1. The read-back is polled for up to 10 ms, because a write is applied a little after it is issued (on the trader about 0.2 µs, longer when its write queue is busy; a kill release goes through the same queue). Only then is a mismatch a failure. Tests use `--fake-apply-delay-us N` for this lag.
   - **Shell read-back:** since tx-k7-shell 4645433 the shell reads back the applied value.
-  - **Lost writes:** a write is also reported as **lost** if `WR_LOST` (0xFD0) grew during it (the 64-deep write queue was full; the shell logs 0x30/0x0120). A sticky STATUS bit 1 from an earlier loss is warned about at start.
+  - **Lost writes:** a write is also reported as **lost** if `WR_LOST` (0xFD0) grew or STATUS bit 1 became set during it (the 64-deep write queue was full; the shell logs 0x30/0x0120). A sticky STATUS bit 1 from an earlier loss is warned about at start.
 - **Write-only:** `T2T_CTRL` can't be read back; `t2t-clear` checks that `T2T_COUNT` is 0 afterwards.
 - **Validation:**
   - user 1..65535, with a note outside the bot range 100..109;
@@ -113,4 +113,4 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
   - ack-timeout ≥ 1.
 - **Other options:** `-n` is a dry run (reads, prints the planned writes, writes nothing); `-d BDF` picks the card.
 - **Logging:** the FPGA logs every write (0x20/0x0100), and `trlog` shows them by register name.
-- **Tests:** `./test_trctl.sh build/trctl` runs 14 fake-BAR cases, covering the masked fields, the T2T clear, the set ordering in the dry run, and a lost write (the fake's test knob 0xFFC loses the next write).
+- **Tests:** `./test_trctl.sh build/trctl` runs 17 fake-BAR cases, covering the masked fields, the T2T clear, the set ordering in the dry run, and a lost write (the fake's test knob 0xFFC loses the next write).

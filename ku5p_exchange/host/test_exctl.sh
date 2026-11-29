@@ -34,6 +34,9 @@ out=$(x band 1 13000 2>&1); rc=$?
   && pass "band refused while orders rest: read-back FAIL, rc 1" || fail "band refused" "rc $rc: $out"
 out=$(x halt 2 on 2>&1); r1=$?; h1=$(reg 0xE64); x halt 2 off > /dev/null 2>&1; h0=$(reg 0xE64)
 [ $r1 = 0 ] && [ "$h1" = 1 ] && [ "$h0" = 0 ] && pass "halt 2 on/off (reads the applied state)" || fail "halt" "$r1 $h1 $h0: $out"
+out=$(timeout 10 "$T" --fake-bar bar --fake-apply-delay-us 3000 halt 3 on 2>&1); rc=$?
+[ $rc = 0 ] && [ "$(reg 0xE74)" = 1 ] && pass "halt with a 3 ms apply lag: read-back polled" || fail "halt lag" "rc $rc: $out"
+x halt 3 off > /dev/null 2>&1
 out=$(x clear 2>&1); rc=$?
 [ $rc = 2 ] && grep -q "exctl clear --yes" <<< "$out" && [ "$(reg 0xE38)" = 1 ] && pass "clear without --yes refused, nothing written" || fail "clear guard" "rc $rc: $out"
 out=$(x clear --yes 2>&1); rc=$?

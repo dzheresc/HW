@@ -47,13 +47,24 @@ x ex-ip 10.20.0.7 > /dev/null 2>&1; x ex-mac 02:4B:55:00:02:07 > /dev/null 2>&1;
 out=$(x t2t-clear 2>&1); rc=$?
 [ $rc = 0 ] && [ "$(reg 0xEF8)" = 0 ] && [ "$(reg 0xEF0)" = 4294967295 ] && [ "$(reg 0xF18)" = 0 ] && pass "t2t-clear: count 0, min 0xFFFFFFFF, histogram zeroed" || fail "t2t-clear" "rc $rc: $out"
 setreg() { python3 -c "import struct,sys; b=bytearray(open('bar','rb').read()); struct.pack_into('<I', b, int(sys.argv[1],0), int(sys.argv[2],0)); open('bar','wb').write(b)" "$1" "$2"; }
+# Read-back lag: writes apply 2 ms after they are issued (fake); trctl polls up to 10 ms.
+out=$(timeout 10 "$T" --fake-bar bar --fake-apply-delay-us 2000 set 2 fv=12040 edge=1 clip=3 max_pos=20 2>&1); rc=$?
+out2=$(timeout 10 "$T" --fake-bar bar --fake-apply-delay-us 2000 kill on 2>&1); r2=$?; k1=$(reg 0xE10)
+out3=$(timeout 10 "$T" --fake-bar bar --fake-apply-delay-us 2000 kill off 2>&1); r3=$?; k0=$(reg 0xE10)
+[ $rc = 0 ] && [ "$(reg 0xE80)" = 12040 ] && [ "$(reg 0xE8C)" = 20 ] && [ $r2 = 0 ] && [ "$k1" = 1 ] && [ $r3 = 0 ] && [ "$k0" = 0 ] \
+  && pass "2 ms apply lag: read-back polled until applied (set, kill on, kill release)" || fail "lag" "rc $rc/$r2/$r3: $out $out3"
+out=$(timeout 10 "$T" --fake-bar bar --fake-apply-delay-us 30000 rate 40 2>&1); rc=$?
+[ $rc = 1 ] && grep -q 'FAIL 0xE18 RATE.*not applied' <<< "$out" && pass "30 ms lag (> 10 ms bound): FAIL not applied, rc 1" || fail "lag bound" "rc $rc: $out"
 setreg 0xFFC 1   # fake: the next write is lost (write queue full)
 out=$(x rate 30 2>&1); rc=$?
-[ $rc = 1 ] && grep -q 'FAIL 0xE18 RATE.*write LOST' <<< "$out" && [ "$(reg 0xE18)" = 20 ] && [ "$(reg 0xFD0)" = 1 ] \
+[ $rc = 1 ] && grep -q 'FAIL 0xE18 RATE.*write LOST' <<< "$out" && [ "$(reg 0xE18)" = 20 ] && [ "$(reg 0xFD0)" = 1 ] && [ $(( $(reg 0xE2C) & 2 )) = 2 ] \
   && pass "lost write (WR_LOST grew): reported, rc 1" || fail "write lost" "rc $rc: $out"
 out=$(x show 2>&1)
 grep -q "warning: STATUS says a register write was lost earlier (WR_LOST 1)" <<< "$out" && grep -q 'write lost)  WR_LOST 1' <<< "$out" \
   && pass "sticky STATUS bit 1 warned on the next run" || fail "sticky" "$out"
+setreg 0xFFC 1
+out=$(timeout 10 "$T" --fake-bar bar --fake-apply-delay-us 2000 user 105 2>&1); rc=$?
+[ $rc = 1 ] && grep -q 'FAIL 0xE14 USER.*write LOST' <<< "$out" && [ "$(reg 0xFD0)" = 2 ] && pass "lost write found while polling a lagging read-back" || fail "lost + lag" "rc $rc: $out"
 out=$(timeout 10 "$T" --fake-bar bar --expect-major 0x0005 show 2>&1); rc=$?
 [ $rc = 2 ] && grep -q 'is not k7_trader' <<< "$out" && pass "wrong VERSION family refused" || fail "identity" "rc $rc: $out"
 echo "$fails failed"; exit $fails
