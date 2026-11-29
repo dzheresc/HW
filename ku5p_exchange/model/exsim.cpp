@@ -1,7 +1,7 @@
 // exsim.cpp - software exchange: MatchEngine behind UDP (protocol version 2, spec rev 3), for testing oec and the
 // trader logic without hardware. Linux, single-threaded, poll() loop.
 //
-//   exsim [--bind IP] [--port 9000] [--md IP[:PORT]]... [--log FILE | --no-log] [--band-base B] [--band SYM=B]...
+//   exsim [--bind IP] [--port 9000] [--md-dest IP[:PORT]]... (alias --md) [--log FILE | --no-log] [--band-base B] [--band SYM=B]...
 //         [--halt SYM]... [--lane N] [--hb-ms 1] [--stats-ms 100] [--cap SLOTS] [-v] [--quiet]
 //
 // Defaults: OE on 127.0.0.1:9000, MD to 127.0.0.1:9100, log exsim-<date>.log (appended), band base 10000.
@@ -251,15 +251,11 @@ struct ExSim {
   // Heartbeat / snapshot: one 'Q' per symbol, SNAPSHOT flag, seq = next MD seq (not consumed).
   void snapshot() {
     const uint64_t ts = now_ns();
-    tp::Msg q[tp::kNumSymbols];
-    for (uint16_t s = 0; s < tp::kNumSymbols; s++) {
-      tp::MdTop t = me->top(s, ts);
-      std::memcpy(q[s].raw, &t, 32);
-    }
+    me->snapshot(ts, out, lane);  // CTRL 'S': one 'Q' per symbol
     const uint16_t id = next_dgram();
-    tp::Header h = hdr(tp::kMagicMD, tp::kNumSymbols, md_seq, me->epoch(), tp::kFlagSnapshot);
-    for (auto& d : md_dst) send_dgram(d.ip, d.port, h, q, tp::kNumSymbols, md_fd);
-    for (auto& m : q) {
+    tp::Header h = hdr(tp::kMagicMD, uint8_t(out.md.size()), md_seq, me->epoch(), tp::kFlagSnapshot);
+    for (auto& d : md_dst) send_dgram(d.ip, d.port, h, out.md.data(), int(out.md.size()), md_fd);
+    for (auto& m : out.md) {
       tp::LogRecord r = rec(tp::kLogMdOut, 0, ts);
       r.dgram_id = id;
       std::memcpy(r.msg, m.raw, 32);
@@ -409,7 +405,7 @@ bool parse_dest(const std::string& s, Dest& d) {
 
 void usage() {
   std::fprintf(stderr,
-               "usage: exsim [--bind IP] [--port 9000] [--md IP[:PORT]]... [--log FILE | --no-log]\n"
+               "usage: exsim [--bind IP] [--port 9000] [--md-dest IP[:PORT]]... [--log FILE | --no-log]\n"
                "             [--band-base B] [--band SYM=B]... [--halt SYM]... [--lane N] [--hb-ms 1]\n"
                "             [--stats-ms 100] [--cap SLOTS] [-v] [--quiet]\n"
                "stdin: clear | halt SYM | resume SYM | band SYM BASE | stats | quit\n");
@@ -427,7 +423,7 @@ int main(int argc, char** argv) {
     };
     if (a == "--bind") { if (!parse_ip(val(), x.bind_ip)) { usage(); return 2; } }
     else if (a == "--port") x.port = uint16_t(std::strtoul(val().c_str(), nullptr, 0));
-    else if (a == "--md") { Dest d; if (!parse_dest(val(), d)) { usage(); return 2; } x.md_dst.push_back(d); }
+    else if (a == "--md" || a == "--md-dest") { Dest d; if (!parse_dest(val(), d)) { usage(); return 2; } x.md_dst.push_back(d); }
     else if (a == "--log") x.log_path = val();
     else if (a == "--no-log") x.no_log = true;
     else if (a == "--band-base") x.band_base = uint32_t(std::strtoul(val().c_str(), nullptr, 0));
