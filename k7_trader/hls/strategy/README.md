@@ -163,6 +163,7 @@ Co-sim:
 | C-sim, seed 7, now starting at 2^60 | PASS |
 | Co-sim, ST_N=3000 (mixed) | PASS |
 | Co-sim, ST_QLAT=1 (every `'Q'` fires, each order canceled right away) | PASS. Per-transaction latency: **11 cycles per firing `'Q'` event**, 5 per `'C'` response, about 9-12 per parameter write (24 for a global write, which evaluates 4 symbols) |
+| Vivado 2024.2 OOC synth + place + route (`./run.sh ooc`, `ooc_impl.tcl`), 6.2 ns | **post-route WNS +0.135 ns, WHS +0.081 ns**, all constraints met; 17.4k LUT, 19.9k FF, 0 BRAM. The worst paths are fanout, not logic: the FSM state register drives the clock enable of the 256-bit stored-top register (0 logic levels, 5.5 ns of routing) |
 | C-synth | slack +0.03 ns (est., clock uncertainty 12 %), Fmax est. 184 MHz; 16.4k LUT (8 %), 19.1k FF (4 %), 4 DSP (the realised-edge multiply), 0 BRAM |
 
 Coverage, seed 1:

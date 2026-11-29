@@ -1,6 +1,6 @@
 #!/bin/bash
 # cosim synthesizes its own ap_ctrl_hs variant in work_cosim/ first.
-# Usage: ./run.sh [csim|csynth|cosim|package|all|regress]   (env: ST_N, ST_SEED, ST_NOW0, ST_QLAT for the TB; NODE=0/1)
+# Usage: ./run.sh [csim|csynth|cosim|package|ooc|all|regress]   (env: ST_N, ST_SEED, ST_NOW0, ST_QLAT for the TB; NODE=0/1)
 # Runs natively on the agentic VM (bundled clang for C-sim, xsim for co-sim), pinned to one node.
 set -e
 cd "$(dirname "$0")"
@@ -19,6 +19,8 @@ step() { case $1 in
            ST_N=300000 ST_SEED=7 ST_NOW0=0x1000000000000000 step csim
            ST_N=3000 step cosim
            ST_N=400 ST_QLAT=1 step cosim ;;
+  ooc)     # Vivado out-of-context synth + P&R of work/hls/syn/verilog (run csynth first): post-route WNS
+           (cd work && $N /opt/Xilinx/Vivado/2024.2/bin/vivado -mode batch -nojournal -log ooc.log -source ../ooc_impl.tcl) ;;
   *) echo "unknown step $1"; exit 2 ;;
 esac; }
 if [ "${1:-all}" = all ]; then for s in csim csynth cosim package; do step $s; done; else step "$1"; fi
