@@ -49,8 +49,7 @@ static bool halted[NSYM];
 static ap_uint<15> sp;          // free stack depth
 static ap_uint<15> hwm;         // next never-used slot
 static ap_uint<32> match_id;    // last match id used in this epoch
-static ap_uint<8> epoch = 1;    // 1 after power-up, +1 per CLEAR, 255 -> 1
-static bool full_state;         // last logged "all slots in use" state
+static bool full_logged;
 
 // ---- helpers --------------------------------------------------------------------------------
 static ap_uint<6> hi_bit(ap_uint<64> x) {
@@ -158,10 +157,10 @@ static void out_flush(hls::stream<oe_word>& oe, hls::stream<md_word>& md, Out& o
   if (o.md_have) { o.md_pend[256] = 1; md.write(o.md_pend); }
 }
 
-static void log_put(hls::stream<log_word>& s, ap_uint<64> ts, ap_uint<8> kind, ap_uint<16> code,
-                    ap_uint<32> w0, ap_uint<16> w1, ap_uint<32> aux, msg_t m) {
+static void log_put(hls::stream<log_word>& s, ap_uint<64> ts, ap_uint<8> kind, ap_uint<4> lane,
+                    ap_uint<16> code, ap_uint<32> w0, ap_uint<16> w1, ap_uint<32> aux, msg_t m) {
   log_word r = 0;
-  r(63, 0) = ts; r(71, 64) = 1; r(79, 72) = kind; r(111, 96) = code;
+  r(63, 0) = ts; r(71, 64) = 1; r(79, 72) = kind; r(87, 80) = lane; r(111, 96) = code;
   r(191, 160) = w0; r(207, 192) = w1; r(255, 224) = aux; r(511, 256) = m;
   s.write(r);
 }
@@ -169,15 +168,7 @@ static void log_put(hls::stream<log_word>& s, ap_uint<64> ts, ap_uint<8> kind, a
 static void slot_free(slot_t s) {
   free_stack[sp] = s;
   sp++;
-}
-
-// After every input: log a change of "all slots in use" (between inputs, used slots = resting orders).
-static void full_check(hls::stream<log_word>& lg, ap_uint<64> ts) {
-  bool f = sp == 0 && hwm == NSLOT;
-  if (f != full_state) {
-    full_state = f;
-    log_put(lg, ts, LOG_STATE, f ? EV_FULL_ON : EV_FULL_OFF, 0, 0, hwm - sp, 0);
-  }
+  full_logged = false;
 }
 
 // Remove a resting order from its level (any position).
@@ -236,8 +227,8 @@ void match_engine(hls::stream<in_word>& in, hls::stream<oe_word>& oe_out,
 
   if (src == SRC_CTRL) {
     if (type == CTL_CLEAR) {
+      bool had[NSYM] = {false, false, false, false};
       ap_uint<15> n = 0;
-      bool had = false;
     clear_books:
       for (int b = 0; b < NBOOK; b++) {
       clear_level:
@@ -264,42 +255,43 @@ void match_engine(hls::stream<in_word>& in, hls::stream<oe_word>& oe_out,
             l.qty -= o.leaves;
             lvl_mem[li] = lvl_pack(l);
           }
-          had = true;
+          had[b >> 1] = true;
           n++;
         }
-        // a symbol's 'Q' follows its own cancels (after its ask book), as in the model
-        if ((b & 1) && had) { md_put(md_out, out, q_msg(b >> 1, get_top(b >> 1), ts), false, false); had = false; }
+      }
+    clear_q:
+      for (int s = 0; s < NSYM; s++) {
+        if (had[s]) md_put(md_out, out, q_msg(s, get_top(s), ts), false, false);
       }
       oe_put(oe_out, out, 0, 0, true);
       md_put(md_out, out, 0, false, true);
-      sp = 0; hwm = 0; match_id = 0;
-      epoch = epoch == 255 ? ap_uint<8>(1) : ap_uint<8>(epoch + 1);
-      log_put(log_out, ts, LOG_STATE, EV_CLEAR, 0, epoch, n, 0);
-      full_check(log_out, ts);
+      sp = 0; hwm = 0; match_id = 0; full_logged = false;
+      log_put(log_out, ts, LOG_STATE, lane, EV_CLEAR_DONE, 1, 0, n, m);
     } else if (type == CTL_BAND) {
       ap_uint<16> sym = fld<4, 2>(m);
       ap_uint<32> base = fld<12, 4>(m);
-      // applied only while both books are empty and base + 4095 fits in u32
-      if (sym < NSYM && !best_ok[sym * 2] && !best_ok[sym * 2 + 1] && base <= ap_uint<32>(0xFFFFFFFFu - (NLVL - 1))) {
+      // applied only while both books are empty and the band fits in u32 (base + 4095 <= 2^32-1)
+      if (sym < NSYM && !best_ok[sym * 2] && !best_ok[sym * 2 + 1] &&
+          base <= ap_uint<32>(0xFFFFFFFFu - (NLVL - 1))) {
         band_base[sym] = base;
-        log_put(log_out, ts, LOG_STATE, EV_BAND, sym, 0, base, 0);
+        log_put(log_out, ts, LOG_STATE, lane, EV_BAND_SET, base, sym, 0, m);
       } else {
-        log_put(log_out, ts, LOG_ERROR, EV_BAND_IGNORED, sym, 0, base, 0);
+        log_put(log_out, ts, LOG_ERROR, lane, EV_BAND_IGNORED, base, sym, 0, m);
       }
     } else if (type == CTL_HALT) {
       ap_uint<16> sym = fld<4, 2>(m);
       bool h = fld<1, 1>(m) != 0;
       if (sym < NSYM) {
         halted[sym] = h;
-        log_put(log_out, ts, LOG_STATE, EV_HALT, sym, 0, h ? 1 : 0, 0);
+        log_put(log_out, ts, LOG_STATE, lane, EV_HALT, h ? 1 : 0, sym, 0, m);
       } else {
-        log_put(log_out, ts, LOG_ERROR, EV_BAD_CTRL, type, sym, 0, 0);
+        log_put(log_out, ts, LOG_ERROR, lane, EV_BAD_CTRL, type, sym, 0, m);
       }
     } else if (type == CTL_SNAP) {
     snap_q:
       for (int s = 0; s < NSYM; s++) md_put(md_out, out, q_msg(s, get_top(s), ts), true, false);
     } else {
-      log_put(log_out, ts, LOG_ERROR, EV_BAD_CTRL, type, 0, 0, 0);
+      log_put(log_out, ts, LOG_ERROR, lane, EV_BAD_CTRL, type, fld<4, 2>(m), 0, m);
     }
     out_flush(oe_out, md_out, out);
     return;
@@ -324,6 +316,10 @@ void match_engine(hls::stream<in_word>& in, hls::stream<oe_word>& oe_out,
     else if (d >= NLVL) rej = 'P';
     else if (full) rej = 'F';
 
+    if (rej == 'F' && !full_logged) {
+      log_put(log_out, ts, LOG_STATE, lane, EV_BOOK_FULL, 0, sym16, NSLOT, m);
+      full_logged = true;
+    }
     if (rej == 0) {
       // allocate a slot: LIFO free list, else the next never-used slot
       slot_t s;
@@ -343,7 +339,6 @@ void match_engine(hls::stream<in_word>& in, hls::stream<oe_word>& oe_out,
       ap_uint<1> side = side_c == 'S';
       poff_t poff = d(11, 0);
       Top before = get_top(sym);
-      log_put(log_out, ts, LOG_DECISION, EV_ACCEPT, ref, 0, s, m);
 
       msg_t a = 0;
       setf<0, 1>(a, 'A'); setf<1, 1>(a, side_c); setf<2, 1>(a, tif); setf<4, 2>(a, sym16);
@@ -383,7 +378,6 @@ void match_engine(hls::stream<in_word>& in, hls::stream<oe_word>& oe_out,
         setf<8, 4>(me, rref); setf<12, 4>(me, px); setf<16, 4>(me, q); setf<20, 4>(me, match_id);
         setf<24, 8>(me, ts);
         md_put(md_out, out, me, false, false);
-        log_put(log_out, ts, LOG_DECISION, EV_MATCH, ref, 0, match_id, me);
 
         if (o.leaves == 0) {
           o.valid = 0;
@@ -392,6 +386,8 @@ void match_engine(hls::stream<in_word>& in, hls::stream<oe_word>& oe_out,
           if (h == l.tail) {
             bm_clear(opp, bp);
           } else {
+            // prv_mem[new head] still names the freed slot: harmless, a head's prv is never read
+            // (unlink() reads prv only for a non-head slot; CLEAR walks nxt only). Don't "fix" unlink.
             l.head = nxt_mem[h];
             lvl_mem[li] = lvl_pack(l);
           }
@@ -409,7 +405,6 @@ void match_engine(hls::stream<in_word>& in, hls::stream<oe_word>& oe_out,
         setf<0, 1>(c, 'C'); setf<1, 1>(c, 'I'); setf<4, 2>(c, sym16); setf<6, 2>(c, user);
         setf<8, 4>(c, token); setf<16, 4>(c, leaves); setf<20, 4>(c, ref); setf<24, 8>(c, ts);
         oe_put(oe_out, out, c, sess, false);
-        log_put(log_out, ts, LOG_DECISION, EV_IOC_CANCEL, ref, 0, leaves, m);
         ord_mem[s] = ord_pack(no);
         slot_free(s);
       } else if (leaves != 0) {
@@ -436,7 +431,6 @@ void match_engine(hls::stream<in_word>& in, hls::stream<oe_word>& oe_out,
         setf<0, 1>(ma, 'A'); setf<1, 1>(ma, side_c); setf<4, 2>(ma, sym16); setf<8, 4>(ma, ref);
         setf<12, 4>(ma, price); setf<16, 4>(ma, leaves); setf<24, 8>(ma, ts);
         md_put(md_out, out, ma, false, false);
-        log_put(log_out, ts, LOG_DECISION, EV_REST, ref, 0, s, ma);
       } else {
         ord_mem[s] = ord_pack(no);
         slot_free(s);
@@ -453,7 +447,6 @@ void match_engine(hls::stream<in_word>& in, hls::stream<oe_word>& oe_out,
     else if (o.user != user) rej = 'W';
     if (rej == 0) {
       Top before = get_top(sym);
-      log_put(log_out, ts, LOG_DECISION, EV_USER_CANCEL, ref, 0, o.leaves, m);
       msg_t c = 0;
       setf<0, 1>(c, 'C'); setf<1, 1>(c, 'U'); setf<4, 2>(c, sym16); setf<6, 2>(c, user);
       setf<8, 4>(c, token); setf<16, 4>(c, o.leaves); setf<20, 4>(c, ref); setf<24, 8>(c, ts);
@@ -474,12 +467,10 @@ void match_engine(hls::stream<in_word>& in, hls::stream<oe_word>& oe_out,
   }
 
   if (rej != 0) {
-    log_put(log_out, ts, LOG_DECISION, EV_REJECT, 0, 0, rej, m);
     msg_t j = 0;
     setf<0, 1>(j, 'J'); setf<1, 1>(j, rej); setf<2, 1>(j, type); setf<4, 2>(j, sym16);
     setf<6, 2>(j, user); setf<8, 4>(j, token); setf<24, 8>(j, ts);
     oe_put(oe_out, out, j, sess, false);
   }
-  full_check(log_out, ts);
   out_flush(oe_out, md_out, out);
 }

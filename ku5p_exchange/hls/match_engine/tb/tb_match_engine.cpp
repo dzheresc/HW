@@ -1,7 +1,8 @@
 // tb_match_engine.cpp - randomized C-sim / co-sim testbench for match_engine.
-// Every input message goes to the DUT and to verif's golden model (ku5p_exchange/model, through
-// model_adapter.h). All three output streams are compared word by word, sideband bits and ts
-// included (the model takes the same now_ns), and every input's outputs must share one ts.
+// Every input message goes to the DUT and to two references: ref_lite (tb/ref_lite.h) and, with
+// -DME_GOLDEN (default), verif's golden model (ku5p_exchange/model via tb/model_adapter.h). All three
+// output streams are compared word by word against both, sideband bits and ts included (both
+// references get the same now_ns), and all outputs of one input must share one ts.
 // Exits nonzero on the first mismatch.
 // Environment: ME_N (messages, default 300000), ME_SEED (default 1).
 #include <cstdio>
@@ -13,11 +14,11 @@
 #include <vector>
 #include "../me_types.h"
 #include "model_adapter.h"
+#include "ref_lite.h"
 
 using namespace me;
 
-struct Owner { int sym, sess, user; };
-static std::map<uint32_t, Owner> OWNERS;  // ref -> owner, learned from the DUT's 'A' responses
+static ref_lite::Engine REF;  // large: keep off the stack
 
 struct Gen {
   std::mt19937_64 rng;
@@ -25,8 +26,10 @@ struct Gen {
   bool halted[NSYM] = {};
   std::vector<uint32_t> refs;  // recent refs that rested (some are stale by now)
   uint32_t token = 1;
+  int lane_of[16];  // a session lives on one lane (the front end keys sessions by lane, ip, port)
   explicit Gen(uint64_t seed) : rng(seed) {
     for (int s = 0; s < NSYM; s++) { base[s] = DEFAULT_BASE; mid[s] = DEFAULT_BASE + 2048; }
+    for (int i = 0; i < 16; i++) lane_of[i] = (int)(rng() % 4);
   }
   uint32_t r(uint32_t n) { return (uint32_t)(rng() % n); }
   bool p(double x) { return std::uniform_real_distribution<double>(0, 1)(rng) < x; }
@@ -37,7 +40,7 @@ struct Gen {
   in_word word(msg_t m, int src, int sess, int lane) {
     in_word w = 0;
     w(255, 0) = m; w(257, 256) = src; w(261, 258) = sess; w(265, 262) = lane;
-    if (src == SRC_CTRL) { w(281, 266) = 0; w[282] = 1; return w; }
+    if (src == SRC_CTRL) { w(265, 262) = r(4); w(281, 266) = 0; w[282] = 1; return w; }
     bool first = dgram_left == 0;
     if (first) { dgram = (dgram + 1) & 0xFFFF; dgram_left = 1 + r(p(0.7) ? 3 : 40); }
     dgram_left--;
@@ -58,11 +61,11 @@ struct Gen {
     msg_t m = 0;
     setf<0, 1>(m, 'O'); setf<1, 1>(m, side); setf<2, 1>(m, tif); setf<4, 2>(m, sym);
     setf<6, 2>(m, 1 + sess); setf<8, 4>(m, token++); setf<12, 4>(m, price); setf<16, 4>(m, q);
-    return word(m, SRC_OE, sess, sess & 3);
+    return word(m, SRC_OE, sess, lane_of[sess]);
   }
   // One random input. fill = book-filling phase (passive orders far from the touch).
   in_word next(bool fill) {
-    int sym = r(NSYM), sess = r(12);
+    int sym = r(NSYM), sess = r(16);
     for (int s = 0; s < NSYM; s++)
       if (p(0.05)) {
         int nm = (int)mid[s] + (p(0.5) ? 1 : -1);
@@ -88,18 +91,18 @@ struct Gen {
       size_t i = r(refs.size());
       uint32_t ref = refs[i];
       int rs = ref & (NSLOT - 1);
-      (void)rs;
-      Owner o = OWNERS.count(ref) ? OWNERS[ref] : Owner{0, 0, 0};
+      const ref_lite::Ord& o = REF.ord[rs];
       msg_t m = 0;
       int csym = o.sym, csess = o.sess, user = o.user;
       if (p(0.02)) csym = (csym + 1) % NSYM;      // symbol mismatch -> 'R'
       if (p(0.02)) user = user + 1;               // not the owner -> 'W'
       if (p(0.01)) ref ^= 1u << (14 + r(18));     // wrong generation -> 'R'
       if (p(0.005)) csym = NSYM + r(10);          // bad symbol -> 'S'
+      if (p(0.03)) csess = r(16);                  // same user, other session: C-U goes to the sender
       setf<0, 1>(m, 'X'); setf<4, 2>(m, csym); setf<6, 2>(m, user); setf<8, 4>(m, token++);
       setf<16, 4>(m, ref);
       refs[i] = refs.back(); refs.pop_back();
-      return word(m, SRC_OE, csess, csess & 3);
+      return word(m, SRC_OE, csess, lane_of[csess]);
     }
     // invalid or odd orders
     uint32_t y = r(6);
@@ -110,7 +113,7 @@ struct Gen {
     if (y == 4) return enter(sym, 'B', 0, p(0.5) ? base[sym] : base[sym] + NLVL - 1, 10, sess);  // band edges
     msg_t m = 0;
     setf<0, 1>(m, "ZqA0"[r(4)]); setf<4, 2>(m, sym); setf<8, 4>(m, token++);
-    return word(m, SRC_OE, sess, 0);
+    return word(m, SRC_OE, sess, lane_of[sess]);
   }
 };
 
@@ -200,9 +203,11 @@ int main() {
       static int hs = 0;
       if (n % 9973 == 5000) hs = g.r(NSYM);
       g.halted[hs] = !g.halted[hs];
-      w = g.ctrl(CTL_HALT, hs, 0, g.halted[hs]);
+      w = g.ctrl(CTL_HALT, hs, 0, g.halted[hs] ? 1 + g.r(255) : 0);  // any nonzero byte halts
+    } else if (n % 9973 == 7777) {  // halt for a symbol >= NSYM: 0x30/2
+      w = g.ctrl(CTL_HALT, NSYM + g.r(60000), 0, 1);
     } else if (n % 33331 == 3) {
-      w = g.ctrl('Z');
+      w = g.ctrl("Zk?b"[g.r(4)], g.r(70000));  // unknown CTRL type, with a symbol (logged in peer_port)
     } else {
       w = g.next(filling);
     }
@@ -216,20 +221,28 @@ int main() {
     while (!md.empty()) dmd.push_back(md.read());
     while (!lg.empty()) dlg.push_back(lg.read());
 
-    GoldenOut ro;
-    golden.process(w, now, ro);
+    ref_lite::Out ro;
+    REF.process(w, now, ro);
     bool ok = cmp<280>("oe_out", n, doe, ro.oe) & cmp<264>("md_out", n, dmd, ro.md) &
               cmp<512>("log_out", n, dlg, ro.log) & ts_ok(n, now, doe, dmd, dlg);
     if (!ok) {
       printf("input %ld: %s\nTEST FAILED\n", n, hex(ap_uint<512>(w), 36).c_str());
       return 1;
     }
+    if (golden.available()) {
+      GoldenOut go;
+      golden.process(w, now, go);
+      bool gok = cmp<280>("oe_out vs golden", n, doe, go.oe) & cmp<264>("md_out vs golden", n, dmd, go.md) &
+                 cmp<512>("log_out vs golden", n, dlg, go.log);
+      if (!gok) {
+        printf("input %ld: %s\nTEST FAILED (golden model)\n", n, hex(ap_uint<512>(w), 36).c_str());
+        return 1;
+      }
+    }
 
     // stats and generator feedback
     for (auto& x : ro.oe) {
       if (x[261]) { st["epoch"]++; continue; }
-      if ((unsigned)x(7, 0) == 'A')
-        OWNERS[(uint32_t)x(191, 160)] = Owner{(int)(unsigned)x(47, 32), (int)(unsigned)x(259, 256), (int)(unsigned)x(63, 48)};
       char t = (char)(unsigned)x(7, 0);
       std::string k = std::string("oe ") + t;
       if (t == 'J' || t == 'C') k += (char)(unsigned)x(15, 8);
@@ -243,12 +256,11 @@ int main() {
       if (t == 'A') { if (g.refs.size() < 20000) g.refs.push_back((uint32_t)x(95, 64)); else g.refs[g.r(g.refs.size())] = (uint32_t)x(95, 64); }
     }
     for (auto& x : ro.log) st["log " + std::to_string((unsigned)x(79, 72)) + "/" + std::to_string((unsigned)x(111, 96))]++;
-    if ((int)golden.model().live() > max_rest) max_rest = golden.model().live();
-    if (OWNERS.size() > 200000) OWNERS.clear();  // refs of long-gone orders; cancels then just get 'R'
+    if (REF.resting() > max_rest) max_rest = REF.resting();
   }
   printf("%ld inputs, seed %llu, max resting %d\n", N, (unsigned long long)seed, max_rest);
   for (auto& kv : st) printf("  %-12s %ld\n", kv.first.c_str(), kv.second);
-  printf("golden model: tx::MatchEngine (ku5p_exchange/model), bit-exact\n");
+  printf("references: ref_lite%s\n", golden.available() ? " + golden model (ku5p_exchange/model)" : " only (built without -DME_GOLDEN)");
   printf("TEST PASSED\n");
   return 0;
 }

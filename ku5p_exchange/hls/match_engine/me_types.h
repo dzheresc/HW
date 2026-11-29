@@ -30,33 +30,26 @@ enum { SRC_OE = 0, SRC_CTRL = 1 };
 
 // CTRL messages (from the PCIe register block, same 32-byte container), byte 0:
 //   'K' CLEAR
-//   'B' band base: symbol @4 (u16), base @12 (u32); applied only while both books are empty
-//   'H' halt:      symbol @4 (u16), byte 1 = 1 halt / 0 resume
+//   'B' band base: symbol @4 (u16), base @12 (u32); applied only while both books are empty and
+//       base + 4095 fits in u32
+//   'H' halt:      symbol @4 (u16), byte 1 nonzero = halt, 0 = resume
 //   'S' snapshot:  one 'Q' per symbol on md_out with the snapshot bit (1 ms heartbeat)
 enum { CTL_CLEAR = 'K', CTL_BAND = 'B', CTL_HALT = 'H', CTL_SNAP = 'S' };
 
-// Engine log records (decisions and state only; the RTL logger makes all message copies).
-// Codes and fields follow verif's model (ku5p_exchange/model/match_engine.h) bit for bit:
-// component 1, port 0, peer_ip / peer_port / aux as listed, msg = the given message or 0.
+// Engine log records (the RTL logger makes all message copies; these are decisions/state only).
+// component 1, port = lane of the input, msg[32..63] = the input message.
 enum {
-  LOG_DECISION = 0x10, LOG_STATE = 0x20, LOG_ERROR = 0x30,
-  // 0x10: peer_ip = order ref (0 for reject)
-  EV_REJECT = 1,      // aux = reason, msg = the input
-  EV_ACCEPT = 2,      // aux = slot, msg = the input
-  EV_MATCH = 3,       // peer_ip = aggressor ref, aux = match id, msg = the MD 'E'
-  EV_REST = 4,        // aux = slot, msg = the MD 'A'
-  EV_IOC_CANCEL = 5,  // aux = canceled qty, msg = the input
-  EV_USER_CANCEL = 6, // aux = canceled qty, msg = the input 'X'
-  // 0x20
-  EV_FULL_ON = 1, EV_FULL_OFF = 2,  // aux = resting orders; checked after every input
-  EV_HALT = 3,        // peer_ip = symbol, aux = 1 halted / 0 running
-  EV_BAND = 4,        // peer_ip = symbol, aux = new base
-  EV_CLEAR = 5,       // peer_port = new epoch, aux = orders canceled
-  // 0x30
-  EV_BAND_IGNORED = 1,  // peer_ip = symbol, aux = requested base (book not empty, base > 2^32-4096,
-                        // or symbol >= NSYM)
-  EV_BAD_CTRL = 10,     // engine only: unknown CTRL type, or halt for symbol >= NSYM;
-                        // peer_ip = type byte, peer_port = symbol
+  LOG_STATE = 0x20, LOG_ERROR = 0x30,
+  // kind 0x20 codes
+  EV_CLEAR_DONE = 1,   // aux = orders canceled, peer_ip = new epoch's first match id (1)
+  EV_BAND_SET = 2,     // peer_ip = base, peer_port = symbol
+  EV_HALT = 3,         // peer_ip = 1 halted / 0 resumed, peer_port = symbol
+  EV_BOOK_FULL = 4,    // first 'F' since the last time a slot was free; aux = slots (16384)
+  // kind 0x30 codes
+  EV_BAND_IGNORED = 1, // band change ignored: the symbol has resting orders, symbol >= NSYM, or the band
+                       // would pass 2^32-1 (base > 2^32-4096); peer_ip = base, peer_port = symbol
+  EV_BAD_CTRL = 2,     // unknown CTRL type, or halt for symbol >= NSYM; peer_ip = type byte,
+                       // peer_port = symbol (u16 @4 of the CTRL message)
 };
 }  // namespace me
 

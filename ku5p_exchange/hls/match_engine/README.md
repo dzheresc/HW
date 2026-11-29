@@ -2,8 +2,8 @@
 
 Status (2026-11-29): v0 implemented to spec rev 3. It is functional, and fill throughput is
 bounded by the back end (see "Expected cycles").
-- C-sim: 300k randomized messages per seed, bit-exact against verif's golden model
-  (`ku5p_exchange/model`, `tx::MatchEngine`), plus a generation-wrap run.
+- C-sim: 300k randomized messages per seed, bit-exact against two references (`tb/ref_lite.h`
+  and verif's golden model `ku5p_exchange/model`), plus a generation-wrap run.
 - Co-sim: 3k messages, PASS.
 - csynth meets 6.4 ns (est.).
 
@@ -166,14 +166,15 @@ Files:
 - `me_types.h`: stream word formats, CTRL types, log event codes.
 - `match_engine.cpp`: the core.
 - `tb/tb_match_engine.cpp`: random stimulus and comparison.
-- `tb/model_adapter.h`: verif's `tx::MatchEngine` as the reference.
-  - It maps each input word to `process()`, `clear()`, `set_band()`, `set_halt()` or `top()`, and
-    the model's outputs to exact engine words.
-  - It drops the model's message-copy log records; the RTL logger makes those.
-- `tb/golden_model.cpp`: compiles the model's `match_engine.cpp` under another name. Two sources
-  with the same name collide in the C-sim build.
-- `tb/ref_lite.h` (my first, independent reference) was removed once the golden model matched; it
-  is in the history.
+- `tb/ref_lite.h`: a small reference I wrote straight from protocol.md. Its book mechanics
+  (std::map/list) are independent of the engine, but its control flow and output packing follow
+  the engine's reading of the spec. That's why it is not the only reference.
+- `tb/model_adapter.h`: verif's adapter to the golden model `tx::MatchEngine`
+  (`ku5p_exchange/model`), active with `-DME_GOLDEN`, the default in both configs.
+  - OE goes to `process()`, CTRL to `process_ctrl()`.
+  - `log_opts = {false, false}` makes the model emit exactly the engine's log_out.
+- `tb/golden_model.cpp`: compiles the model's `match_engine.cpp` under another name, since two
+  sources called match_engine.cpp collide in the C-sim build.
 - `hls_config.cfg`, `hls_config_cosim.cfg`, `run.sh`.
 
 Changes from the note above, following spec rev 2:
@@ -209,59 +210,56 @@ CTRL messages (byte 0; the register block writes them into the input stream):
 
 | type | fields | effect |
 |---|---|---|
-| `'K'` | - | CLEAR. Per symbol (ascending): `C 'K'` + MD `X` per resting order (bids then asks, best first, oldest first), then that symbol's `Q` if it had orders. Then the epoch beats, log 0x20/5, and a full-off record if the book was full |
-| `'B'` | sym @4 (u16), base @12 (u32) | band base. Applied (0x20/4) only if both books are empty and base + 4095 ≤ 2^32-1; otherwise ignored (0x30/1) |
-| `'H'` | sym @4, byte 1 = 1 halt / 0 resume | 0x20/3 (symbol ≥ NSYM: 0x30/10) |
-| `'S'` | - | snapshot: one `Q` per symbol on md_out with the snapshot bit set (for the 1 ms heartbeat), no log |
-| other | | 0x30/10 |
+| `'K'` | - | CLEAR: `C 'K'` + MD `X` per resting order (sym asc, bids then asks, best first, oldest first), one `Q` per symbol that had orders, epoch beats, log 0x20/1 |
+| `'B'` | sym @4 (u16), base @12 (u32) | band base. Applied (log 0x20/2) only if both books are empty and base + 4095 ≤ 2^32-1, otherwise ignored (log 0x30/1) |
+| `'H'` | sym @4, byte 1 nonzero = halt / 0 = resume | log 0x20/3 (symbol ≥ NSYM: 0x30/2) |
+| `'S'` | - | snapshot: one `Q` per symbol on md_out with the snapshot bit set (for the 1 ms heartbeat) |
+| other | | log 0x30/2 |
 
-Engine log records: decisions and state only; the RTL logger makes every message copy. The
-codes and fields are verif's model's, bit for bit. Every record has component 1, port 0, and
-log_seq / dgram_id 0.
+Engine log records (kind/code; the RTL logger makes every message copy):
 
-| kind | code | meaning | peer_ip | peer_port | aux | msg |
-|---|---|---|---|---|---|---|
-| 0x10 | 1 | reject | 0 | 0 | reason | the input |
-| 0x10 | 2 | accept | order ref | 0 | slot | the input |
-| 0x10 | 3 | match (one per fill) | aggressor ref | 0 | match id | the MD `E` |
-| 0x10 | 4 | rest | order ref | 0 | slot | the MD `A` |
-| 0x10 | 5 | IOC remainder canceled | order ref | 0 | qty | the input |
-| 0x10 | 6 | user cancel | order ref | 0 | qty | the input `X` |
-| 0x20 | 1 / 2 | all slots in use: on / off (checked after every input) | 0 | 0 | resting orders | 0 |
-| 0x20 | 3 | halt | symbol | 0 | 1 / 0 | 0 |
-| 0x20 | 4 | band base set | symbol | 0 | base | 0 |
-| 0x20 | 5 | CLEAR | 0 | new epoch | orders canceled | 0 |
-| 0x30 | 1 | band write ignored | symbol | 0 | requested base | 0 |
-| 0x30 | 10 | engine only: unknown CTRL type, or halt for symbol ≥ NSYM | type | symbol | 0 | 0 |
+| kind | code | meaning | peer_ip | peer_port | aux |
+|---|---|---|---|---|---|
+| 0x20 | 1 | CLEAR done | 1 (next match id) | 0 | orders canceled |
+| 0x20 | 2 | band base set | base | symbol | 0 |
+| 0x20 | 3 | halt changed | 1 halted / 0 resumed | symbol | 0 |
+| 0x20 | 4 | book full (first `'F'` since a slot was last free) | 0 | symbol | 16384 |
+| 0x30 | 1 | band change ignored (orders resting, symbol ≥ NSYM, or band past 2^32-1) | base | symbol | 0 |
+| 0x30 | 2 | unknown CTRL type, or halt for symbol ≥ NSYM | type | symbol (u16 @4) | 0 |
 
-Slot release order (protocol.md, from verif's PR) works as follows. A resting order emptied by a
+Every record has component 1, port = the input's lane, and the input message in bytes 32..63.
+The authoritative table, including the transport codes from 16 up, is in
+`../../README.md` ("Log event codes").
+
+Slot release order inside one input (protocol.md) works as follows. A resting order emptied by a
 fill releases its slot right away, in matching order. The aggressor's slot is released after
-matching. So the aggressor's slot ends up on top of the LIFO free list. The engine did this from v0.
+matching, on a full fill or after its `C 'I'`. So the aggressor's slot ends up on top of the LIFO
+free list. The engine has done this since v0.
 
 ### Results (2026-11-29, agentic VM node 1)
 
 | step | result | time |
 |---|---|---|
-| C-sim, ME_N=300000, seeds 1, 2, 3 | PASS, bit-exact vs the golden model (ts included, since the model gets the same now_ns), plus the one-ts-per-input check | ~110 s each |
-| C-sim, ME_GENWRAP=1 ME_N=100000 seed 7 (2^18+50 IOC on one slot first) | PASS: the generation wraps 2^18-1 → 1 | 110 s |
-| C-synth, xcku5p-ffvb676-1-e, 6.4 ns | slack +0.06 ns (est.; +0.13 before the decision log records) | 70 s |
-| Co-sim, ME_N=3000 (ap_ctrl_hs variant, golden-model TB) | PASS. Latency min/avg/max 6/20/133 cycles, total 65982 cycles | 161 s |
+| `./run.sh regress` (all rows below, 447 s) | PASS | |
+| C-sim, ME_N=300000, seeds 1, 2, 3 | PASS, bit-exact vs ref_lite **and** the golden model, ts included, plus the one-ts-per-input check | ~1.5 min each |
+| C-sim, ME_GENWRAP=1 ME_N=100000 seed 7 (2^18+50 IOC on one slot first) | PASS: the generation wraps 2^18-1 → 1, confirmed by the model's own unit test of the wrap value | ~1.5 min |
+| Co-sim, ME_N=3000 (ap_ctrl_hs variant, both references) | PASS. Latency min/avg/max 6/21/102 cycles, total 68707 cycles | ~2.5 min |
+| C-synth, xcku5p-ffvb676-1-e, 6.4 ns | slack +0.13 ns (est.) | 70 s |
 
 The C-sim run covered:
 - 200k `A`, 228k `E`, 10k `C 'I'`, 24k `C 'U'`, 48k `C 'K'`;
 - every reject reason, including 40 `'F'` with the book at 16384 resting;
-- 7 CLEARs, band changes (applied, ignored, the 0xFFFFF000 edge, and overflow), halts,
-  snapshots;
-- every engine log code.
+- 7 CLEARs, band changes (applied, ignored, the 0xFFFFF000 top edge, and past 2^32-1), halts with
+  any nonzero byte, halts for symbol ≥ NSYM, unknown CTRL types with a symbol, snapshots;
+- all 16 sessions on random fixed lanes, CTRL from random lanes, and cancels from another session
+  of the same user (`C 'U'` goes to the sender).
 
-Mutation checks:
-- level qty not written back on a partial fill: fails at input 35 (against ref_lite);
-- one symbol's CLEAR `Q` dropped: fails at input 25000 (against the golden model).
+A mutation check (level qty not written back on a partial fill) fails at input 35.
 
 csynth estimate:
-- 16 URAM (25 %), 42 BRAM36 (4 %), 14.5k LUT (6 %), 20.9k FF (4 %), 0 DSP.
-- The estimated slack is thin: +0.06 ns at 6.4 ns. The real number comes from Vivado
-  place-and-route in the integrated design; the RTL integration is where to watch it.
+- 16 URAM (25 %), 42 BRAM36 (4 %), 14.8k LUT (6 %), 20.1k FF (4 %), 0 DSP.
+- The estimated slack of +0.13 ns is thin. The real number comes from Vivado place-and-route in the
+  integrated design.
 - The match loop runs at II = 8 per fill; the note estimated 4. That is fine: the back end needs
   about 12 beats per fill.
 
@@ -269,5 +267,6 @@ Co-sim needs `ap_ctrl_hs`: Vitis rejects co-sim of an `ap_ctrl_none` design that
 port. `hls_config_cosim.cfg` sets `-DME_CTRL_HS` and builds into `work_cosim/`. The IP itself
 (`hls_config.cfg`) is `ap_ctrl_none`.
 
-Run: `./run.sh csim|csynth|cosim|package|all`, with `ME_N`, `ME_SEED` and `ME_GENWRAP` for the TB and
+Run: `./run.sh csim|csynth|cosim|package|all|regress`, with `ME_N`, `ME_SEED` and `ME_GENWRAP` for
+the TB and
 `NODE=0|1` for pinning.
