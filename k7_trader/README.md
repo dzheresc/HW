@@ -11,8 +11,9 @@ Status: phase 4, the RTL shell. The strategy core is still a stub (`rtl/tr_strat
 
 Built on `k7_link`, VERSION 0x00110000 (ID "K7PC"): PCIe Gen2 x4 (10ee:7022), BAR0 flash
 programmer and REBOOT, JTAG-to-AXI, both 10GBASE-R cages, and the k7_link BAR0 map, all
-unchanged. Port B is the k7_link responder (10.10.0.1). Port A (10.20.0.1, 02:4B:37:00:00:6E,
-KU5P lane 1) carries the trader:
+unchanged. Port B is the k7_link responder (10.10.0.1). Port A (10.20.0.1, KU5P lane 1) carries the trader
+and keeps k7_link's SFP A MAC, 02:4B:37:00:00:6E: the exchange's reset MD destination for
+lane 1 depends on it.
 
 ```
 SFP A RX -> MAC (no frame FIFO) -> async FIFO (rx -> tx clock) -+-> tr_rx -> buffer -> core boundary -> strategy core
@@ -66,6 +67,7 @@ HLS core with `ap_ctrl_none` and `hls::stream`s fits this directly.
 | in | 256 + 128 + 16 | `msg` (byte i = bits 8i+7..8i); `tag = {rx_ts_cycles[63:0], peer_ip[31:0], peer_port[15:0], dgram_id[15:0]}`; `flags`: [0] MD (else OE response), [1] first message of its datagram, [2] last, [3] seq gap before this datagram, [4] epoch change, [5] snapshot, [15:8] epoch. [3]/[4] are only set on the first message. |
 | orders out | 256 + 32 + 1 | `'O'` message (the core sets side, tif, symbol, user, token, price, qty); `aux` = `rx_ts_cycles[31:0]` of the `'Q'` that caused it; `auxv` = aux is meaningful (0 for an order fired by a parameter write) |
 | log out | 512 | log record without ts, component and log seq (the shell fills those in when it queues the record) |
+| eval | 1 + 4 | `ev_v` pulse per evaluation with `ev_code` = its decision code; the shell counts them for the stats record |
 | params | levels | per symbol `fv`, `edge`, `clip` (0 = disabled), `max_pos`, `enable`; `kill`, `user`, `rate` (orders per fixed 1 ms window, 0 blocks all), `ack_timeout_us`; `p_wr` pulses after every parameter write, and `p_wr_sym` gives the symbol (4 = global) |
 
 The shell's kill switch is a hard gate after the core: with `KILL` = 1, orders are dropped,
@@ -87,7 +89,7 @@ header record (0x05 code 2).
 
 | kind | code | from | event | words |
 |---|---|---|---|---|
-| 0x10 | 1 fired, 2 edge not met, 3 position limit, 4 rate limit, 5 order outstanding, 6 kill switch, 7 disabled, 8 top unknown | core | evaluation of one symbol (every `'Q'`, every parameter write) | `peer_ip` = symbol, `aux` = qty, `msg` = the order (fired) or the `'Q'` |
+| 0x10 | 1 fired, 2 edge not met, 3 position limit, 4 rate limit, 5 order outstanding, 6 kill switch, 7 disabled, 8 top unknown | core | evaluation of one symbol (every `'Q'`, every parameter write); logged only when it fires or the reason differs from the last one logged for that symbol | `peer_ip` = symbol, `aux` = qty, `msg` = the order (fired) or the `'Q'` |
 | 0x20 | 0x0100 | shell | register write to 0xE00..0xFFC (always logged, whatever LOG_CTRL says; logged after it takes effect) | `peer_ip` = BAR0 offset, `aux` = value |
 | 0x20 | 0x0101 | shell | MD epoch change | `peer_ip` = old epoch, `aux` = new, `msg[0..15]` = header |
 | 0x20 | 3 | core | position change (OE `'E'`) | `peer_ip` = symbol, `aux` = new position, `msg` = the `'E'` |
@@ -95,14 +97,16 @@ header record (0x05 code 2).
 | 0x30 | 8 | shell | MD seq gap | `peer_ip` = expected seq, `aux` = received |
 | 0x30 | 9 | shell | order dropped by the kill gate | `aux` = `aux` of the order, `msg` = the order |
 | 0x40 | 1 | shell | stats every 100 ms | `peer_ip` = fills, `aux` = rejects, `msg` words 0..7 = MD datagrams, MD messages, OE datagrams, OE messages, orders, RX drops, seq gaps, log drops |
+| 0x40 | 2 | shell | right after code 1 | `msg` words 0..7 = evaluations per decision code 1..8 (all of them, logged or not) |
 
 ## BAR0 registers (authoritative map, 0xE00..0xFFC)
 
 The rest of BAR0 is k7_link's map (0x000..0x0FC spi_regs, 0x400/0x800 buffers, port A 0x200,
 port B 0x240). Reads are answered by the shell's own registers, so a hung core never stalls a
 PIO read. Counters are snapshots taken every 26 µs. Every write in this range is logged as
-kind 0x20 code 0x0100 (writes to the k7_link registers below 0xE00, e.g. flash and REBOOT, are
-not). LOG_DATA takes 32-bit reads only.
+kind 0x20 code 0x0100, but only for RW / W registers: writes to RO or reserved offsets are
+ignored and not logged, nor are writes to the k7_link registers below 0xE00 (flash, REBOOT).
+LOG_DATA takes 32-bit reads only.
 
 | offset | name | access | |
 |---|---|---|---|

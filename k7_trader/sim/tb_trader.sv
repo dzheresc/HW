@@ -379,6 +379,7 @@ module tb_trader;
             // register writes are logged even with every kind disabled
             wr(12'hE0C, 32'h0000_0000);
             wr(12'hE3C, 500);
+            wr(12'hE28, 1);  wr(12'hEC0, 1);       // RO: ignored, not logged
             #2000;
             rd(12'hE3C, v);  if (v != 500) fail("ACK_TIMEOUT readback");
             logq = {};  drain_log();

@@ -6,7 +6,9 @@
 //               before this datagram [4] epoch change [5] snapshot [15:8] epoch
 //               ([3]/[4] are only set on the first message)
 //   out  orders o_msg[255:0] + o_aux[31:0] (rx_ts[31:0] of the causing 'Q') + o_auxv, valid/ready
-//   out  log records l_rec[511:0] (ts, component and log seq are filled in by the shell), valid/ready
+//   out  log records l_rec[511:0] (ts, component and log seq are filled in by the shell), valid/ready;
+//        a 0x10 decision is logged only when it fires or its reason changed for that symbol
+//   out  ev_v / ev_code: one pulse per evaluation with its decision code, counted by the shell
 //   params (levels, tx_clk): per symbol fv, edge, clip (0 = disabled), max_pos, enable; kill, user,
 //        rate, ack_timeout_us;
 //        p_wr pulses after any parameter write, p_wr_sym = its symbol (4 = global)
@@ -30,6 +32,8 @@ module tr_strat_stub (
     output reg          l_valid = 1'b0,
     input  wire         l_ready,
     output reg  [511:0] l_rec,
+    output reg          ev_v = 1'b0,         // one pulse per evaluation
+    output reg  [3:0]   ev_code = 4'd0,      //   its decision code (1..8)
     input  wire [127:0] p_fv, p_edge, p_clip, p_maxpos,   // symbol s at [32s +: 32]
     input  wire [3:0]   p_en,
     input  wire         p_kill,
@@ -108,7 +112,10 @@ module tr_strat_stub (
     end
     wire [255:0] order = {96'd0, qty, px, token, p_user, 14'd0, s, 8'd0, 8'd1, side, "O"};
 
+    reg [3:0] last_code [0:3];
+    initial for (i = 0; i < 4; i = i + 1) last_code[i] = 4'd0;
     always @(posedge clk) begin
+        ev_v <= 1'b0;
         if (p_wr && p_wr_sym < 3'd4) pw_pend[p_wr_sym[1:0]] <= 1'b1;
         if (o_valid & o_ready) o_valid <= 1'b0;
         if (l_valid & l_ready) l_valid <= 1'b0;
@@ -138,7 +145,11 @@ module tr_strat_stub (
                                   (m[15:8] == "B") ? pos[s] + m[159:128] : pos[s] - m[159:128], m);
                     st <= ST_OUT;
                 end else if (from_pw | is_q) begin
-                    l_valid <= 1'b1;
+                    // a decision is logged when it fires or its reason differs from the last
+                    // one logged for this symbol; every evaluation is counted (ev_v / ev_code)
+                    ev_v <= 1'b1;  ev_code <= code[3:0];
+                    l_valid <= (code == D_FIRED) || (code[3:0] != last_code[s]);
+                    last_code[s] <= code[3:0];
                     l_rec <= lrec(64'd0, K_DECISION, code, from_pw ? 16'd0 : tg[15:0], {30'd0, s}, 16'd0,
                                   qty, code == D_FIRED ? order : m);
                     if (code == D_FIRED) begin

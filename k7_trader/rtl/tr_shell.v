@@ -138,11 +138,15 @@ module tr_shell #(
     // ---------------- strategy core (stub; the HLS core goes here) ----------------
     wire         o_valid, o_ready, o_auxv;  wire [255:0] o_msg;  wire [31:0] o_aux;
     wire         l_valid;  wire [511:0] l_rec;
+    wire         ev_v;  wire [3:0] ev_code;
+    reg  [255:0] n_dec = 256'd0;          // evaluations per decision code 1..8 (word code-1)
+    always @(posedge clk) if (ev_v && ev_code != 4'd0 && ev_code <= 4'd8)
+        n_dec[32*(ev_code-1) +: 32] <= n_dec[32*(ev_code-1) +: 32] + 1'b1;
     tr_strat_stub u_core (
         .clk(clk), .rst(rst),
         .s_valid(c_valid), .s_ready(c_ready), .s_msg(e_data[255:0]), .s_tag(b_tag), .s_flags(c_flags),
         .o_valid(o_valid), .o_ready(o_ready), .o_msg(o_msg), .o_aux(o_aux), .o_auxv(o_auxv),
-        .l_valid(l_valid), .l_ready(lp_room[2]), .l_rec(l_rec),
+        .l_valid(l_valid), .l_ready(lp_room[2]), .l_rec(l_rec), .ev_v(ev_v), .ev_code(ev_code),
         .p_fv(p_fv), .p_edge(p_edge), .p_clip(p_clip), .p_maxpos(p_maxpos), .p_en(p_en),
         .p_kill(p_kill), .p_user(p_user), .p_rate(p_rate), .p_ack_to(p_ack_to), .p_wr(p_wr), .p_wr_sym(p_wr_sym)
     );
@@ -167,7 +171,12 @@ module tr_shell #(
         .mn(t_mn), .mx(t_mx), .cnt(t_cnt), .sum(t_sum), .uclk(uclk), .raddr(addr[7:2]), .hist_q(hist_q));
 
     // ---------------- PCIe writes: uclk -> clk ----------------
-    wire        u_wr = req & we & (addr[11:9] == 3'b111);
+    // writes to RW / WO registers in 0xE00..0xFFC; others are ignored and not logged
+    wire [6:0]  wix = addr[8:2];
+    wire [6:0]  wpo = wix - 7'h10;
+    wire        w_ok = (wix >= 7'h03 && wix <= 7'h09) || wix == 7'h0E || wix == 7'h0F ||
+                       (wix >= 7'h10 && wix < 7'h30 && wpo[2:0] <= 3'd4);
+    wire        u_wr = req & we & (addr[11:9] == 3'b111) & w_ok;
     wire        w_v;  wire [38:0] w_d;  wire w_pop;
     axis_async_fifo #(.DEPTH(16), .DATA_WIDTH(39), .KEEP_ENABLE(0), .LAST_ENABLE(0), .USER_ENABLE(0),
         .FRAME_FIFO(0)) u_wcdc (
@@ -190,7 +199,7 @@ module tr_shell #(
     reg [31:0] n_kill = 0, n_orders = 0, n_md = 0, n_mdmsg = 0, n_oe = 0, n_oemsg = 0, n_drop = 0,
                n_gap = 0, n_epoch = 0;
     reg [31:0] st_cnt = 0;
-    reg        st_pend = 1'b0;
+    reg        st_pend = 1'b0, st_pend2 = 1'b0;
     reg        m_push = 1'b0;
     reg [512:0] m_rec = 513'd0;
     assign     w_pop = w_v & lp_room[5] & ~kill_drop & ~clr_busy;
@@ -239,8 +248,12 @@ module tr_shell #(
                     default: ;
                 endcase
             end
+        end else if (st_pend2 & ~st_pend & lp_room[5]) begin
+            st_pend2 <= 1'b0;
+            m_push <= 1'b1;
+            m_rec <= {1'b0, lrec(64'd0, K_STATS, 16'd2, 16'd0, 32'd0, 16'd0, 32'd0, n_dec)};
         end else if (st_pend & lp_room[5]) begin
-            st_pend <= 1'b0;
+            st_pend <= 1'b0;  st_pend2 <= 1'b1;
             m_push <= 1'b1;
             m_rec <= {1'b0, lrec(64'd0, K_STATS, 16'd1, 16'd0, n_fills, 16'd0, n_rejects,
                 {log_drops, n_drop, n_gap, n_orders, n_oemsg, n_oe, n_mdmsg, n_md})};
