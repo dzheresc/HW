@@ -16,11 +16,13 @@
 // The WBSTAR values are written as given (byte address, RS bits 0, as Vivado writes
 // BITSTREAM.CONFIG.NEXT_CONFIG_ADDR).
 //
-// REBOOT never depends on the BOOTSTS read: from S_IDLE (and while a read only waits for AVAIL)
-// a request goes straight to the IPROG sequence. A request that arrives during a read aborts it:
-// CSIB high, then RDWRB low (RDWRB only changes with CSIB high), then DESYNC + 2 NOOPs, then the
-// same IPROG sequence. Every read state is bounded: the AVAIL wait times out after AV_TIMEOUT
-// cycles, the others are fixed-length.
+// REBOOT never depends on the BOOTSTS read: from S_IDLE (and while a read only waits for AVAIL,
+// or before its first word) a request goes straight to the IPROG sequence. A request that arrives
+// while the read's sync words are going out, before the read command (2802C001) is sent, aborts the
+// read with DESYNC + 2 NOOPs, then the IPROG sequence. Once the read command is out, the read is
+// finished (bounded: under 1 us) and the IPROG sequence follows: aborting a pending readback is not
+// a documented UG570 sequence (PR #35 review). Every read state is bounded: the AVAIL wait times out
+// after AV_TIMEOUT cycles, the others are fixed-length.
 //
 // BOOTSTS read (USP, on demand: `rd_go` pulse in the clk domain, e.g. a BAR0 read of BOOTSTS;
 // ignored while a read or a reboot is running):
@@ -85,7 +87,7 @@ module fpga_reboot #(
 
   // ---------------- sequencer (icap_clk) ----------------
   localparam S_IDLE = 4'd0, S_WAIT = 4'd1, S_RDCMD = 4'd2, S_RDSW = 4'd3, S_RD = 4'd4, S_RDEND = 4'd5,
-             S_PROG = 4'd6, S_DONE = 4'd7, S_ABRT = 4'd8;
+             S_PROG = 4'd6, S_DONE = 4'd7;
   reg [3:0]  st = S_IDLE;
   reg [7:0]  n = 8'd0;
   reg [12:0] tmo = 13'd0;
@@ -141,7 +143,11 @@ module fpga_reboot #(
         end else tmo <= tmo + 1'b1;
       end
       S_RDCMD: begin                         // 10 command words with CSIB low, then CSIB high
-        if (rq) begin
+        // word n is loaded now and sent next cycle: until word 7 (the read command) is loaded, a
+        // reboot may still abort (nothing sent yet: straight to IPROG; else DESYNC first)
+        if (rq && n == 8'd0) begin
+          st <= S_PROG;  n <= 8'd0;
+        end else if (rq && n <= 8'd7) begin
           abort <= 1'b1;  st <= S_RDEND;  n <= 8'd10;   // RDWRB is low: DESYNC right away
         end else begin
           csib <= (n == 8'd10);
@@ -150,14 +156,11 @@ module fpga_reboot #(
           if (n == 8'd10) begin st <= S_RDSW; n <= 8'd0; end
         end
       end
-      S_RDSW: begin                          // CSIB is high: switch to read
-        if (rq) begin abort <= 1'b1; st <= S_RDEND; n <= 8'd10; end
-        else begin rdwrb <= 1'b1; st <= S_RD; end
+      S_RDSW: begin                          // CSIB is high: switch to read (a reboot waits)
+        rdwrb <= 1'b1; st <= S_RD;
       end
-      S_RD: begin
-        if (rq) begin
-          csib <= 1'b1;  abort <= 1'b1;  st <= S_ABRT;    // CSIB high first, then RDWRB low
-        end else begin
+      S_RD: begin                            // the read command is out: finish (a reboot waits)
+        begin
           csib <= (n >= RD_CYC);
           if (!csib && rdwrb && icap_o != 32'd0) begin
             if (bs_cnt == 8'd0) begin bs <= bswap(icap_o); bs_first <= n; end
@@ -167,7 +170,6 @@ module fpga_reboot #(
           if (n == RD_CYC + 1) begin st <= S_RDEND; n <= 8'd10; end
         end
       end
-      S_ABRT: begin st <= S_RDEND; n <= 8'd10; end      // CSIB is high now
       S_RDEND: begin                         // RDWRB low (with CSIB high), then DESYNC + 2 NOOPs
         if (rdwrb) begin csib <= 1'b1; rdwrb <= 1'b0; end
         else begin

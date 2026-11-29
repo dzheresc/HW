@@ -174,8 +174,10 @@ starts a new ICAP read, on demand), 0x034 BOOTINFO ([31] a read completed, [30] 
 timeout, [28] aborted by a reboot, [27:16] completed reads, [15:8] nonzero words, [7:0] read cycle), 0x038
 MBADDR (the update-slot address the design uses). `fpgaflash ... bootsts` triggers a read and prints them.
 REBOOT never depends on that read (PR #35 review): there is no start-up ICAP read, a reboot from idle goes
-straight to the v3 IPROG sequence, a reboot during a read aborts it (CSIB high, RDWRB low, DESYNC) and then
-sends the same sequence, and every read state is bounded (AVAIL wait: timeout).
+straight to the v3 IPROG sequence; a reboot while a read's sync words go out (before its read command)
+aborts it with DESYNC and then sends the same sequence; once the read command is out, the bounded read
+(< 1 us) completes first and the v3 sequence follows (aborting a pending readback is not a documented UG570
+sequence); every read state is bounded (AVAIL wait: timeout).
 
 **Bitstream settings** (`build.tcl mb=golden|update`, output in `build_golden/` / `build_update/`):
 both COMPRESS, SPIx4, 51 MHz, CONFIGFALLBACK ENABLE; the update also TIMER_CFG 0x30000 (watchdog for its
@@ -191,10 +193,11 @@ own load). What Vivado 2024.2 writes for xcku5p was checked by decoding bitstrea
 **Offline checks (S0)**: `sim/run_mb_sim.sh` (Docker, see its header) runs tb_regs (register decode at
 DATA_W 64/128/256), tb_reboot (BOOTSTS read + DESYNC + IPROG word sequences for BOOT/UPDT/GOLD, the UPDT
 ICAP word asserted as the computed bit swap of MB_UPDATE_ADDR; BOOT with AVAIL stuck low and no read gives
-exactly the v3 sequence; a read with AVAIL stuck low times out; a reboot during the read window and during
-the read command aborts it (DESYNC) and then sends the v3 sequence; RDWRB only switched with CSIB high) and
+exactly the v3 sequence; a read with AVAIL stuck low times out; a reboot in the read window or right after
+the read command completes the read, then sends the v3 sequence; a reboot before the read command aborts it
+(DESYNC, no read command sent) and then sends the v3 sequence; RDWRB only switched with CSIB high) and
 tb_icap_unisim (on Xilinx's ICAPE3/SIM_CONFIGE3 model: an on-demand register read returns the model's
-IDCODE, and UPDT writes WBSTAR 00680000 into the model). The model leaves BOOTSTS at 0. The read sends the
+IDCODE, and an UPDT reboot issued during a read ends with WBSTAR 00680000 and an IPROG in the model). The model leaves BOOTSTS at 0. The read sends the
 bus width words 000000BB/11220044 before sync: the model ignores ICAP traffic without them.
 `tools/mbparse.py IMAGE --check golden|update` decodes an image and fails a golden that IPROGs (or jumps
 anywhere but the update slot) and an update image that jumps on. `fpgaflash -b ku5p --dry-run ...` prints
