@@ -13,7 +13,9 @@ On the build VM, in `hw-cxx:1` (node 0), from this folder:
 
     docker run --rm --cpuset-cpus=0-13 --cpuset-mems=0 -u $(id -u):$(id -g) -v $PWD/..:/w -w /w/host hw-cxx:1 make
 
-This produces `build/trlog`, a static binary; copy it to oldgamer. Don't build on the lab hosts.
+This produces `build/trlog`, a static binary. Don't build on the lab hosts.
+
+Deploy to oldgamer with `./deploy.sh` (`-n` first to see what it would do). It copies this folder's built tools to `~/hwtools/bin` there with scp: each file goes to a temporary name, its sha256 is compared on the target, and only then is it renamed into place, so a running copy keeps its old file. Nothing is built on the target. `./test_deploy.sh` tests it in `--local` mode.
 
 ## Run (oldgamer, root, no driver bound)
 
