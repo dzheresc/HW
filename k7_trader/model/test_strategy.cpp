@@ -509,7 +509,63 @@ static void test_edge_wrap() {
   CHECK_EQ(h.st.edge_buy(0), int64_t(one));
 }
 
+// R3's integration case: a gap datagram whose 'Q' is for symbol 1, then a parameter write for symbol 0. Symbol 0's
+// top was made unknown by the gap and nothing refreshed it: its evaluation is "top unknown" and must not fire on the
+// pre-gap top. The global-write variant evaluates every symbol: 1 against its fresh top, 0/2/3 unknown.
+static void test_gap_then_param() {
+  g_test = "gap+param";
+  for (int global = 0; global < 2; global++) {
+    H h;
+    for (uint16_t s = 0; s < 2; s++) h.setup(s, 1000, 0, 5, 100);
+    h.P(kPRate, 0, 100);
+    h.Q(0, 900, 5, 1100, 5);                                // symbol 0: known, no edge
+    h.Q(1, 900, 5, 1100, 5);
+    MdFlags g; g.gap = true;
+    h.Q(1, 900, 5, 1100, 5, g);                             // the gapped datagram carries symbol 1's 'Q'
+    CHECK(!h.st.top_known(0) && h.st.top_known(1));
+    if (!global) {
+      h.P(kPFv, 0, 2000);                                   // symbol 0 now "has edge" against its pre-gap top
+      CHECK(h.out.orders.empty());
+      CHECK_EQ(h.last_dec(), kDecTopUnknown);
+      CHECK_EQ(h.out.log.back().peer_port & 0xFF, 0);
+    } else {
+      h.P(kPFv, 0, 2000);                                   // set while unknown (no fire), then a global write
+      h.P(kPFv, 1, 2000);                                   // symbol 1 known: this fires (fresh top)
+      CHECK_EQ(h.out.orders.size(), 1u);
+      h.C(1, 5);
+      h.tick();
+      h.P(kPRate, 0, 50);                                   // global: 0 unknown, 1 fires again, 2/3 unknown
+      auto v = h.dec();
+      CHECK(v == (std::vector<int>{kDecTopUnknown, kDecFired, kDecTopUnknown, kDecTopUnknown}));
+      CHECK_EQ(h.out.orders.size(), 1u);
+      CHECK_EQ(h.out.orders[0].enter.symbol, 1);
+    }
+  }
+}
+
+// The contract tag: rx_ts is tag[127:64]; an order's aux is its low 32 bits; peer/dgram decode from tag[63:0].
+static void test_contract_tag() {
+  g_test = "contract tag";
+  const Tag128 t = Tag128::make(0xA1B2C3D4E5F60718ull, 0x0A140002, 9100, 0xBEEF);
+  CHECK_EQ(t.rx_ts(), 0xA1B2C3D4E5F60718ull);
+  CHECK_EQ(t.peer_ip(), 0x0A140002u); CHECK_EQ(t.peer_port(), 9100); CHECK_EQ(t.dgram_id(), 0xBEEF);
+  CHECK_EQ(t.hi, 0xA1B2C3D4E5F60718ull);                    // rx_ts in the top 64 bits
+  CHECK_EQ(t.lo, 0x0A140002238CBEEFull);
+  H h;
+  h.setup(2, 1000, 0, 5, 100);
+  tp::Msg q{};
+  q.md_top.type = 'Q'; q.md_top.symbol = 2; q.md_top.flags = 3;
+  q.md_top.bid_px = 900; q.md_top.bid_qty = 5; q.md_top.ask_px = 990; q.md_top.ask_qty = 5;
+  h.st.on_word_tag(q, t, kInMd | kInFirst | kInLast, h.now, h.out);
+  CHECK_EQ(h.out.orders.size(), 1u);
+  CHECK_EQ(h.out.aux.size(), 1u);
+  CHECK_EQ(h.out.aux[0], uint32_t(t.rx_ts()));             // aux == rx_ts[31:0] of the triggering input
+  CHECK_EQ(h.out.aux[0], 0xE5F60718u);
+}
+
 int main() {
+  test_gap_then_param();
+  test_contract_tag();
   test_edge_wrap();
   test_dedup();
   test_timeout_and_late();

@@ -28,6 +28,20 @@ enum : uint8_t {
 // [2] last, [3] seq gap before this datagram, [4] epoch change, [5] snapshot, [15:8] epoch.
 enum : uint16_t { kInMd = 1, kInFirst = 2, kInLast = 4, kInGap = 8, kInEpoch = 16, kInSnapshot = 32 };
 
+// Input tag, the shell contract (k7_trader/README.md "Strategy core interface"): tag[127:0] =
+// {rx_ts_cycles[63:0], peer_ip[31:0], peer_port[15:0], dgram_id[15:0]}, MSB first, so rx_ts is tag[127:64].
+// hi = tag[127:64], lo = tag[63:0]. Adapters should decode the raw tag with this, not with their own offsets.
+struct Tag128 {
+  uint64_t hi = 0, lo = 0;
+  uint64_t rx_ts() const { return hi; }
+  uint32_t peer_ip() const { return uint32_t(lo >> 32); }
+  uint16_t peer_port() const { return uint16_t(lo >> 16); }
+  uint16_t dgram_id() const { return uint16_t(lo); }
+  static Tag128 make(uint64_t rx_ts, uint32_t ip, uint16_t port, uint16_t dgram) {
+    return {rx_ts, uint64_t(ip) << 32 | uint64_t(port) << 16 | dgram};
+  }
+};
+
 struct MdFlags {
   bool gap = false;           // MD seq gap before this datagram: every top is unknown
   bool epoch_change = false;  // new exchange epoch: every top is unknown
@@ -90,6 +104,10 @@ class Strategy {
   void on_word(const tp::Msg& m, uint16_t flags, uint64_t now, Output& out, uint64_t rx_ts = ~0ull) {
     if (flags & kInMd) on_md(m, {(flags & kInGap) != 0, (flags & kInEpoch) != 0, (flags & kInSnapshot) != 0}, now, out, rx_ts);
     else on_oe(m, now, out);
+  }
+  // The core's input word as the shell delivers it: msg, the 128-bit contract tag, the 16-bit flags.
+  void on_word_tag(const tp::Msg& m, const Tag128& tag, uint16_t flags, uint64_t now, Output& out) {
+    on_word(m, flags, now, out, tag.rx_ts());
   }
   void on_param(uint8_t id, uint16_t sym, uint32_t value, uint64_t now, Output& out);
 

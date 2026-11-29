@@ -11,6 +11,8 @@
 //    fires or the reason changed for that symbol (dedup)
 //  - position and realised edge equal the shadow's, computed from every fill it generated (matched or not)
 //  - order timeouts (ack_timeout_us, incl. 0 = never) and late responses: answers can be slow or lost
+//  - R3's case, generated on purpose: a gap datagram with a 'Q' for one symbol, then a param write for another
+//    (or a global write) with an fv that has edge against the stale pre-gap top: it must log "top unknown"
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -267,6 +269,29 @@ struct Fuzz {
     apply_param(id, s, v);
   }
 
+  // A gap makes every top unknown; the gapped datagram refreshes only symbol a. A parameter write for b (with an fv
+  // that has edge against b's stale pre-gap top, so a wrong implementation would fire) must log "top unknown" for b.
+  // 30% of the time it is a global write instead (all symbols evaluated, only a's top is known).
+  uint64_t n_gap_param = 0;
+  void gap_param() {
+    const int a = int(r(NS)), b = (a + 1 + int(r(NS - 1))) % NS;
+    sh.timeouts(now);
+    for (bool& kn : sh.known) kn = false;
+    n_gap++;
+    tp::Msg q = make_q(a);
+    sh.top[a] = q.md_top;
+    sh.known[a] = true;
+    MdFlags f;
+    f.gap = true;
+    st.on_md(q, f, now, out);
+    if (!check_call({a})) return;
+    n_gap_param++;
+    const tp::MdTop& old = sh.top[b];  // b's top from before the gap
+    const uint32_t v = (old.flags & 2) ? old.ask_px + 5 : (old.flags & 1) ? old.bid_px - 5 : mid[b];
+    if (chance(300)) apply_param(kPRate, 0, sh.rate ? sh.rate : 2);
+    else apply_param(kPFv, uint16_t(b), v);
+  }
+
   void apply_param(uint8_t id, uint16_t s, uint32_t v) {
     // shadow
     const bool per = id >= kPFv && id <= kPEnable, glob = id == kPKill || id == kPUser || id == kPRate || id == kPAckTimeout;
@@ -311,11 +336,15 @@ struct Fuzz {
       if (failed) break;
       uint64_t k = r(1000);
       if (k < 20) { param(); continue; }
+      if (k < 25) {  // R3's case: a gap datagram with a 'Q' for symbol a, then a param write for another symbol b
+        gap_param();
+        continue;
+      }
       bool reenabled = false;  // the operator re-enables a timed-out symbol soon (keeps "disabled" from dominating)
       for (uint16_t s = 0; s < NS && !reenabled; s++)
         if (sh.tdis[s] && chance(20)) { apply_param(kPEnable, s, 1); reenabled = true; }
       if (reenabled) continue;
-      if (k < 23) {  // an unmatched response: an 'E' (moves the position) or another type
+      if (k < 28) {  // an unmatched response: an 'E' (moves the position) or another type
         tp::Msg m{};
         m.executed.type = chance(700) ? 'E' : "ACJ"[r(3)];
         m.executed.symbol = uint16_t(r(NS + 1));
@@ -373,10 +402,11 @@ int main(int argc, char** argv) {
   std::string d;
   for (auto& kv : f.by_code) d += std::string(names[kv.first]) + "=" + std::to_string(kv.second) + " ";
   std::printf("%s seed %llu shrink %d: %llu events; orders %llu, fills %llu, rejects %llu, gaps %llu, epochs %llu, "
-              "param writes %llu, timeouts %llu, late qty %llu, max |pos| %llu; decisions %s\n",
+              "param writes %llu, gap+param %llu, timeouts %llu, late qty %llu, max |pos| %llu; decisions %s\n",
               ok ? "PASS" : "FAIL", (unsigned long long)seed, shrink, (unsigned long long)(ok ? n : f.step),
               (unsigned long long)f.n_fired, (unsigned long long)f.n_fill, (unsigned long long)f.n_j,
               (unsigned long long)f.n_gap, (unsigned long long)f.n_epoch, (unsigned long long)f.n_par,
+              (unsigned long long)f.n_gap_param,
               (unsigned long long)f.sh.n_timeout, (unsigned long long)f.sh.late_qty, (unsigned long long)f.max_abs_pos, d.c_str());
   return ok ? 0 : 1;
 }

@@ -47,7 +47,10 @@ interface and exact rules", decided 2026-11-29. In short:
   for that symbol. Every evaluation is counted in `stats().decisions[code]`. `log_opts.all_decisions`
   writes every record, as a test aid.
 
-`on_word(msg, flags16, now, out, rx_ts)` takes the core's 16-bit input flags directly. `out.aux[i]` is the
+`on_word(msg, flags16, now, out, rx_ts)` takes the core's 16-bit input flags directly.
+`on_word_tag(msg, tag, flags16, now, out)` takes the shell's raw 128-bit tag as a `tr::Tag128`, which holds
+the contract layout: {rx_ts[63:0], peer_ip, peer_port, dgram_id}, MSB first, so `rx_ts` is tag[127:64].
+Adapters should decode the tag with it rather than their own offsets. `out.aux[i]` is the
 t2t start of order i (low 32 bits of `rx_ts`, or 0 for a parameter-triggered order).
 
 ## Log codes (core range 1..0xFF; 0x0100+ belong to the shell)
