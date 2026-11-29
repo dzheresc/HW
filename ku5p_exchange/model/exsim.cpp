@@ -339,12 +339,16 @@ struct ExSim {
     fd = socket(AF_INET, SOCK_DGRAM, 0);
     md_fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0 || md_fd < 0) { std::perror("socket"); return 1; }
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    // No SO_REUSEADDR: a second exsim on the same port must fail here instead of silently sharing the
+    // datagrams with the first one (same rule as oec).
     int big = 4 << 20;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
     sockaddr_in a = sa(bind_ip, port);
-    if (bind(fd, (sockaddr*)&a, sizeof a) < 0) { std::perror("bind"); return 1; }
+    if (bind(fd, (sockaddr*)&a, sizeof a) < 0) {
+      std::fprintf(stderr, "exsim: cannot bind OE %s:%u: %s%s\n", ip_str(bind_ip).c_str(), port, std::strerror(errno),
+                   errno == EADDRINUSE ? " (another exsim running?)" : "");
+      return 1;
+    }
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
