@@ -58,6 +58,13 @@ Result 2026-11-29 (2024.2): PASS, 0 failures, 38.9 us simulated, 32 s wall inclu
 The 4 memtest modes, 3 DMA passes in each direction of 8 KB (16-96 MRd, up to 256-byte MWr), and the
 bad-argument error code are all checked.
 
+`sim/mig/run_mig_sim.sh [numa node] [DDR_PERIOD_PS]` runs `ddr_memtest` on the real MIG RTL and the Micron
+DDR4 model from the MIG example design. Run it natively on the build VM. Vivado (numactl-pinned) creates
+`ddr4_0` (same settings as `gen_ip.tcl`), opens its example project in `sim/mig/work/` (gitignored), swaps in
+`sim/mig/example_tb.sv` and writes the xsim scripts. xsim then runs in Docker pinned to the same node. Prints PASS or FAIL.
+Result 2026-11-29 (2024.2, 833 ps): PASS, calibration done, memtest modes 0-2 with 0 errors, 16 us
+simulated, 160 s wall (about 110 s of it is IP and example-project generation).
+
 ## Status (2026-11-21)
 - Latest build, in 2024.2 with the die temperature register (0xC74): timing met, WNS +0.221 ns,
   WHS +0.010 ns. No hardware result for the 2024.2 build is recorded here.
@@ -67,7 +74,7 @@ bad-argument error code are all checked.
   debugged; counters were added at 0xC60..0xC70 (`ku5pddr regs` dumps them).
 - Debug aids: `build.tcl -tclargs debug` (with `gen_ip.tcl ... debug`) and `mig_report.tcl`;
   `build.tcl -tclargs ila` and `ila_capture.tcl`. `sim/mig` runs the memory test on the real MIG RTL
-  (needs the MIG example project; its path is hard-coded in `run_mig_sim.tcl`).
+  (see Simulation).
 
 ## Load and run
 Normal path (no JTAG): write the image with the ku5p_pcie tool, then reload the FPGA from flash with

@@ -26,7 +26,7 @@ module example_tb #(
   assign app_wdf_mask = 0;
   assign compare_error = 1'b0;
   assign wr_rd_complete = 1'b0;
-  integer i;
+  integer i, fails = 0;
   initial begin
     wait (init_calib_complete === 1'b1);
     $display("%t MT: calibration done", $time);
@@ -37,8 +37,10 @@ module example_tb #(
       @(posedge clk); wait (!busy);
       $display("%t MT mode %0d: errs %0d wcyc %0d rcyc %0d first err addr %h exp %h got %h",
                $time, i, errs, wcyc, rcyc, eaddr, eexp, egot);
+      if (errs != 0 || wcyc == 0 || rcyc == 0) fails = fails + 1;
     end
     $display("MT DONE");
+    $display("%s (%0d failing modes)", fails ? "TEST FAILED" : "TEST PASSED", fails);
     $finish;
   end
   // log the first few read words
