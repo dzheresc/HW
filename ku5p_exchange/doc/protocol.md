@@ -1,4 +1,4 @@
-# Trading sim protocol (v1, rev 2)
+# Trading sim protocol (version 2, spec rev 3)
 
 Canonical spec for `ku5p_exchange`, `k7_trader` and `order_client`. The C++ definitions are in
 `ku5p_exchange/include/trading_proto.h`. `k7_trader/include/` and `order_client/include/` hold
@@ -41,7 +41,7 @@ every copy). ARP/ping/UDP-echo port 7 keep working on all ports as in ku5p_10g /
 |---|---|---|---|
 | 0 | 2 | magic | `0x454F` "OE" for order entry (both directions), `0x444D` "MD" for market data |
 | 2 | 1 | count | number of 32-byte messages that follow, 0..40 |
-| 3 | 1 | version | 1 |
+| 3 | 1 | version | 2 (rev 1 drafts used 1; a peer with another version is dropped by validation) |
 | 4 | 4 | seq | see below |
 | 8 | 1 | epoch | exchange epoch: 1 after reset, +1 (wrapping 255 → 1) at every `CLEAR`; 0 in client→exchange datagrams |
 | 9 | 1 | flags | bit 0 `SNAPSHOT` (MD: this datagram is a heartbeat/snapshot, its messages are not sequenced) |
@@ -90,8 +90,10 @@ every copy). ARP/ping/UDP-echo port 7 keep working on all ports as in ku5p_10g /
   already fully filled (or canceled) no longer exists: `'J'` `'R'`.
 - Order of OE responses produced by one input message: `'A'`/`'J'` of the input order first; then for
   each fill, in matching order, the `'E'` to the resting order's session (liquidity `'A'`), then the
-  `'E'` to the aggressor (`'R'`); then the aggressor's `'C'` `'I'` if any. Each response goes to the
-  session that entered that order. Order is guaranteed **per session**; there is no ordering between
+  `'E'` to the aggressor (`'R'`); then the aggressor's `'C'` `'I'` if any. `'A'`, `'E'` and `'C'` `'I'`/`'K'`
+  go to the session that entered that order; a `'C'` `'U'` and every `'J'` go to the session that
+  sent the message being answered (for a cancel from another session of the same user, the original
+  session gets nothing). Order is guaranteed **per session**; there is no ordering between
   different sessions, or between OE and MD.
 
 ### `'A'` Accepted
@@ -143,7 +145,7 @@ every copy). ARP/ping/UDP-echo port 7 keep working on all ports as in ku5p_10g /
 | off | size | field |
 |---|---|---|
 | 0 | 1 | `'J'` |
-| 1 | 1 | reason: `'S'` bad symbol, `'P'` price outside the symbol's band, `'Q'` qty 0, `'D'` bad side/tif, `'F'` book full, `'R'` unknown order ref, `'W'` not the owner, `'H'` symbol halted, `'T'` unknown message type |
+| 1 | 1 | reason: `'S'` bad symbol, `'P'` price outside the symbol's band, `'Q'` qty 0 or > 2^20-1, `'D'` bad side/tif, `'F'` book full, `'R'` unknown order ref, `'W'` not the owner, `'H'` symbol halted, `'T'` unknown message type |
 | 2 | 1 | type of the rejected message (`'O'` / `'X'` / other) |
 | 3 | 1 | reserved |
 | 4 | 2 | symbol (as received) |
@@ -160,7 +162,7 @@ every copy). ARP/ping/UDP-echo port 7 keep working on all ports as in ku5p_10g /
   An empty side has price and qty 0 and its valid bit clear.
 - An event's MD is packed into as few datagrams as possible (≤ 40 messages each); if it needs more,
   the `'Q'` is in the last one. A datagram never mixes two epochs.
-- **Heartbeat / snapshot:** after 1 ms with no MD sent, and every 1 ms while idle, the exchange sends
+- **Heartbeat / snapshot:** every 1 ms, **whether or not other MD is flowing**, the exchange sends
   to every destination a `SNAPSHOT` datagram holding one `'Q'` per symbol (`count = NSYM`), with
   `seq` = next sequence number (not consumed). Its `'Q'`s are the current top of book.
 - Consumers that only need the top of book (k7_trader v1) can ignore everything except `'Q'`.
@@ -247,12 +249,16 @@ cumulative executed qty reaches its qty. `'X'` is for cancels; in v1 there is no
   above takes a slot at arrival, IOC included, so `'F'` is decided before matching; the slot is
   freed when the order is fully filled, canceled or the IOC remainder is canceled.
 - Slot allocation: a LIFO free list of released slots; when it is empty, the next never-used slot
-  (0, 1, 2, …). Each slot has a generation counter (18 bits, 1 at first use, +1 at each reuse,
-  wrapping 2^18-1 → 1). **order ref = generation << 14 | slot** (never 0). Refs are opaque to clients.
+  (0, 1, 2, …). Each slot has a generation counter (18 bits) that is incremented on **every**
+  allocation of that slot (first allocation after power-up / reset = 1, wrapping 2^18-1 → 1) and is
+  **not** reset by `CLEAR`, so refs stay unique across epochs. **order ref = generation << 14 | slot**
+  (never 0). Refs are opaque to clients.
 - Match id: +1 per fill, starting at 1 in each epoch.
 
 ### Sessions
-- A session is keyed by **(lane, source IPv4, source UDP port)**; the exchange keeps that plus the
+- A session is keyed by **(lane, source IPv4, source UDP port)**. Clients must use a **fixed source
+  port** (`order_client`: 9000 + user id by default, `--src-port` to override), so repeated CLI runs
+  reuse one session; the exchange keeps that plus the
   source MAC. The table has **16 entries**; an entry is created by the first valid OE datagram
   (including `count = 0`) from a new key. Entries are only removed by `CLEAR`. If the table is full,
   datagrams from a new key are dropped and logged (kind 0x30). Every resting order stores its
@@ -263,17 +269,19 @@ cumulative executed qty reaches its qty. `'X'` is for cancels; in v1 there is no
 ### `CLEAR` (PCIe)
 In order: every resting order is canceled (symbol ascending, bids then asks, best price first,
 oldest first): OE `'C'` reason `'K'` to its session and MD `'X'`, numbered in the **old** epoch;
-then one `'Q'` per symbol that had orders (old epoch). Then: epoch +1, MD seq, match id, slots
-(free list and generations), session table and per-session OE seq all restart. Timestamps and log
-sequence numbers do **not** restart.
+then one `'Q'` per symbol that had orders (old epoch). Then: epoch +1, MD seq, match id, the free
+list and high-water mark, the session table (it lives in the RTL front end, which `CLEAR` resets too)
+and per-session OE seq all restart. Slot generations, timestamps and log sequence numbers do **not**
+restart.
 
 ### Datagram validation and overload
 - Accepted only if: IPv4 with IHL = 5, not fragmented, UDP to 9000 (OE), `magic` = OE,
-  `version` = 1, `count` ≤ 40 and UDP length = `16 + 32 × count`. Otherwise the datagram is dropped
+  `version` = 2, `count` ≤ 40 and UDP length = `16 + 32 × count`. Otherwise the datagram is dropped
   with a log record (kind 0x30) and a counter; no `'J'`. Received UDP checksums are ignored. A valid
   datagram with an unknown message type gets `'J'` `'T'` for that message only.
 - The UDP payload starts at frame byte 42 (2 mod 8): the front end realigns it so that each 32-byte
   message is exactly 4 beats of 64 bits.
+- Several lanes feed one engine input FIFO; they are merged at **datagram** granularity.
 - The engine's input is a FIFO of at least 512 messages. If a datagram does not fit completely,
   the **whole datagram is dropped** and logged (kind 0x30); there is no backpressure to the MAC
   (10G has no flow control here). Inside the FPGA, the engine's outputs may stall the engine, never
@@ -282,15 +290,23 @@ sequence numbers do **not** restart.
 ### Timestamps and latency points
 - Input timestamp: the cycle of the **first beat of the datagram** from the MAC (RX). Output: the
   cycle the first beat of the datagram is handed to the MAC (TX). All messages produced by one
-  input message share that input message's processing timestamp in their `ts` fields.
+  input message carry the same `ts`: the engine's clock latched when it **starts** processing that
+  input message (the C++ model takes it as a call argument; HLS-vs-model comparisons mask `ts` and
+  check instead that all outputs of one input share one value).
+
+### Received market data (trader, `oec md`)
+Accept only UDP to 9100 with `magic` = MD and `version` = 2; drop anything else with a log record.
+Track `epoch` (a change: all tops unknown, expect `seq` 1) and `seq` (gap: tops unknown, log 0x30).
+`SNAPSHOT` datagrams don't advance `seq`; their `'Q'`s refresh the tops.
 - Log `aux` latency (cycles of the component's 156.25 MHz clock): from the RX first beat of the
   datagram that carried the input message to the TX first beat of the datagram that carries the
   first output it caused (exchange: first OE response; trader: the order). 0 when not applicable.
 
 ## PCIe register space (both FPGAs)
 The existing BAR0 map of ku5p_pcie / ku5p_10g (KU5P) and k7_link (K7) stays **unchanged**: VERSION,
-FEAT, SPI flash, REBOOT, TX/RX buffers, per-port registers (KU5P 0xC00–0xDFC). New trading
-registers go in **0xE00–0xFFC**; each component's README has the map. The BAR0 decode must not
+FEAT, SPI flash, REBOOT, TX/RX buffers, per-port registers (KU5P 0xC00–0xDFC). The exchange does
+**not** include ku5p_10g's latency generator (its 0xE00–0xE7C registers), and the trader does not
+include k7_echo's latency registers. New trading registers go in **0xE00–0xFFC**; each component's README has the map. The BAR0 decode must not
 depend on the HLS cores (a hung core must never stall a BAR0 read, so `fpgaflash` always works);
 reads that reach into a core time out and return `0xDEADBEEF`.
 
@@ -319,8 +335,11 @@ goes to the host over PCIe; `order_client` writes the same records to a file.
 | 32 | 32 | the **full** 32-byte protocol message (message copies), or event-specific words |
 
 Ordering: message-copy records are taken **at the engine boundary**: input messages when the engine
-accepts them, outputs when it emits them, so `log_seq` order is the processing order. A datagram's
-header record (0x05) comes immediately before its message records. Every PCIe write that changes
+accepts them, outputs when it emits them, so `log_seq` order is the processing order. An **input**
+datagram's header record (0x05) comes immediately before its message records. **Output** message
+records are logged once (when the engine emits them) and linked to their datagram(s) by `dgram_id`;
+the output header record is written when the datagram is flushed, so it may follow its message
+records, and MD gets one header record per destination copy (all with the same `dgram_id`). Every PCIe write that changes
 behaviour (band, halt, `CLEAR`, MD destinations, trader parameters, log control) is logged as kind
 0x20 with address and value (`peer_ip` = address, `aux` = value). Replay is only exact when there is
 no log sequence gap; replay tools must refuse or warn on gaps.

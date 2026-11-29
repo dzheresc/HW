@@ -40,6 +40,8 @@ Three new projects, each a self-contained folder in HW (protocol: `doc/protocol.
   message at a time to completion (walks levels for aggressive orders), emits OE responses to the
   originating session and MD messages, and a log record for each.
 - Market data is replicated by RTL to every enabled destination (lane 1 → K7, lane 2 → zlab).
+- The session table (16 entries, key lane/ip/port, plus MAC) is in the RTL front end; the engine
+  sees a 4-bit session index in the input tag and returns it on OE outputs.
 - PCIe registers: per-symbol band base / halt, `CLEAR`, MD destinations (ip/mac/port per lane),
   counters, log FIFO / DMA, VERSION, FEAT.
 - Must keep ku5p_pcie's PCIe endpoint, flash SPI and REBOOT working: the KU5P has **no JTAG**, so a

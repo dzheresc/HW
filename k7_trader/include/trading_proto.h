@@ -1,4 +1,4 @@
-// trading_proto.h - trading sim wire protocol v1 rev 2 (see ku5p_exchange/doc/protocol.md).
+// trading_proto.h - trading sim wire protocol version 2 (spec rev 3) (see ku5p_exchange/doc/protocol.md).
 // Canonical copy: ku5p_exchange/include/. Byte-identical copies live in k7_trader/include/ and
 // order_client/include/; change all three together. Little-endian, packed, C++17, no dependencies,
 // HOST-ONLY: Vitis HLS code must use ap_uint<256> views with the same byte offsets, not these structs.
@@ -9,7 +9,7 @@ namespace tp {
 
 constexpr uint16_t kMagicOE = 0x454F;  // "OE" little-endian bytes 'O','E'
 constexpr uint16_t kMagicMD = 0x444D;  // "MD"
-constexpr uint8_t kVersion = 1;
+constexpr uint8_t kVersion = 2;  // header layout of spec rev 2+ (epoch/flags/ts48)
 constexpr uint16_t kPortOE = 9000;
 constexpr uint16_t kPortMD = 9100;
 constexpr int kNumSymbols = 4;
@@ -21,8 +21,9 @@ constexpr int kLogBytes = 64;
 constexpr uint32_t kMaxQty = (1u << 20) - 1;  // per order; 'Q' reject above
 constexpr int kOrderSlots = 16384;            // shared by all symbols
 constexpr int kSlotBits = 14;                 // order ref = generation << 14 | slot
-constexpr uint32_t kGenMax = (1u << 18) - 1;  // generation wraps kGenMax -> 1
+constexpr uint32_t kGenMax = (1u << 18) - 1;  // generation wraps kGenMax -> 1; +1 per allocation, not reset by CLEAR
 constexpr int kSessions = 16;
+constexpr uint16_t kClientSrcPortBase = 9000;  // oec binds 9000 + user by default
 constexpr uint32_t kDefaultBandBase = 10000;
 constexpr uint8_t kFlagSnapshot = 1;          // Header.flags bit 0 (MD heartbeat / snapshot)
 
