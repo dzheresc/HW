@@ -1,0 +1,13 @@
+#!/bin/sh
+# Behavioural sim of lat_echo with Vivado 2024.2 xsim. Prints PASS or FAIL and the
+# timestamp bias (true minus measured) that k7echo uses.
+# The build VM has no gcc: run it in Docker, from the project folder:
+#   docker run --rm -u $(id -u):$(id -g) -e HOME=/tmp -v /usr/lib/locale/locale-archive:/usr/lib/locale/locale-archive:ro \
+#     -v /opt/Xilinx:/opt/Xilinx:ro -v $PWD:/w -w /w/sim node:22-bookworm sh -c \
+#     'mkdir -p /tmp/lib && ln -sf /usr/lib/x86_64-linux-gnu/libtinfo.so.6 /tmp/lib/libtinfo.so.5 && LD_LIBRARY_PATH=/tmp/lib ./run_sim.sh'
+set -e
+cd "$(dirname "$0")"
+V=${VIVADO_BIN:-/opt/Xilinx/Vivado/2024.2/bin}
+$V/xvlog -sv tb_echo.sv ../rtl/lat_echo.v ../rtl/verilog-ethernet/lfsr.v > xvlog.out 2>&1 || { cat xvlog.out; exit 1; }
+$V/xelab -debug off tb_echo -s tb_echo > xelab.out 2>&1 || { cat xelab.out; exit 1; }
+$V/xsim tb_echo -R | grep -v "^#\|^INFO\|^Vivado\|^\*\*\*\|^Copyright\|^$\|Time resolution\|^source\|^ *$"

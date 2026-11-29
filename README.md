@@ -73,6 +73,8 @@ Kintex-7 xc7k325t:
   interface per cage); flash programmer and REBOOT kept (2024.2; verified on hardware by JTAG load)
 - `k7_link/` - dual-port 10G test: replies to ARP, ping and UDP echo on both SFP+ ports, port A also sends a
   1/s ARP heartbeat to the KU5P (2024.2; in the K7 flash since 2026-11-29; both ports verified on hardware)
+- `k7_echo/` - cut-through 10G echo on SFP A with per-frame latency over PCIe (`k7echo`); 40-50 ns
+  first byte in to first byte out, requests from `ku5p_10g`
 
 Lab wiring (hosts, cards, 10G ports, addresses): `docs/10g-lab-map.html` (open in a browser).
 
