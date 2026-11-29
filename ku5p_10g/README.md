@@ -169,9 +169,13 @@ cycle the host runs `reboot -s update` once (~0.5 s, the BAR works straight afte
 A configuration error while loading the update slot (CRC, IDCODE, watchdog) falls back to the golden.
 
 **Registers added** (FEAT[2]; the rest as in ku5p_pcie): REBOOT 0x0FC also takes 0x55504454 "UPDT" and
-0x474F4C44 "GOLD"; 0x030 BOOTSTS (the configuration BOOTSTS register, read once through the ICAP after
-start-up), 0x034 BOOTINFO ([31] read done, [30] nothing returned, [15:8] nonzero words, [7:0] read cycle),
-0x038 MBADDR (the update-slot address the design uses). `fpgaflash ... bootsts` prints them.
+0x474F4C44 "GOLD"; 0x030 BOOTSTS (the last configuration BOOTSTS value read through the ICAP; reading it
+starts a new ICAP read, on demand), 0x034 BOOTINFO ([31] a read completed, [30] nothing returned, [29] AVAIL
+timeout, [28] aborted by a reboot, [27:16] completed reads, [15:8] nonzero words, [7:0] read cycle), 0x038
+MBADDR (the update-slot address the design uses). `fpgaflash ... bootsts` triggers a read and prints them.
+REBOOT never depends on that read (PR #35 review): there is no start-up ICAP read, a reboot from idle goes
+straight to the v3 IPROG sequence, a reboot during a read aborts it (CSIB high, RDWRB low, DESYNC) and then
+sends the same sequence, and every read state is bounded (AVAIL wait: timeout).
 
 **Bitstream settings** (`build.tcl mb=golden|update`, output in `build_golden/` / `build_update/`):
 both COMPRESS, SPIx4, 51 MHz, CONFIGFALLBACK ENABLE; the update also TIMER_CFG 0x30000 (watchdog for its
@@ -186,19 +190,22 @@ own load). What Vivado 2024.2 writes for xcku5p was checked by decoding bitstrea
 
 **Offline checks (S0)**: `sim/run_mb_sim.sh` (Docker, see its header) runs tb_regs (register decode at
 DATA_W 64/128/256), tb_reboot (BOOTSTS read + DESYNC + IPROG word sequences for BOOT/UPDT/GOLD, the UPDT
-ICAP word asserted as the computed bit swap of MB_UPDATE_ADDR, a request before AVAIL deferred, RDWRB only
-switched with CSIB high) and tb_icap_unisim (on Xilinx's ICAPE3/SIM_CONFIGE3 model: a register read
-through the start-up path returns the model's IDCODE, and UPDT writes WBSTAR 00680000 into the model).
-The model leaves BOOTSTS at 0. The start-up read sends the bus width words 000000BB/11220044 before sync:
-the model ignores ICAP traffic without them; the IPROG sequence is unchanged from v3.
+ICAP word asserted as the computed bit swap of MB_UPDATE_ADDR; BOOT with AVAIL stuck low and no read gives
+exactly the v3 sequence; a read with AVAIL stuck low times out; a reboot during the read window and during
+the read command aborts it (DESYNC) and then sends the v3 sequence; RDWRB only switched with CSIB high) and
+tb_icap_unisim (on Xilinx's ICAPE3/SIM_CONFIGE3 model: an on-demand register read returns the model's
+IDCODE, and UPDT writes WBSTAR 00680000 into the model). The model leaves BOOTSTS at 0. The read sends the
+bus width words 000000BB/11220044 before sync: the model ignores ICAP traffic without them.
 `tools/mbparse.py IMAGE --check golden|update` decodes an image and fails a golden that IPROGs (or jumps
 anywhere but the update slot) and an update image that jumps on. `fpgaflash -b ku5p --dry-run ...` prints
 what a write or erase would do and runs the image checks without a device.
 
 **fpgaflash** (ku5p_pcie/host): `-s golden|update` names a slot; any erase/write in 0x000000-0x67FFFF needs
 `--golden`; a KU5P write is refused for a .bit, no sync word, an IDCODE other than 04a62093, an image larger
-than its slot, an update image that IPROGs, or a golden that jumps elsewhere. `reboot -s update` is refused
-unless MBADDR equals fpgaflash's layout and the slot reads back with a sync word and the KU5P IDCODE. One
+than its slot, or any image that IPROGs (golden-first: the golden does not jump either). `reboot -s update`
+is refused unless MBADDR equals fpgaflash's layout and the slot reads back with a sync word, the KU5P
+IDCODE and no IPROG. The boundary must be a multiple of the 64 KB sector (fpgaflash static_assert,
+build.tcl gate). One
 command per run: a write and a reboot are always separate invocations, and a write always verifies.
 
 ### S0 results (2026-11-29, Vivado 2024.2, agentic VM node 0; nothing written to flash)
@@ -228,6 +235,8 @@ difference is TIMER: 00000000 in the golden, 40030000 in the update (config watc
   unaffected, so a failed write is redone or the backup restored **before** any reboot or power-off).
   This is the only step that can brick the card (J4 cable). The golden is written once.
 - **S5**: `reboot` -> VER 0x000A0004 and `bootsts`; `reboot -s update` -> 0x000A0005; `reboot` -> golden.
+  Pass: UPDT reaches VER 0x000A0005 and `bootsts` shows no watchdog timeout (WTO) for it. (TIMER_CFG
+  0x30000: review's best reading is CFGMCLK/256 units, ~0.8-1.0 s, against a ~0.25 s load.)
 - **S6, fallback** (update slot only): a 64 KB erase mid-image (CRC error) and a K7 image (wrong IDCODE)
   -> `reboot -s update` must land in the golden with BOOTSTS showing the fallback. A blank slot and a slot
   cut before its sync word are tested on the RK board only. Open: whether an IPROG to a slot with no sync

@@ -216,7 +216,7 @@ module top #(
                              user_lnk_up, neg_width, 2'b00, cur_speed, 2'b00, ltssm};
 
   // user_clk is 250 MHz here: reset SCK half period 8 -> 15.6 MHz (as on the K7)
-  wire [1:0]  reboot_sel;
+  wire [1:0]  reboot_sel;  wire bs_rd;
   wire [31:0] bootsts, bootinfo;
   spi_regs #(.ID(32'h4B555043), .VERSION(VERSION), .FEAT(FEAT), .HALF_RESET(8'd8)) regs (
     .clk(user_clk), .rst(por),
@@ -224,7 +224,7 @@ module top #(
     .link_status(link_status),
     .dbg0(dbg0), .dbg1(pio_dw0), .dbg2(pio_dw2),
     .spi_sck(spi_sck), .spi_cs_n(spi_cs_n), .spi_mosi(spi_mosi), .spi_miso(spi_miso),
-    .spi_sel(spi_sel), .busy_o(spi_busy), .reboot_go(reboot_go), .reboot_sel(reboot_sel),
+    .spi_sel(spi_sel), .busy_o(spi_busy), .reboot_go(reboot_go), .reboot_sel(reboot_sel), .bs_rd(bs_rd),
     .bootsts(bootsts), .bootinfo(bootinfo), .mbaddr(`MB_UPDATE_ADDR)
   );
 
@@ -253,7 +253,7 @@ module top #(
   // BOOT: WBSTAR 0 (golden), UPDT: the update slot, GOLD: the golden (= BOOT in the golden-first layout)
   fpga_reboot #(.FAMILY("USP"), .WBSTAR(`MB_GOLDEN_ADDR), .WBSTAR_UPDATE(`MB_UPDATE_ADDR),
                 .WBSTAR_GOLDEN(`MB_GOLDEN_ADDR)) reboot (
-    .clk(user_clk), .go(reboot_go), .sel(reboot_sel), .icap_clk(icap_clk), .busy(),
+    .clk(user_clk), .go(reboot_go), .sel(reboot_sel), .rd_go(bs_rd), .icap_clk(icap_clk), .busy(),
     .bootsts(bootsts), .bootsts_info(bootinfo));
 
   reg miso0_q;

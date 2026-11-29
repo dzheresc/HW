@@ -29,7 +29,8 @@ if {$mb ne ""} {
   if {![regexp {kUpdate = (0x[0-9A-Fa-f]+)} $src -> fu] || $fu != $mb_update} {
     error "MB GATE: fpgaflash kUpdate ([expr {[info exists fu] ? $fu : {?}}]) != mb_layout.vh MB_UPDATE_ADDR ($mb_update)"
   }
-  puts "MB layout: update slot at [format 0x%06x $mb_update] (fpgaflash agrees)"
+  if {$mb_update % 65536 != 0} { error "MB GATE: MB_UPDATE_ADDR [format 0x%06x $mb_update] is not a multiple of the 64 KB sector" }
+  puts "MB layout: update slot at [format 0x%06x $mb_update] (fpgaflash agrees, sector aligned)"
 }
 create_project -in_memory -part xcku5p-ffvb676-1-e
 read_ip [list $d/ip/pcie_ku/pcie_ku.xci $d/ip/jtag_axi_m/jtag_axi_m.xci $d/ip/gty10g_full/gty10g_full.xci $d/ip/gty10g_ch/gty10g_ch.xci]

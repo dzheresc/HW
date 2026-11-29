@@ -18,8 +18,10 @@
 //   0x01C CSREL    WO  any write releases CS (when idle)
 //   0x020 FEAT     RO  FEAT parameter: [0] second flash present, [1] reboot register,
 //                      [2] MultiBoot: UPDT/GOLD reboot targets and BOOTSTS (ku5p_pcie)
-//   0x030 BOOTSTS  RO  configuration BOOTSTS register, read once after start-up (FEAT[2])
-//   0x034 BOOTINFO RO  [31] BOOTSTS read done, [30] nothing read, [15:8] nonzero words, [7:0] cycle
+//   0x030 BOOTSTS  RO  the last configuration BOOTSTS value read (FEAT[2]); reading it starts a new
+//                      ICAP read (fpga_reboot), whose result shows up in a later read
+//   0x034 BOOTINFO RO  fpga_reboot bootsts_info: [31] a read completed [30] nothing returned
+//                      [29] AVAIL timeout [28] aborted by a reboot [27:16] reads [15:8] words [7:0] cycle
 //   0x038 MBADDR   RO  update-slot flash address used by "UPDT" (mb_layout.vh), FEAT[2]
 //   0x0FC REBOOT   RW  reads 0x52425431 ("RBT1"); write 0x424F4F54 ("BOOT") to reload the
 //                      FPGA from flash (IPROG, start address 0). Same address on the K7 designs.
@@ -60,7 +62,8 @@ module spi_regs #(
   input  wire        spi_miso,
   output wire        busy_o,
   output reg         reboot_go = 1'b0,  // one-cycle pulse on a valid REBOOT write
-  output reg  [1:0]  reboot_sel = 2'd0  // with reboot_go: 0 BOOT, 1 UPDT, 2 GOLD
+  output reg  [1:0]  reboot_sel = 2'd0, // with reboot_go: 0 BOOT, 1 UPDT, 2 GOLD
+  output reg         bs_rd = 1'b0       // one-cycle pulse on a BOOTSTS read (starts an ICAP read)
 );
   reg [7:0]  half;
   reg [31:0] scratch;
@@ -91,6 +94,7 @@ module spi_regs #(
     reboot_go  <= req && we && addr[11:2] == 10'h03F &&
                   (wdata == 32'h424F4F54 || (FEAT[2] && (wdata == 32'h55504454 || wdata == 32'h474F4C44)));
     reboot_sel <= (wdata == 32'h55504454) ? 2'd1 : (wdata == 32'h474F4C44) ? 2'd2 : 2'd0;
+    bs_rd      <= req && !we && addr[11:2] == 10'h00C && FEAT[2];
     if (req && we && addr[11:10] == 2'b01) txmem[addr[9:2]] <= wdata;
     if (req) begin
       case (addr[11:10])

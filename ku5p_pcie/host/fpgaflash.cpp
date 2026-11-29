@@ -20,9 +20,9 @@
 // slot for read/verify/erase/write instead of an OFFSET. On the KU5P, any erase/write that touches the
 // golden slot (address 0 included, also for a plain single-image layout) is refused unless --golden
 // is given: the card has no JTAG. `reboot -s update` first reads the slot back and refuses unless it
-// starts with a configuration image (sync word, KU5P IDCODE).
+// starts with a configuration image (sync word, KU5P IDCODE, no IPROG).
 // Before a KU5P write the image is checked: a .bin (not .bit), a sync word, the xcku5p IDCODE,
-// that it fits its slot, and for the update slot that it does not jump on (no IPROG).
+// that it fits its slot, and that it does not jump on (no IPROG: golden-first, and never in the update).
 // --dry-run: for write/erase, print the ranges and checks and exit without touching a device.
 //
 // -d picks a device by PCI address, -b by board; with neither, the single
@@ -379,6 +379,7 @@ void eraseRange(Flash& f, uint32_t off, uint32_t len) {
 constexpr uint32_t kUpdate = 0x680000;   // the boundary: one line to change (with mb_layout.vh)
 constexpr uint32_t kKuFlash = 16u << 20, kGolden = 0x000000;
 constexpr uint32_t kGoldenSlot = kUpdate - kGolden, kUpdateSlot = kKuFlash - kUpdate;
+static_assert(kUpdate % 0x10000 == 0, "the slot boundary must be a multiple of the 64 KB erase sector");
 constexpr uint32_t kKuIdcode = 0x04A62093;   // xcku5p (from the bitstream IDCODE packet)
 
 struct ImageInfo {
@@ -441,9 +442,9 @@ std::vector<std::string> checkImage(const std::vector<uint8_t>& d, uint32_t off,
     std::snprintf(m, sizeof m, "update-slot image jumps on (IPROG, WBSTAR %08x): it must not", r.wbstar);
     e.push_back(m);
   }
-  // golden slot: golden-first (no jump), or an auto-jump header that targets the update slot
-  if (off < kUpdate && r.iprog && r.wbstar != kUpdate) {
-    std::snprintf(m, sizeof m, "golden image jumps to %08x, not the update slot %08x", r.wbstar, kUpdate);
+  // golden slot: golden-first, so no jump at all (as mbparse.py --check golden)
+  if (off < kUpdate && r.iprog) {
+    std::snprintf(m, sizeof m, "golden image jumps on (IPROG, WBSTAR %08x): golden-first needs no jump", r.wbstar);
     e.push_back(m);
   }
   return e;
@@ -551,8 +552,6 @@ int run(int argc, char** argv) {
                     r.idcode, r.iprog ? "yes" : "no", r.wbstar);
       else
         std::printf("image: %zu bytes, no sync word\n", data.size());
-      if (r.iprog && r.wbstar == kUpdate && off < kUpdate)
-        std::printf("note: auto-jump golden (IPROG to the update slot at power-on)\n");
       for (auto& x : e) std::printf("CHECK FAIL: %s\n", x.c_str());
       printPlan("would write", off, uint32_t(data.size()), 64 * 1024);
       std::printf("dry run: %s, nothing written\n", e.empty() ? "checks OK" : "checks FAILED");
@@ -604,10 +603,11 @@ int run(int argc, char** argv) {
       std::vector<uint8_t> head(64 * 1024);
       fl.read(kUpdate, head.data(), head.size());
       ImageInfo r = scanImage(head);
-      if (!r.sync || r.idcode != kKuIdcode) {
+      if (!r.sync || r.idcode != kKuIdcode || r.iprog) {
         char b[160];
         std::snprintf(b, sizeof b, "update slot at 0x%06x has %s: not rebooting into it", kUpdate,
-                      !r.sync ? "no sync word in its first 64 KB" : "a non-KU5P IDCODE");
+                      !r.sync ? "no sync word in its first 64 KB" : r.iprog ? "an image that jumps on (IPROG)"
+                                                                         : "a non-KU5P IDCODE");
         die(b);
       }
       std::printf("update slot: sync at 0x%06x, IDCODE %08x\n", kUpdate + r.syncAt, r.idcode);
@@ -634,10 +634,14 @@ int run(int argc, char** argv) {
 
   if (op == "bootsts") {
     if (!(feat & 4)) die("this design has no BOOTSTS register (FEAT[2])");
+    // reading BOOTSTS starts a new ICAP read (on demand); its result is there ~1 ms later
+    (void)bar.rd(0x030);
+    usleep(2000);
     uint32_t b = bar.rd(0x030), inf = bar.rd(0x034);
-    std::printf("BOOTSTS %08x  BOOTINFO %08x (read %s, %u nonzero word(s), first at cycle %u)\n", b, inf,
-                (inf >> 31) ? (((inf >> 30) & 1) ? "done, nothing returned" : "done") : "not done", (inf >> 8) & 0xFF,
-                inf & 0xFF);
+    std::printf("BOOTSTS %08x  BOOTINFO %08x (%u reads%s%s%s, %u nonzero word(s), first at cycle %u)\n", b, inf,
+                (inf >> 16) & 0xFFF, ((inf >> 30) & 1) ? ", nothing returned" : "",
+                ((inf >> 29) & 1) ? ", AVAIL timeout" : "", ((inf >> 28) & 1) ? ", aborted" : "",
+                (inf >> 8) & 0xFF, inf & 0xFF);
     // bit names per UG570 (BOOTSTS); [7:0] the latest configuration, [15:8] the one before
     static const char* kB[] = {"VALID", "FALLBACK", "IPROG", "WTO_ERROR", "ID_ERROR", "CRC_ERROR", "WRAP_ERROR",
                                "bit7"};

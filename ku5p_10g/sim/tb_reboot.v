@@ -1,20 +1,26 @@
-// fpga_reboot with a behavioural ICAPE3 stub: checks the BOOTSTS read sequence, the readback
-// (bit swap, latency, first nonzero word), the IPROG word sequence for the three reboot
-// targets, that a reboot requested before the read finishes waits for it, and that RDWRB only
-// changes while CSIB is high.
+// fpga_reboot with a behavioural ICAPE3 stub (AVAIL driven by the TB). PR #35 review: REBOOT must
+// not depend on the BOOTSTS read. Six DUTs:
+//   d0  BOOT with AVAIL stuck low and no read: exactly the v3 IPROG sequence (8 words, WBSTAR 0)
+//   d1  UPDT: the 8 words with WBSTAR = MB_UPDATE_ADDR; the ICAP data word is asserted as the computed
+//       bit swap of MB_UPDATE_ADDR
+//   d2  a read with AVAIL stuck low: times out (BOOTINFO[29]), nothing written; then GOLD: 8 words
+//   d3  a normal read: the 14-word read/DESYNC sequence, BOOTSTS = the stub's value (bit swap, latency),
+//       BOOTINFO done / 1 read; then BOOT: the v3 8 words
+//   d4  REBOOT while the read is in its read window (S_RD): aborted (BOOTINFO[28]), CSIB high, RDWRB low,
+//       DESYNC + 2 NOOPs, then the v3 8 words
+//   d5  REBOOT in the middle of the read command (S_RDCMD): DESYNC + 2 NOOPs, then the v3 8 words
+// Every DUT: RDWRB never changes while CSIB is low.
 `timescale 1ns/1ps
 `include "mb_layout.vh"
 module ICAPE3 #(parameter ICAP_AUTO_SWITCH = "DISABLE", parameter SIM_CFG_FILE_NAME = "NONE") (
   output reg AVAIL = 1'b0, output reg [31:0] O = 32'd0, output PRDONE, output PRERROR,
   input CLK, input CSIB, input [31:0] I, input RDWRB);
-  localparam [31:0] BOOTSTS = 32'h1234_5681;   // distinct bytes, to catch swap errors
+  localparam [31:0] BOOTSTS = 32'h1234_5681;
   function [31:0] bswap(input [31:0] w); integer b, i; begin
     for (b = 0; b < 4; b = b + 1) for (i = 0; i < 8; i = i + 1) bswap[8*b+i] = w[8*b+7-i]; end endfunction
-  reg [31:0] got [0:31], raw [0:31]; integer n = 0, rdc = 0, viol = 0;
-  initial #1000 AVAIL = 1'b1;
+  reg [31:0] got [0:63], raw [0:63]; integer n = 0, rdc = 0, viol = 0;
   always @(posedge CLK) begin
     if (!CSIB && !RDWRB) begin got[n] = bswap(I); raw[n] = I; n = n + 1; end
-    // read: data on the 3rd read cycle only (the DUT must not assume a fixed latency)
     if (!CSIB && RDWRB) begin rdc = rdc + 1; O <= (rdc == 3) ? bswap(BOOTSTS) : 32'd0; end
     else O <= 32'd0;
   end
@@ -27,61 +33,107 @@ endmodule
 
 module tb_reboot;
   reg clk = 0, iclk = 0;
-  reg [2:0] go = 3'b000;
   always #2 clk = ~clk;
   always #10 iclk = ~iclk;
-  wire [31:0] bs0, bs1, bs2, bi0, bi1, bi2;
-  // the layout as top.v uses it: BOOT and GOLD -> MB_GOLDEN_ADDR, UPDT -> MB_UPDATE_ADDR
   localparam [31:0] UA = `MB_UPDATE_ADDR, GA = `MB_GOLDEN_ADDR;
-  fpga_reboot #(.FAMILY("USP"), .WBSTAR(GA), .WBSTAR_UPDATE(UA), .WBSTAR_GOLDEN(GA)) d0 (
-    .clk(clk), .go(go[0]), .sel(2'd0), .icap_clk(iclk), .busy(), .bootsts(bs0), .bootsts_info(bi0));
-  fpga_reboot #(.FAMILY("USP"), .WBSTAR(GA), .WBSTAR_UPDATE(UA), .WBSTAR_GOLDEN(GA)) d1 (
-    .clk(clk), .go(go[1]), .sel(2'd1), .icap_clk(iclk), .busy(), .bootsts(bs1), .bootsts_info(bi1));
-  fpga_reboot #(.FAMILY("USP"), .WBSTAR(GA), .WBSTAR_UPDATE(UA), .WBSTAR_GOLDEN(GA)) d2 (
-    .clk(clk), .go(go[2]), .sel(2'd2), .icap_clk(iclk), .busy(), .bootsts(bs2), .bootsts_info(bi2));
+  reg  [5:0] go = 0, rd = 0;
+  wire [31:0] bs [0:5], bi [0:5];
+  genvar g;
+  generate for (g = 0; g < 6; g = g + 1) begin : d
+    fpga_reboot #(.FAMILY("USP"), .WBSTAR(GA), .WBSTAR_UPDATE(UA), .WBSTAR_GOLDEN(GA), .AV_TIMEOUT(64)) dut (
+      .clk(clk), .go(go[g]), .sel(g == 1 ? 2'd1 : g == 2 ? 2'd2 : 2'd0), .rd_go(rd[g]), .icap_clk(iclk),
+      .busy(), .bootsts(bs[g]), .bootsts_info(bi[g]));
+  end endgenerate
 
-  reg [31:0] want [0:21]; integer k, err = 0;
-  // the ICAP data word for WBSTAR, computed: every byte bit-reversed (UG570), not copied by hand
   function [31:0] icap_word(input [31:0] w); integer b, i; begin
     for (b = 0; b < 4; b = b + 1) for (i = 0; i < 8; i = i + 1) icap_word[8*b+i] = w[8*b+7-i]; end endfunction
-  task check(input integer which, input [31:0] wb, input [31:0] n, input integer viol, input [31:0] bs,
-             input [31:0] bi); begin
-    want[14+4] = wb;
-    if (n != 22) begin $display("FAIL d%0d: %0d words written, want 22", which, n); err = err + 1; end
-    if (viol != 0) begin $display("FAIL d%0d: RDWRB changed with CSIB low (%0d)", which, viol); err = err + 1; end
-    if (bs !== 32'h1234_5681) begin $display("FAIL d%0d: BOOTSTS %08x", which, bs); err = err + 1; end
-    if (bi[31] !== 1'b1 || bi[30] !== 1'b0 || bi[15:8] != 8'd1) begin
-      $display("FAIL d%0d: BOOTINFO %08x", which, bi); err = err + 1; end
-  end endtask
+  reg [31:0] v3 [0:7], rdq [0:13];
+  integer err = 0, k;
+  task pulse_go(input integer i); begin @(posedge clk) go[i] <= 1; @(posedge clk) go[i] <= 0; end endtask
+  task pulse_rd(input integer i); begin @(posedge clk) rd[i] <= 1; @(posedge clk) rd[i] <= 0; end endtask
+  // the last 8 words of instance i must be the v3 sequence with WBSTAR w, starting at word `at`
+  task chk_prog(input integer i, input integer n, input integer at, input [31:0] w);
+    integer j; reg [31:0] gotw;
+    begin
+      if (n != at + 8) begin $display("FAIL d%0d: %0d words, want %0d", i, n, at + 8); err = err + 1; end
+      for (j = 0; j < 8; j = j + 1) begin
+        case (i) 0: gotw = d[0].dut.g_usp.icap.got[at+j]; 1: gotw = d[1].dut.g_usp.icap.got[at+j];
+                 2: gotw = d[2].dut.g_usp.icap.got[at+j]; 3: gotw = d[3].dut.g_usp.icap.got[at+j];
+                 4: gotw = d[4].dut.g_usp.icap.got[at+j]; default: gotw = d[5].dut.g_usp.icap.got[at+j]; endcase
+        if (gotw !== ((j == 4) ? w : v3[j])) begin
+          $display("FAIL d%0d IPROG word %0d: %08x want %08x", i, j, gotw, (j == 4) ? w : v3[j]); err = err + 1; end
+      end
+    end
+  endtask
+  task chk_desync(input integer i, input integer at);
+    integer j; reg [31:0] gotw;
+    begin
+      for (j = 0; j < 4; j = j + 1) begin
+        case (i) 4: gotw = d[4].dut.g_usp.icap.got[at+j]; default: gotw = d[5].dut.g_usp.icap.got[at+j]; endcase
+        if (gotw !== rdq[10+j]) begin $display("FAIL d%0d DESYNC word %0d: %08x", i, j, gotw); err = err + 1; end
+      end
+    end
+  endtask
+  integer n4, n5;
   initial begin
-    // BOOTSTS read (10), DESYNC (4), IPROG (8, unchanged from the original reboot)
-    want[0]=32'hFFFFFFFF; want[1]=32'h000000BB; want[2]=32'h11220044; want[3]=32'hFFFFFFFF;
-    want[4]=32'hAA995566; want[5]=32'h20000000; want[6]=32'h20000000; want[7]=32'h2802C001;
-    want[8]=32'h20000000; want[9]=32'h20000000;
-    want[10]=32'h30008001; want[11]=32'h0000000D; want[12]=32'h20000000; want[13]=32'h20000000;
-    want[14]=32'hFFFFFFFF; want[15]=32'hAA995566; want[16]=32'h20000000; want[17]=32'h30020001;
-    want[18]=32'h0; want[19]=32'h30008001; want[20]=32'h0000000F; want[21]=32'h20000000;
-    // d2 asks before the ICAP is available: it must still read BOOTSTS first
-    #100; @(posedge clk) go[2] <= 1; @(posedge clk) go[2] <= 0;
-    #4000;
-    @(posedge clk) go[1:0] <= 2'b11; @(posedge clk) go[1:0] <= 2'b00;
+    v3[0]=32'hFFFFFFFF; v3[1]=32'hAA995566; v3[2]=32'h20000000; v3[3]=32'h30020001;
+    v3[4]=32'h0;        v3[5]=32'h30008001; v3[6]=32'h0000000F; v3[7]=32'h20000000;
+    rdq[0]=32'hFFFFFFFF; rdq[1]=32'h000000BB; rdq[2]=32'h11220044; rdq[3]=32'hFFFFFFFF; rdq[4]=32'hAA995566;
+    rdq[5]=32'h20000000; rdq[6]=32'h20000000; rdq[7]=32'h2802C001; rdq[8]=32'h20000000; rdq[9]=32'h20000000;
+    rdq[10]=32'h30008001; rdq[11]=32'h0000000D; rdq[12]=32'h20000000; rdq[13]=32'h20000000;
+    #100;
+    d[1].dut.g_usp.icap.AVAIL = 1; d[3].dut.g_usp.icap.AVAIL = 1;
+    d[4].dut.g_usp.icap.AVAIL = 1; d[5].dut.g_usp.icap.AVAIL = 1;
+    // d0: BOOT, AVAIL low, no read
+    pulse_go(0);
+    // d1: UPDT
+    pulse_go(1);
+    // d2: read with AVAIL stuck low -> timeout; then GOLD
+    pulse_rd(2);
     #3000;
-    $display("BOOTSTS %08x BOOTINFO %08x", bs0, bi0);
-    if (UA !== 32'h0068_0000) $display("note: MB_UPDATE_ADDR is %08x (layout changed)", UA);
-    if (d1.g_usp.icap.raw[18] !== icap_word(UA)) begin
-      $display("FAIL d1: UPDT ICAP word %08x, want bit-swapped %08x = %08x", d1.g_usp.icap.raw[18], UA, icap_word(UA));
+    if (!bi[2][29] || d[2].dut.g_usp.icap.n != 0) begin
+      $display("FAIL d2: no AVAIL timeout (info %08x, %0d words)", bi[2], d[2].dut.g_usp.icap.n); err = err + 1; end
+    pulse_go(2);
+    // d3: normal read, then BOOT
+    pulse_rd(3);
+    #2000;
+    if (bs[3] !== 32'h1234_5681 || !bi[3][31] || bi[3][27:16] != 12'd1 || bi[3][28] || bi[3][29]) begin
+      $display("FAIL d3: BOOTSTS %08x info %08x", bs[3], bi[3]); err = err + 1; end
+    for (k = 0; k < 14; k = k + 1) if (d[3].dut.g_usp.icap.got[k] !== rdq[k]) begin
+      $display("FAIL d3 read word %0d: %08x want %08x", k, d[3].dut.g_usp.icap.got[k], rdq[k]); err = err + 1; end
+    pulse_go(3);
+    // d4: REBOOT during the read window
+    pulse_rd(4);
+    wait (d[4].dut.st == 4'd4 && d[4].dut.n == 8'd5);
+    @(posedge clk) go[4] <= 1; @(posedge clk) go[4] <= 0;
+    // d5: REBOOT in the middle of the read command
+    pulse_rd(5);
+    wait (d[5].dut.st == 4'd2 && d[5].dut.n == 8'd5);
+    @(posedge clk) go[5] <= 1; @(posedge clk) go[5] <= 0;
+    #3000;
+
+    chk_prog(0, d[0].dut.g_usp.icap.n, 0, GA);
+    chk_prog(1, d[1].dut.g_usp.icap.n, 0, UA);
+    if (d[1].dut.g_usp.icap.raw[4] !== icap_word(UA)) begin
+      $display("FAIL d1: UPDT ICAP word %08x, want bit-swapped %08x = %08x", d[1].dut.g_usp.icap.raw[4], UA, icap_word(UA));
       err = err + 1; end
-    else $display("ok   UPDT ICAP word %08x = bit-swapped MB_UPDATE_ADDR %08x", d1.g_usp.icap.raw[18], UA);
-    check(0, GA, d0.g_usp.icap.n, d0.g_usp.icap.viol, bs0, bi0);
-    for (k = 0; k < 22; k = k + 1) if (d0.g_usp.icap.got[k] !== want[k]) begin
-      $display("FAIL d0 word %0d: %08x want %08x", k, d0.g_usp.icap.got[k], want[k]); err = err + 1; end
-    check(1, UA, d1.g_usp.icap.n, d1.g_usp.icap.viol, bs1, bi1);
-    for (k = 0; k < 22; k = k + 1) if (d1.g_usp.icap.got[k] !== want[k]) begin
-      $display("FAIL d1 word %0d: %08x want %08x", k, d1.g_usp.icap.got[k], want[k]); err = err + 1; end
-    check(2, GA, d2.g_usp.icap.n, d2.g_usp.icap.viol, bs2, bi2);
-    for (k = 0; k < 22; k = k + 1) if (d2.g_usp.icap.got[k] !== want[k]) begin
-      $display("FAIL d2 word %0d: %08x want %08x", k, d2.g_usp.icap.got[k], want[k]); err = err + 1; end
-    if (!err) $display("PASS reboot: BOOTSTS read + BOOT/UPDT/GOLD IPROG sequences (22 words each)");
+    chk_prog(2, d[2].dut.g_usp.icap.n, 0, GA);
+    chk_prog(3, d[3].dut.g_usp.icap.n, 14, GA);
+    // d4: 10 read-command words, then DESYNC (4), then IPROG (8)
+    n4 = d[4].dut.g_usp.icap.n;
+    chk_desync(4, 10);  chk_prog(4, n4, 14, GA);
+    if (!bi[4][28]) begin $display("FAIL d4: not marked aborted (info %08x)", bi[4]); err = err + 1; end
+    // d5: a partial read command, then DESYNC (4), then IPROG (8)
+    n5 = d[5].dut.g_usp.icap.n;
+    chk_desync(5, n5 - 12);  chk_prog(5, n5, n5 - 8, GA);
+    if (n5 - 12 >= 10) begin $display("FAIL d5: the read command was not cut short (%0d words)", n5); err = err + 1; end
+    for (k = 0; k < 6; k = k + 1) begin
+      case (k) 0: n4 = d[0].dut.g_usp.icap.viol; 1: n4 = d[1].dut.g_usp.icap.viol; 2: n4 = d[2].dut.g_usp.icap.viol;
+               3: n4 = d[3].dut.g_usp.icap.viol; 4: n4 = d[4].dut.g_usp.icap.viol; default: n4 = d[5].dut.g_usp.icap.viol; endcase
+      if (n4 != 0) begin $display("FAIL d%0d: RDWRB changed with CSIB low (%0d)", k, n4); err = err + 1; end
+    end
+    if (!err) $display("PASS reboot: v3 IPROG without any read, UPDT/GOLD words, AVAIL timeout, read, abort in the read window and in the command");
     $finish;
   end
+  initial begin #100000; $display("FAIL timeout"); $finish; end
 endmodule
