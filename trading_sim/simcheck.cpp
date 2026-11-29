@@ -1,0 +1,438 @@
+// simcheck.cpp - system-level summary and invariant checker for trading-sim logs (64-byte records, protocol.md
+// "Logging"). It reads any mix of exchange (component 1), trader (2) and client (3) logs - from exsim / trsim / oec or,
+// unchanged, from exlog / trlog on the FPGAs - and prints fills, positions, realised edge, counters, latency
+// distributions and every invariant. Exit 0 = all invariants hold, 1 = at least one violation, 2 = usage / I/O.
+//
+//   simcheck [--trader-port 9200] [--t2t-scale 1.0] [--max-violations 20] [--json FILE] LOG...
+//
+// --t2t-scale converts the trader's tick-to-trade aux to ns (1.0 for trsim, which logs ns; the K7 logs cycles).
+#include <algorithm>
+#include <cstdarg>
+#include <cinttypes>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "../ku5p_exchange/include/trading_proto.h"
+
+namespace {
+
+using Rec = tp::LogRecord;
+
+// ---- small helpers ----
+template <class T>
+T get(const uint8_t* p) { T v; std::memcpy(&v, p, sizeof v); return v; }
+tp::Msg msg_of(const Rec& r) { tp::Msg m; std::memcpy(m.raw, r.msg, 32); return m; }
+tp::Header hdr_of(const Rec& r) { tp::Header h; std::memcpy(&h, r.msg, sizeof h); return h; }
+
+struct Dist {
+  std::vector<double> v;
+  void add(double x) { v.push_back(x); }
+  std::string str(const char* unit) {
+    if (v.empty()) return "n 0";
+    std::sort(v.begin(), v.end());
+    auto q = [&](double p) { return v[std::min(v.size() - 1, size_t(p * double(v.size())))]; };
+    char b[200];
+    std::snprintf(b, sizeof b, "n %zu  min %.0f  p50 %.0f  p90 %.0f  p99 %.0f  max %.0f %s", v.size(), v.front(), q(0.5),
+                  q(0.9), q(0.99), v.back(), unit);
+    return b;
+  }
+};
+
+struct Violations {
+  int max_print = 20;
+  std::map<std::string, uint64_t> count;
+  void add(const std::string& what, const char* fmt, ...) __attribute__((format(printf, 3, 4))) {
+    if (++count[what] <= uint64_t(max_print)) {
+      va_list ap;
+      va_start(ap, fmt);
+      std::printf("  VIOLATION %s: ", what.c_str());
+      std::vprintf(fmt, ap);
+      std::printf("\n");
+      va_end(ap);
+    }
+  }
+  uint64_t total() const { uint64_t t = 0; for (auto& kv : count) t += kv.second; return t; }
+};
+Violations V;
+
+struct File {
+  std::string path;
+  std::vector<Rec> recs;
+  int comp = 0;
+};
+
+// ---- L3 book replica (from the exchange's MD out, independent of every model) ----
+struct Book {
+  struct O { uint8_t side; uint16_t sym; uint32_t px, qty; };
+  std::map<uint32_t, O> ords;
+  std::map<uint32_t, uint64_t> lv[tp::kNumSymbols][2];  // [sym][0 bid / 1 ask] price -> qty
+  static uint32_t sat(uint64_t q) { return q > 0xFFFFFFFFull ? 0xFFFFFFFFu : uint32_t(q); }
+  bool apply(const tp::Msg& m, std::string& err) {
+    char e[160];
+    if (m.type == tp::kMdAdd) {
+      const auto& a = m.md_add;
+      if (a.symbol >= tp::kNumSymbols || ords.count(a.order_ref)) { std::snprintf(e, sizeof e, "bad MD A ref %08x", a.order_ref); err = e; return false; }
+      ords[a.order_ref] = {a.side, a.symbol, a.price, a.qty};
+      lv[a.symbol][a.side == tp::kSell][a.price] += a.qty;
+    } else if (m.type == tp::kMdExec || m.type == tp::kMdCancel) {
+      const uint32_t ref = m.type == tp::kMdExec ? m.md_exec.order_ref : m.md_cancel.order_ref;
+      const uint32_t q = m.type == tp::kMdExec ? m.md_exec.qty : m.md_cancel.canceled;
+      auto it = ords.find(ref);
+      if (it == ords.end() || q == 0 || q > it->second.qty) { std::snprintf(e, sizeof e, "MD %c for ref %08x qty %u not in the book", m.type, ref, q); err = e; return false; }
+      auto& L = lv[it->second.sym][it->second.side == tp::kSell];
+      auto l = L.find(it->second.px);
+      if ((l->second -= q) == 0) L.erase(l);
+      if ((it->second.qty -= q) == 0) ords.erase(it);
+    } else if (m.type == tp::kMdTop) {
+      const auto& q = m.md_top;
+      if (q.symbol >= tp::kNumSymbols) { err = "Q symbol"; return false; }
+      auto& B = lv[q.symbol][0];
+      auto& A = lv[q.symbol][1];
+      uint8_t f = uint8_t((B.empty() ? 0 : 1) | (A.empty() ? 0 : 2));
+      uint32_t bp = B.empty() ? 0 : B.rbegin()->first, bq = B.empty() ? 0 : sat(B.rbegin()->second);
+      uint32_t ap = A.empty() ? 0 : A.begin()->first, aq = A.empty() ? 0 : sat(A.begin()->second);
+      if (f != q.flags || bp != q.bid_px || bq != q.bid_qty || ap != q.ask_px || aq != q.ask_qty) {
+        std::snprintf(e, sizeof e, "Q sym %u f%u %u x%u / %u x%u, L3 book f%u %u x%u / %u x%u", q.symbol, q.flags, q.bid_px,
+                      q.bid_qty, q.ask_px, q.ask_qty, f, bp, bq, ap, aq);
+        err = e;
+        return false;
+      }
+    }
+    return true;
+  }
+};
+
+bool crossed(const tp::MdTop& q) { return (q.flags & 3) == 3 && q.bid_px >= q.ask_px; }
+
+void check_log_seq(const File& f) {
+  uint64_t gaps = 0, lost = 0;
+  for (size_t i = 1; i < f.recs.size(); i++) {
+    const uint32_t a = f.recs[i - 1].log_seq, b = f.recs[i].log_seq;
+    if (b != a + 1) { gaps++; lost += b > a ? b - a - 1 : 0; }
+  }
+  if (gaps) V.add("log records lost", "%s: %" PRIu64 " log_seq gaps, %" PRIu64 " records missing", f.path.c_str(), gaps, lost);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  uint16_t trader_port = tp::kTraderSrcPort;
+  double t2t_scale = 1.0;
+  std::string json;
+  std::vector<File> files;
+  for (int i = 1; i < argc; i++) {
+    std::string a = argv[i];
+    auto val = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); } return argv[++i]; };
+    if (a == "--trader-port") trader_port = uint16_t(std::strtoul(val().c_str(), nullptr, 0));
+    else if (a == "--t2t-scale") t2t_scale = std::strtod(val().c_str(), nullptr);
+    else if (a == "--max-violations") V.max_print = std::atoi(val().c_str());
+    else if (a == "--json") json = val();
+    else if (a[0] == '-') { std::fprintf(stderr, "usage: simcheck [--trader-port P] [--t2t-scale F] [--max-violations N] [--json FILE] LOG...\n"); return 2; }
+    else files.push_back({a, {}, 0});
+  }
+  if (files.empty()) { std::fprintf(stderr, "simcheck: no logs\n"); return 2; }
+  for (auto& f : files) {
+    FILE* fp = std::fopen(f.path.c_str(), "rb");
+    if (!fp) { std::perror(f.path.c_str()); return 2; }
+    Rec r;
+    std::map<int, size_t> comps;
+    while (std::fread(&r, sizeof r, 1, fp) == 1) { f.recs.push_back(r); comps[r.component]++; }
+    std::fclose(fp);
+    size_t best = 0;
+    for (auto& kv : comps) if (kv.second > best) { best = kv.second; f.comp = kv.first; }
+    if (comps.size() > 1) V.add("mixed components", "%s holds records of %zu components", f.path.c_str(), comps.size());
+  }
+  std::printf("simcheck: %zu logs\n", files.size());
+  for (auto& f : files) std::printf("  %-40s component %d, %zu records\n", f.path.c_str(), f.comp, f.recs.size());
+  std::printf("\nchecks (violations are printed as found)\n");
+  for (auto& f : files) check_log_seq(f);
+
+  // ================= exchange =================
+  struct XFill { uint32_t ref, match, qty, price; uint8_t side; uint16_t sym; };
+  std::vector<XFill> ex_to_trader;
+  std::map<uint64_t, int> ex_match_a, ex_match_r, ex_match_md;  // (epoch << 32 | match id) -> count
+  std::map<uint64_t, uint64_t> ex_match_qp, ex_match_oe_qp;      // qty << 32 | price of the MD 'E' / the OE 'E's
+  uint32_t ex_stats[8] = {}, ex_epochs = 0;
+  bool have_ex = false, have_ex_stats = false;
+  std::map<char, uint64_t> ex_rej;
+  uint64_t ex_md_msgs = 0, ex_q = 0, ex_crossed = 0, ex_oe_in = 0;
+  Dist ex_lat;
+  for (auto& f : files) {
+    if (f.comp != tp::kCompExchange) continue;
+    have_ex = true;
+    Book book;
+    uint32_t epoch = 1, md_expect = 0;
+    bool md_sync = false;
+    uint8_t md_epoch = 0;
+    int last_md_dgram = -1;
+    std::map<uint64_t, uint64_t> pending_in;  // peer (ip << 16 | port) -> ts of the last OE input header
+    for (auto& r : f.recs) {
+      if (r.kind == tp::kLogHdr) {
+        const tp::Header h = hdr_of(r);
+        const uint64_t peer = uint64_t(r.peer_ip) << 16 | r.peer_port;
+        if (h.magic == tp::kMagicOE && r.code == 1) { pending_in[peer] = r.ts; ex_oe_in++; }
+        if (h.magic == tp::kMagicOE && r.code == 2) {
+          auto it = pending_in.find(peer);
+          if (it != pending_in.end()) { ex_lat.add(double(r.ts - it->second)); pending_in.erase(it); }
+        }
+        if (h.magic == tp::kMagicMD && r.code == 2 && int(r.dgram_id) != last_md_dgram) {  // one check per datagram
+          last_md_dgram = r.dgram_id;
+          const bool snap = h.flags & tp::kFlagSnapshot;
+          if (!md_sync) { md_sync = true; md_epoch = h.epoch; md_expect = h.seq; }
+          if (h.epoch != md_epoch) {
+            md_epoch = h.epoch;
+            if (h.seq != 1) V.add("exchange MD seq", "epoch %u starts at seq %u", h.epoch, h.seq);
+            md_expect = h.seq;
+          }
+          if (h.seq != md_expect) V.add("exchange MD seq", "datagram seq %u, expected %u%s", h.seq, md_expect, snap ? " (snapshot)" : "");
+          md_expect = snap ? h.seq : h.seq + h.count;
+        }
+        continue;
+      }
+      if (r.kind == tp::kLogMdOut) {
+        const tp::Msg m = msg_of(r);
+        ex_md_msgs++;
+        std::string err;
+        if (!book.apply(m, err)) V.add("exchange MD vs L3 replay", "%s (log_seq %u)", err.c_str(), r.log_seq);
+        if (m.type == tp::kMdTop) {
+          ex_q++;
+          if (crossed(m.md_top)) { ex_crossed++; V.add("crossed book", "exchange Q sym %u bid %u >= ask %u", m.md_top.symbol, m.md_top.bid_px, m.md_top.ask_px); }
+        }
+        if (m.type == tp::kMdExec) {
+          const uint64_t k = uint64_t(epoch) << 32 | m.md_exec.match_id;
+          ex_match_md[k]++;
+          ex_match_qp[k] = uint64_t(m.md_exec.qty) << 32 | m.md_exec.price;
+        }
+        continue;
+      }
+      if (r.kind == tp::kLogOeOut) {
+        const tp::Msg m = msg_of(r);
+        if (m.type == tp::kRejected) ex_rej[char(m.rejected.reason)]++;
+        if (m.type == tp::kExecuted) {
+          const auto& e = m.executed;
+          const uint64_t k = uint64_t(epoch) << 32 | e.match_id;
+          (e.liquidity == tp::kLiqAdded ? ex_match_a : ex_match_r)[k]++;
+          const uint64_t qp = uint64_t(e.qty) << 32 | e.price;
+          auto it = ex_match_oe_qp.find(k);
+          if (it == ex_match_oe_qp.end()) ex_match_oe_qp[k] = qp;
+          else if (it->second != qp) V.add("fill consistency", "match %u: the two OE E differ (%u@%u)", e.match_id, e.qty, e.price);
+          if (r.peer_port == trader_port) ex_to_trader.push_back({e.order_ref, e.match_id, e.qty, e.price, e.side, e.symbol});
+        }
+        continue;
+      }
+      if (r.kind == tp::kLogState && r.code == 1) {  // engine CLEAR done: the book must be empty, a new epoch starts
+        if (!book.ords.empty()) V.add("exchange CLEAR", "%zu orders left in the L3 replay after CLEAR", book.ords.size());
+        epoch++;
+        ex_epochs++;
+      }
+      if (r.kind == tp::kLogError && r.code >= 0x0110 && r.code <= 0x0117)
+        V.add("exchange transport drop", "code 0x%04x from port %u", r.code, r.peer_port);
+      if (r.kind == tp::kLogStats && r.code == 1) { std::memcpy(ex_stats, r.msg, sizeof ex_stats); have_ex_stats = true; }
+    }
+  }
+  uint64_t ex_fills = 0;
+  for (auto& kv : ex_match_md) {
+    ex_fills++;
+    const int a = ex_match_a[kv.first], rr = ex_match_r[kv.first];
+    if (ex_match_oe_qp.count(kv.first) && ex_match_oe_qp[kv.first] != ex_match_qp[kv.first])
+      V.add("fill consistency", "match %u: OE E and MD E differ in qty/price", uint32_t(kv.first));
+    if (kv.second != 1 || a != 1 || rr != 1)
+      V.add("fill consistency", "epoch %u match %u: %d MD E, %d resting E, %d aggressor E (want 1/1/1)",
+            uint32_t(kv.first >> 32), uint32_t(kv.first), kv.second, a, rr);
+  }
+  for (auto& kv : ex_match_a)
+    if (!ex_match_md.count(kv.first)) V.add("fill consistency", "match %u has an OE E but no MD E", uint32_t(kv.first));
+
+  // ================= trader =================
+  bool have_tr = false;
+  int64_t tr_pos[tp::kNumSymbols] = {}, tr_maxabs[tp::kNumSymbols] = {};
+  uint32_t tr_maxpos[tp::kNumSymbols] = {};
+  int64_t slack[tp::kNumSymbols] = {};
+  int64_t edge_b[tp::kNumSymbols] = {}, edge_s[tp::kNumSymbols] = {};
+  uint64_t tr_orders = 0, tr_fills = 0, tr_fill_qty = 0, tr_md_gap = 0, tr_oe_dup = 0, tr_oe_gap = 0, tr_late = 0, tr_unm = 0,
+           tr_timeouts = 0, tr_crossed = 0, tr_dec_records = 0;
+  uint32_t tr_stats[8] = {}, tr_dec[8] = {};
+  bool have_tr_dec = false;
+  Dist t2t, rtt;
+  std::map<std::pair<uint32_t, uint32_t>, int> tr_seen;  // (order ref, match id) -> times received
+  std::multiset<std::pair<uint32_t, uint32_t>> tr_fills_set;
+  for (auto& f : files) {
+    if (f.comp != tp::kCompTrader) continue;
+    have_tr = true;
+    std::map<uint16_t, uint64_t> out_hdr_ts;              // dgram id -> send ts
+    std::map<uint32_t, std::pair<uint32_t, uint8_t>> tok;  // token -> (fv at order, side)
+    std::map<uint32_t, uint64_t> tok_sent;
+    std::map<uint16_t, uint32_t> last_fired_fv;
+    for (auto& r : f.recs) {
+      if (r.kind == tp::kLogHdr && r.code == 2) { out_hdr_ts[r.dgram_id] = r.ts; continue; }
+      if (r.kind == tp::kLogDecision) {
+        tr_dec_records++;
+        if (r.code == 1) {
+          const tp::Msg o = msg_of(r);
+          tok[o.enter.token] = {r.peer_ip, o.enter.side};
+        }
+        continue;
+      }
+      if (r.kind == tp::kLogOeOut) {
+        const tp::Msg o = msg_of(r);
+        if (o.type != tp::kEnter) continue;
+        tr_orders++;
+        if (o.enter.tif != tp::kIoc) V.add("trader order", "token %u is not IOC", o.enter.token);
+        if (r.aux) t2t.add(double(r.aux) * t2t_scale);
+        auto h = out_hdr_ts.find(r.dgram_id);
+        tok_sent[o.enter.token] = h != out_hdr_ts.end() ? h->second : r.ts;
+        continue;
+      }
+      if (r.kind == tp::kLogOeIn) {
+        const tp::Msg m = msg_of(r);
+        uint32_t token;
+        std::memcpy(&token, m.raw + 8, 4);
+        auto ts = tok_sent.find(token);
+        if (ts != tok_sent.end()) { rtt.add(double(r.ts - ts->second)); tok_sent.erase(ts); }
+        if (m.type == tp::kExecuted) {
+          const auto& e = m.executed;
+          auto key = std::make_pair(e.order_ref, e.match_id);
+          if (++tr_seen[key] > 1) V.add("duplicate-counted fill", "trader received ref %08x match %u twice", e.order_ref, e.match_id);
+          tr_fills_set.insert(key);
+          tr_fills++;
+          tr_fill_qty += e.qty;
+          auto t = tok.find(e.token);
+          if (t != tok.end() && e.symbol < tp::kNumSymbols) {
+            if (t->second.second == tp::kBuy) edge_b[e.symbol] += (int64_t(t->second.first) - int64_t(e.price)) * e.qty;
+            else edge_s[e.symbol] += (int64_t(e.price) - int64_t(t->second.first)) * e.qty;
+          }
+        }
+        continue;
+      }
+      if (r.kind == tp::kLogMdIn) {
+        const tp::Msg m = msg_of(r);
+        if (m.type == tp::kMdTop && crossed(m.md_top)) { tr_crossed++; V.add("crossed book", "trader saw Q sym %u bid %u >= ask %u", m.md_top.symbol, m.md_top.bid_px, m.md_top.ask_px); }
+        continue;
+      }
+      if (r.kind == tp::kLogState && r.code == 1 && r.peer_ip == 4 && r.peer_port < tp::kNumSymbols) tr_maxpos[r.peer_port] = r.aux;
+      if (r.kind == tp::kLogState && r.code == 3 && r.peer_port < tp::kNumSymbols) {
+        const uint16_t s = r.peer_port;
+        const int64_t p = int32_t(r.peer_ip);
+        tr_pos[s] = p;
+        tr_maxabs[s] = std::max<int64_t>(tr_maxabs[s], p < 0 ? -p : p);
+        if ((p < 0 ? -p : p) > int64_t(tr_maxpos[s]) + slack[s])
+          V.add("|pos| <= max_pos", "sym %u pos %lld > max_pos %u (+ %lld late/unmatched slack)", s, (long long)p, tr_maxpos[s], (long long)slack[s]);
+      }
+      if (r.kind == tp::kLogError) {
+        if (r.code == 3) tr_timeouts++;
+        if ((r.code == 4 || r.code == 5) && r.peer_port < tp::kNumSymbols) { slack[r.peer_port] += r.aux; (r.code == 4 ? tr_late : tr_unm)++; }
+        if (r.code == 0x0118) { tr_md_gap++; V.add("MD gaps = 0", "trader: MD seq gap, seq %u expected %u", r.peer_ip, r.peer_port); }
+        if (r.code == 0x0119) tr_oe_dup++;
+        if (r.code == 0x011A) { tr_oe_gap++; V.add("OE responses complete", "trader: OE response seq gap at %u", r.peer_ip); }
+        if (r.code == 0x011F) V.add("OE responses complete", "trader: OE response seq restart at %u (exchange restarted?)", r.peer_ip);
+        if (r.code >= 0x011B && r.code <= 0x011E)
+          V.add("trader transport drop", "shell code 0x%04x (bad FCS / IP fragment / RX buffer full / kill gate)", r.code);
+        if (r.code >= 0x0110 && r.code <= 0x0117) V.add("trader transport drop", "code 0x%04x", r.code);
+      }
+      if (r.kind == tp::kLogStats && r.code == 1) std::memcpy(tr_stats, r.msg, sizeof tr_stats);
+      if (r.kind == tp::kLogStats && r.code == 2) { std::memcpy(tr_dec, r.msg, sizeof tr_dec); have_tr_dec = true; }
+    }
+  }
+  // cross-check: the trader's fills are exactly the exchange's fills to the trader's session
+  if (have_ex && have_tr) {
+    std::multiset<std::pair<uint32_t, uint32_t>> ex_set;
+    int64_t ex_pos[tp::kNumSymbols] = {};
+    for (auto& x : ex_to_trader) {
+      ex_set.insert({x.ref, x.match});
+      if (x.sym < tp::kNumSymbols) ex_pos[x.sym] += x.side == tp::kBuy ? int64_t(x.qty) : -int64_t(x.qty);
+    }
+    for (auto& k : ex_set) if (!tr_fills_set.count(k)) V.add("trader fills = exchange fills", "exchange sent ref %08x match %u, trader never got it", k.first, k.second);
+    for (auto& k : tr_fills_set) if (!ex_set.count(k)) V.add("trader fills = exchange fills", "trader got ref %08x match %u, the exchange never sent it", k.first, k.second);
+    for (int s = 0; s < tp::kNumSymbols; s++)
+      if (ex_pos[s] != tr_pos[s]) V.add("position = exchange fills", "sym %d: trader pos %lld, exchange fills to the trader sum to %lld", s, (long long)tr_pos[s], (long long)ex_pos[s]);
+  }
+
+  // ================= clients =================
+  bool have_cl = false;
+  uint64_t cl_md_gap = 0, cl_l3 = 0, cl_drops = 0, cl_timeouts = 0, cl_cleanup = 0, cl_oegap = 0, cl_join = 0, cl_crossed = 0;
+  Dist cl_lat;
+  for (auto& f : files) {
+    if (f.comp != tp::kCompClient) continue;
+    have_cl = true;
+    for (auto& r : f.recs) {
+      if (r.kind == tp::kLogOeIn && r.aux) cl_lat.add(double(r.aux));
+      if (r.kind == tp::kLogMdIn) {
+        const tp::Msg m = msg_of(r);
+        if (m.type == tp::kMdTop && crossed(m.md_top)) { cl_crossed++; V.add("crossed book", "client saw Q sym %u bid %u >= ask %u", m.md_top.symbol, m.md_top.bid_px, m.md_top.ask_px); }
+      }
+      if (r.kind != tp::kLogError) continue;
+      switch (r.code) {
+        case 1: cl_timeouts++; V.add("client timeouts", "%s: timeout (token %u)", f.path.c_str(), r.peer_ip); break;
+        case 3:
+          if (r.peer_port == 2) { cl_join++; std::printf("  note: %s joined MD mid-stream (L3 check off for that epoch)\n", f.path.c_str()); }
+          else { cl_md_gap++; V.add("MD gaps = 0", "%s: MD %s at expected seq %u", f.path.c_str(), r.peer_port ? "went backwards" : "gap", r.peer_ip); }
+          break;
+        case 6: cl_l3++; V.add("client L3 check", "%s: L3 / snapshot mismatch at seq %u", f.path.c_str(), r.peer_ip); break;
+        case 8: cl_oegap++; V.add("OE responses complete", "%s: OE response seq gap", f.path.c_str()); break;
+        case 10: cl_cleanup++; V.add("client cleanup", "%s: flow cleanup left %u orders open", f.path.c_str(), r.peer_ip); break;
+        case 12: cl_drops++; V.add("socket drops", "%s: the kernel dropped %u datagrams (receive buffer)", f.path.c_str(), r.peer_ip); break;
+      }
+    }
+  }
+
+  // ================= summary =================
+  std::printf("\nsummary\n");
+  if (have_ex) {
+    std::printf("  exchange: %" PRIu64 " OE datagrams in, %" PRIu64 " fills (match ids), %" PRIu64 " MD messages (%" PRIu64 " Q), %u CLEARs\n",
+                ex_oe_in, ex_fills, ex_md_msgs, ex_q, ex_epochs);
+    if (have_ex_stats)
+      std::printf("            stats: orders %u fills %u cancels %u rejects %u live %u md_seq %u rx %u tx %u\n", ex_stats[0],
+                  ex_stats[1], ex_stats[2], ex_stats[3], ex_stats[4], ex_stats[5], ex_stats[6], ex_stats[7]);
+    std::string rj;
+    for (auto& kv : ex_rej) rj += std::string(1, kv.first) + "=" + std::to_string(kv.second) + " ";
+    std::printf("            rejects: %s\n", rj.empty() ? "none" : rj.c_str());
+    std::printf("            OE in -> first response (ns): %s\n", ex_lat.str("ns").c_str());
+  }
+  if (have_tr) {
+    std::printf("  trader:   %" PRIu64 " orders, %" PRIu64 " fills, qty %" PRIu64 ", timeouts %" PRIu64 ", late %" PRIu64 ", unmatched fills %" PRIu64 ", OE dups dropped %" PRIu64 "\n",
+                tr_orders, tr_fills, tr_fill_qty, tr_timeouts, tr_late, tr_unm, tr_oe_dup);
+    for (int s = 0; s < tp::kNumSymbols; s++)
+      if (tr_pos[s] || tr_maxabs[s] || edge_b[s] || edge_s[s])
+        std::printf("            sym %d: pos %lld (max |pos| %lld, max_pos %u), realised edge buy %lld sell %lld\n", s,
+                    (long long)tr_pos[s], (long long)tr_maxabs[s], tr_maxpos[s], (long long)edge_b[s], (long long)edge_s[s]);
+    if (have_tr_dec)
+      std::printf("            evaluations: fired %u edge %u poslim %u rate %u outst %u kill %u disabled %u unknown %u (%" PRIu64 " 0x10 records)\n",
+                  tr_dec[0], tr_dec[1], tr_dec[2], tr_dec[3], tr_dec[4], tr_dec[5], tr_dec[6], tr_dec[7], tr_dec_records);
+    std::printf("            tick-to-trade (ns): %s\n", t2t.str("ns").c_str());
+    std::printf("            order -> first response (ns): %s\n", rtt.str("ns").c_str());
+  }
+  if (have_cl) {
+    std::printf("  clients:  request -> first response (ns): %s\n", cl_lat.str("ns").c_str());
+    if (cl_join) std::printf("            %" PRIu64 " mid-stream join(s)\n", cl_join);
+  }
+  std::printf("\ninvariants\n");
+  const char* checks[] = {"crossed book", "|pos| <= max_pos", "MD gaps = 0", "duplicate-counted fill",
+                          "trader fills = exchange fills", "position = exchange fills", "fill consistency",
+                          "exchange MD seq", "exchange MD vs L3 replay", "exchange CLEAR", "OE responses complete",
+                          "client L3 check", "client timeouts", "client cleanup", "socket drops", "log records lost",
+                          "exchange transport drop", "trader transport drop", "trader order", "mixed components"};
+  for (auto c : checks) {
+    auto it = V.count.find(c);
+    std::printf("  %-32s %s\n", c, it == V.count.end() ? "ok" : (std::to_string(it->second) + " VIOLATION(S)").c_str());
+  }
+  const uint64_t total = V.total();
+  std::printf("\n%s: %" PRIu64 " violation(s)\n", total ? "FAIL" : "PASS", total);
+  if (!json.empty()) {
+    FILE* j = std::fopen(json.c_str(), "w");
+    if (j) {
+      std::fprintf(j, "{\"pass\": %s, \"violations\": {", total ? "false" : "true");
+      bool first = true;
+      for (auto& kv : V.count) { std::fprintf(j, "%s\"%s\": %" PRIu64, first ? "" : ", ", kv.first.c_str(), kv.second); first = false; }
+      std::fprintf(j, "}, \"exchange_fills\": %" PRIu64 ", \"trader_orders\": %" PRIu64 ", \"trader_fills\": %" PRIu64 ", \"positions\": [%lld, %lld, %lld, %lld]}\n",
+                   ex_fills, tr_orders, tr_fills, (long long)tr_pos[0], (long long)tr_pos[1], (long long)tr_pos[2], (long long)tr_pos[3]);
+      std::fclose(j);
+    }
+  }
+  return total ? 1 : 0;
+}
