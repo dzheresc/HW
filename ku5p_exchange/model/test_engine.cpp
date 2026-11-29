@@ -139,6 +139,9 @@ static void test_rejects() {
   h.X(0, r3, 4, 0x99);                                check_reject(h, 'W', 'X');
   CHECK_EQ(h.out.oe[0].msg.rejected.token, 0x99u);
   h.X(2, r3, 4);                                      check_reject(h, 'R', 'X');  // R before W
+  for (uint16_t u : {0, 99, 100, 109, 65535}) {          // any other user id is not the owner
+    h.X(0, r3, u);                                    check_reject(h, 'W', 'X');
+  }
   h.O(tp::kBuy, 0, 1200, 5);                          // fills r3 completely
   h.X(0, r3, 3);                                      check_reject(h, 'R', 'X');  // gone after a full fill
   // unknown types
@@ -151,7 +154,7 @@ static void test_rejects() {
   CHECK_EQ(h.out.oe[0].msg.rejected.token, 0x55u);
   m.type = 'A';                                       // an exchange->client type sent to the exchange
   h.raw(m);                                           check_reject(h, 'T', 'A');
-  CHECK_EQ(h.me.stats().rejects, 28u);
+  CHECK_EQ(h.me.stats().rejects, 33u);
 }
 
 static void test_refs_and_slots() {
@@ -206,7 +209,8 @@ static void test_band_edges() {
   CHECK_EQ(h.out.log.size(), 1u);
   CHECK_EQ(h.out.log[0].kind, tp::kLogError);
   CHECK_EQ(h.out.log[0].code, kEvBandIgnored);
-  CHECK_EQ(h.out.log[0].aux, 7000u);
+  CHECK_EQ(h.out.log[0].peer_ip, 7000u);
+  CHECK_EQ(h.out.log[0].peer_port, 1);
   CHECK_EQ(h.me.band_base(1), 5000u);
   h.X(1, r);
   h.O(tp::kSell, 1, 5200, 1); r = h.ref();                    // only an ask resting: still ignored
@@ -457,7 +461,7 @@ static void test_clear() {
   CHECK(h.out.new_epoch);
   CHECK_EQ(h.me.epoch(), 2);
   CHECK_EQ(h.oe_types(), std::string("CCCCCC"));
-  CHECK_EQ(h.md_types(), std::string("XQXXXXXQ"));
+  CHECK_EQ(h.md_types(), std::string("XXXXXXQQ"));       // all cancels first, then one Q per symbol
   // symbol 0 first, then symbol 1: bids best first (c, d at 1450, then b), then asks (a, f at 1500)
   std::vector<uint32_t> refs;
   for (auto& o : h.out.oe) refs.push_back(o.msg.canceled.order_ref);
@@ -468,11 +472,11 @@ static void test_clear() {
     CHECK_EQ(h.out.oe[i].dst, tags[i]);
     CHECK_EQ(h.out.oe[i].msg.canceled.reason, tp::kCxlKilled);
     CHECK_EQ(h.out.oe[i].msg.canceled.token, toks[i]);   // the order's own token
-    CHECK_EQ(h.out.md[i < 1 ? 0 : i + 1].md_cancel.order_ref, refs[i]);
+    CHECK_EQ(h.out.md[i].md_cancel.order_ref, refs[i]);
   }
   CHECK_EQ(h.out.oe[4].msg.canceled.qty, 1u);            // a had 1 left
-  CHECK_EQ(h.out.md[1].md_top.flags, 0);
-  CHECK_EQ(h.out.md[1].md_top.symbol, 0);
+  CHECK_EQ(h.out.md[6].md_top.flags, 0);
+  CHECK_EQ(h.out.md[6].md_top.symbol, 0);
   CHECK_EQ(h.out.md[7].md_top.symbol, 1);
   CHECK_EQ(h.out.log.back().kind, tp::kLogState);
   CHECK_EQ(h.out.log.back().code, kEvClear);
@@ -495,12 +499,17 @@ static void test_book_full() {
   H h(3);
   h.O(tp::kBuy, 0, 1100, 1);
   h.O(tp::kBuy, 1, 1100, 1);
-  CHECK_EQ(h.out.log.back().kind, tp::kLogMdOut);
   h.O(tp::kSell, 2, 1200, 2); uint32_t s = h.ref();      // full now (the slots are shared by all symbols)
-  CHECK_EQ(h.out.log.back().kind, tp::kLogState);
-  CHECK_EQ(h.out.log.back().code, kEvBookFullOn);
+  auto full_events = [&] { int n = 0; for (auto& r : h.out.log) n += r.kind == tp::kLogState && r.code == kEvBookFull; return n; };
+  CHECK_EQ(full_events(), 0);                            // full is only logged at the first 'F'
   h.O(tp::kBuy, 3, 1100, 1);                             check_reject(h, 'F', 'O');
+  CHECK_EQ(full_events(), 1);
+  CHECK_EQ(h.out.log.back().code, kEvBookFull);
+  CHECK_EQ(h.out.log.back().peer_port, 3);               // symbol of the rejected order
+  CHECK_EQ(h.out.log.back().aux, 3u);                    // capacity
+  CHECK_EQ(h.out.log.back().msg[0], 'O');                // the input message
   h.O(tp::kBuy, 2, 1200, 1);                             check_reject(h, 'F', 'O');  // would fill: still 'F'
+  CHECK_EQ(full_events(), 0);                            // not again until a slot is free
   h.O(tp::kBuy, 2, 1200, 1, tp::kIoc);                   check_reject(h, 'F', 'O');  // IOC needs a slot too
   h.O(tp::kBuy, 2, 1200, 0, tp::kIoc);                   check_reject(h, 'Q', 'O');  // Q before F
   h.me.set_halt(3, true, h.now, h.out);
@@ -508,10 +517,70 @@ static void test_book_full() {
   h.me.set_halt(3, false, h.now, h.out);
   h.O(tp::kBuy, 3, 1, 1);                                check_reject(h, 'P', 'O');  // P before F
   h.X(2, s);                                             // one slot free
-  CHECK_EQ(h.out.log.back().code, kEvBookFullOff);
   h.O(tp::kBuy, 3, 1100, 1);                             CHECK_EQ(h.oe_types(), std::string("A"));
-  CHECK_EQ(h.out.log.back().code, kEvBookFullOn);
   h.O(tp::kBuy, 3, 1100, 1);                             check_reject(h, 'F', 'O');
+  CHECK_EQ(full_events(), 1);                            // first 'F' since a slot was last free
+}
+
+static void test_ctrl() {
+  g_test = "CTRL";
+  H h;
+  tp::Msg c{};
+  auto ctrl = [&](uint8_t type, uint16_t sym = 0, uint8_t b1 = 0, uint32_t base = 0, uint8_t lane = 2) -> Output& {
+    std::memset(c.raw, 0, 32);
+    c.raw[0] = type; c.raw[1] = b1;
+    std::memcpy(c.raw + 4, &sym, 2);
+    std::memcpy(c.raw + 12, &base, 4);
+    h.me.process_ctrl(c, lane, ++h.now, h.out);
+    h.feed();
+    return h.out;
+  };
+  auto rec = [&]() -> const tp::LogRecord& { return h.out.log.at(0); };
+  ctrl(kCtrlHalt, 1, 1);
+  CHECK(h.me.halted(1)); CHECK_EQ(h.out.log.size(), 1u);
+  CHECK_EQ(rec().kind, tp::kLogState); CHECK_EQ(rec().code, kEvHalt); CHECK_EQ(rec().peer_ip, 1u);
+  CHECK_EQ(rec().peer_port, 1); CHECK_EQ(rec().aux, 0u); CHECK_EQ(rec().port, 2); CHECK_EQ(rec().ts, h.now);
+  CHECK(std::memcmp(rec().msg, c.raw, 32) == 0); CHECK_EQ(rec().component, tp::kCompExchange);
+  ctrl(kCtrlHalt, 1, 0);
+  CHECK(!h.me.halted(1)); CHECK_EQ(rec().peer_ip, 0u);
+  ctrl(kCtrlHalt, 4, 1);                                   // symbol >= NSYM
+  CHECK_EQ(rec().kind, tp::kLogError); CHECK_EQ(rec().code, kEvBadCtrl); CHECK_EQ(rec().peer_ip, uint32_t('H'));
+  CHECK_EQ(rec().peer_port, 4);
+  ctrl('Z', 3);                                            // unknown CTRL type
+  CHECK_EQ(rec().kind, tp::kLogError); CHECK_EQ(rec().code, kEvBadCtrl); CHECK_EQ(rec().peer_ip, uint32_t('Z'));
+  CHECK(h.out.oe.empty() && h.out.md.empty());
+  ctrl(kCtrlBand, 2, 0, 3000);
+  CHECK_EQ(h.me.band_base(2), 3000u);
+  CHECK_EQ(rec().kind, tp::kLogState); CHECK_EQ(rec().code, kEvBand); CHECK_EQ(rec().peer_ip, 3000u);
+  CHECK_EQ(rec().peer_port, 2);
+  ctrl(kCtrlBand, 7, 0, 3000);                             // symbol >= NSYM: ignored
+  CHECK_EQ(rec().kind, tp::kLogError); CHECK_EQ(rec().code, kEvBandIgnored); CHECK_EQ(rec().peer_port, 7);
+  h.O(tp::kSell, 2, 3100, 4);
+  ctrl(kCtrlBand, 2, 0, 5000);                             // orders resting: ignored
+  CHECK_EQ(rec().code, kEvBandIgnored); CHECK_EQ(rec().peer_ip, 5000u); CHECK_EQ(h.me.band_base(2), 3000u);
+  ctrl(kCtrlSnapshot);
+  CHECK(h.out.snapshot); CHECK(h.out.log.empty()); CHECK(h.out.oe.empty());
+  CHECK_EQ(h.md_types(), std::string("QQQQ"));
+  for (uint16_t s = 0; s < tp::kNumSymbols; s++) CHECK_EQ(h.out.md[s].md_top.symbol, s);
+  CHECK_EQ(h.out.md[2].md_top.flags, tp::kTopAskValid);
+  CHECK_EQ(h.out.md[2].md_top.ask_px, 3100u); CHECK_EQ(h.out.md[2].md_top.ask_qty, 4u);
+  CHECK_EQ(h.out.md[0].md_top.flags, 0); CHECK_EQ(h.out.md[0].md_top.ts, h.now);
+  ctrl(kCtrlClear);
+  CHECK(h.out.new_epoch); CHECK(!h.out.snapshot);
+  CHECK_EQ(h.md_types(), std::string("XQ"));
+  CHECK_EQ(h.out.log.back().kind, tp::kLogState); CHECK_EQ(h.out.log.back().code, kEvClear);
+  CHECK_EQ(h.out.log.back().peer_ip, 1u); CHECK_EQ(h.out.log.back().aux, 1u); CHECK_EQ(h.out.log.back().port, 2);
+  CHECK_EQ(h.out.log.back().msg[0], 'K');
+  // LogOptions off: only the engine's state / error events, as the HLS core's log_out
+  h.me.log_opts.copies = false;
+  h.me.log_opts.decisions = false;
+  h.O(tp::kSell, 0, 1100, 5);
+  h.O(tp::kBuy, 0, 1100, 9, tp::kIoc);
+  h.O(tp::kBuy, 0, 1100, 0);
+  CHECK(h.out.log.empty());
+  CHECK_EQ(h.oe_types(), std::string("J"));
+  ctrl(kCtrlHalt, 0, 1);
+  CHECK_EQ(h.out.log.size(), 1u);
 }
 
 static void test_logging() {
@@ -558,6 +627,7 @@ int main() {
   test_cancel();
   test_clear();
   test_book_full();
+  test_ctrl();
   test_logging();
   std::printf("%s: %d checks, %d failed\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
   return g_fails ? 1 : 0;

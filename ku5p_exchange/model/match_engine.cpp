@@ -42,6 +42,7 @@ int32_t MatchEngine::alloc() {
 }
 
 void MatchEngine::release(int32_t s) {
+  full_logged_ = false;  // a slot is free again: the next 'F' logs a book-full event
   if (slots_[s].live) live_--;
   slots_[s].live = false;
   free_.push_back(s);
@@ -112,6 +113,7 @@ void MatchEngine::log_event(uint8_t kind, uint16_t code, uint64_t now, uint32_t 
   r.ts = now;
   r.component = tp::kCompExchange;
   r.kind = kind;
+  r.port = lane_;
   r.code = code;
   r.peer_ip = w20;
   r.peer_port = w24;
@@ -122,6 +124,7 @@ void MatchEngine::log_event(uint8_t kind, uint16_t code, uint64_t now, uint32_t 
 
 void MatchEngine::emit_oe(Tag dst, const tp::Msg& m, uint64_t now, Output& out) {
   out.oe.push_back({dst, m});
+  if (!log_opts.copies) return;
   auto r = zero<tp::LogRecord>();
   r.ts = now;
   r.component = tp::kCompExchange;
@@ -135,15 +138,7 @@ void MatchEngine::emit_oe(Tag dst, const tp::Msg& m, uint64_t now, Output& out) 
 
 void MatchEngine::emit_md(const tp::Msg& m, uint64_t now, Output& out) {
   out.md.push_back(m);
-  log_event(tp::kLogMdOut, 0, now, 0, 0, m.raw, out);
-}
-
-void MatchEngine::full_state(uint64_t now, Output& out) {
-  bool f = !slot_free();
-  if (f != full_) {
-    full_ = f;
-    log_event(tp::kLogState, f ? kEvBookFullOn : kEvBookFullOff, now, 0, live_, nullptr, out);
-  }
+  if (log_opts.copies) log_event(tp::kLogMdOut, 0, now, 0, 0, m.raw, out);
 }
 
 void MatchEngine::reject(const tp::Msg& in, uint8_t reason, Tag tag, uint64_t now, Output& out) {
@@ -156,12 +151,14 @@ void MatchEngine::reject(const tp::Msg& in, uint8_t reason, Tag tag, uint64_t no
   std::memcpy(&j.token, in.raw + 8, 4);
   j.ts = now;
   st_.rejects++;
-  log_event(tp::kLogDecision, kEvReject, now, 0, reason, in.raw, out);
+  decision(kEvReject, now, 0, reason, in.raw, out);
   emit_oe(tag, as_msg(j), now, out);
 }
 
 void MatchEngine::process(const tp::Msg& in, Tag tag, uint64_t now, Output& out) {
   out.clear();
+  lane_ = tag_lane(tag);
+  if (log_opts.copies) {
   auto r = zero<tp::LogRecord>();
   r.ts = now;
   r.component = tp::kCompExchange;
@@ -171,10 +168,10 @@ void MatchEngine::process(const tp::Msg& in, Tag tag, uint64_t now, Output& out)
   r.peer_port = tag_port(tag);
   std::memcpy(r.msg, in.raw, 32);
   out.log.push_back(r);
+  }
   if (in.type == tp::kEnter) enter(in.enter, tag, now, out);
   else if (in.type == tp::kCancel) cancel(in.cancel, tag, now, out);
   else reject(in, tp::kRejType, tag, now, out);
-  full_state(now, out);
 }
 
 void MatchEngine::enter(const tp::Enter& o, Tag tag, uint64_t now, Output& out) {
@@ -186,7 +183,14 @@ void MatchEngine::enter(const tp::Enter& o, Tag tag, uint64_t now, Output& out) 
   Sym& S = sym_[o.symbol];
   if (S.halted) return reject(in, tp::kRejHalted, tag, now, out);
   if (o.price < S.base || o.price - S.base >= tp::kBandTicks) return reject(in, tp::kRejPrice, tag, now, out);
-  if (!slot_free()) return reject(in, tp::kRejFull, tag, now, out);  // IOC included: the slot is taken at arrival
+  if (!slot_free()) {  // IOC included: the slot is taken at arrival
+    reject(in, tp::kRejFull, tag, now, out);
+    if (!full_logged_) {
+      full_logged_ = true;
+      log_event(tp::kLogState, kEvBookFull, now, 0, cap_, in.raw, out, o.symbol);
+    }
+    return;
+  }
 
   const int32_t s = alloc();
   Slot& ns = slots_[s];
@@ -199,7 +203,7 @@ void MatchEngine::enter(const tp::Enter& o, Tag tag, uint64_t now, Output& out) 
   ns.tag = tag;
   const uint32_t ref = ns.ref;
   st_.orders++;
-  log_event(tp::kLogDecision, kEvAccept, now, ref, uint32_t(s), in.raw, out);
+  decision(kEvAccept, now, ref, uint32_t(s), in.raw, out);
   auto a = zero<tp::Accepted>();
   a.type = tp::kAccepted;
   a.side = o.side;
@@ -258,7 +262,7 @@ void MatchEngine::enter(const tp::Enter& o, Tag tag, uint64_t now, Output& out) 
     me.qty = fill;
     me.match_id = mid;
     me.ts = now;
-    log_event(tp::kLogDecision, kEvMatch, now, ref, mid, &me, out);
+    decision(kEvMatch, now, ref, mid, &me, out);
     emit_oe(rs.tag, as_msg(er), now, out);
     emit_oe(tag, as_msg(ea), now, out);
     emit_md(as_msg(me), now, out);
@@ -280,7 +284,7 @@ void MatchEngine::enter(const tp::Enter& o, Tag tag, uint64_t now, Output& out) 
     ma.price = o.price;
     ma.qty = leaves;
     ma.ts = now;
-    log_event(tp::kLogDecision, kEvRest, now, ref, uint32_t(s), &ma, out);
+    decision(kEvRest, now, ref, uint32_t(s), &ma, out);
     emit_md(as_msg(ma), now, out);
   } else {
     if (leaves) {  // IOC remainder
@@ -294,7 +298,7 @@ void MatchEngine::enter(const tp::Enter& o, Tag tag, uint64_t now, Output& out) 
       c.order_ref = ref;
       c.ts = now;
       st_.cancels++;
-      log_event(tp::kLogDecision, kEvIocCancel, now, ref, leaves, in.raw, out);
+      decision(kEvIocCancel, now, ref, leaves, in.raw, out);
       emit_oe(tag, as_msg(c), now, out);
     }
     release(s);
@@ -332,7 +336,7 @@ void MatchEngine::cancel(const tp::Cancel& x, Tag tag, uint64_t now, Output& out
   mx.remaining = 0;
   mx.ts = now;
   st_.cancels++;
-  log_event(tp::kLogDecision, kEvUserCancel, now, o.ref, o.qty, in.raw, out);
+  decision(kEvUserCancel, now, o.ref, o.qty, in.raw, out);
   emit_oe(tag, as_msg(c), now, out);  // to the session that sent the X
   emit_md(as_msg(mx), now, out);
   Sym& S = sym_[x.symbol];
@@ -343,14 +347,13 @@ void MatchEngine::cancel(const tp::Cancel& x, Tag tag, uint64_t now, Output& out
   if (!same_top(before, after)) emit_md(as_msg(after), now, out);
 }
 
-void MatchEngine::clear(uint64_t now, Output& out) {
-  out.clear();
+void MatchEngine::do_clear(const tp::Msg& in, uint64_t now, Output& out) {
   const uint32_t n = live_;
-  // Old epoch: symbols ascending, bids then asks, best price first, oldest first; then one 'Q' per symbol
-  // that had orders.
+  // Old epoch: symbols ascending, bids then asks, best price first, oldest first.
+  bool had[tp::kNumSymbols] = {};
   for (uint16_t sym = 0; sym < tp::kNumSymbols; sym++) {
     Sym& S = sym_[sym];
-    const tp::MdTop before = top(sym, now);
+    had[sym] = S.bid.count || S.ask.count;
     for (int side = 0; side < 2; side++) {
       const bool bid = side == 0;
       Side& sd = bid ? S.bid : S.ask;
@@ -381,38 +384,80 @@ void MatchEngine::clear(uint64_t now, Output& out) {
         release(s);
       }
     }
-    const tp::MdTop after = top(sym, now);
-    if (!same_top(before, after)) emit_md(as_msg(after), now, out);
   }
+  // then one 'Q' per symbol that had orders, after all the cancels (protocol.md "CLEAR")
+  for (uint16_t sym = 0; sym < tp::kNumSymbols; sym++)
+    if (had[sym]) emit_md(as_msg(top(sym, now)), now, out);
   // New epoch: match id, free list and high-water mark restart; slot generations do not.
   epoch_ = epoch_ >= 255 ? 1 : epoch_ + 1;
   next_match_ = 1;
   free_.clear();
   hwm_ = 0;
+  full_logged_ = false;
   out.new_epoch = true;
-  log_event(tp::kLogState, kEvClear, now, 0, n, nullptr, out, epoch_);
-  full_state(now, out);
+  log_event(tp::kLogState, kEvClear, now, next_match_, n, in.raw, out);
 }
 
-bool MatchEngine::set_band(uint16_t sym, uint32_t base, uint64_t now, Output& out) {
+
+// CTRL messages (HLS core encoding): 'K' CLEAR; 'B' band base (symbol u16 @4, base u32 @12); 'H' halt (symbol
+// u16 @4, byte 1 = 1 halt / 0 resume); 'S' snapshot (one 'Q' per symbol). Anything else: log 0x30/2.
+void MatchEngine::process_ctrl(const tp::Msg& in, uint8_t lane, uint64_t now, Output& out) {
   out.clear();
-  Sym& S = sym_[sym];
-  // Applied only while both books of the symbol are empty; otherwise ignored and logged (kind 0x30).
-  // MODEL-CHOICE: a base whose band would pass 2^32-1 is ignored the same way.
-  if (S.bid.count || S.ask.count || base > 0xFFFFFFFFu - (tp::kBandTicks - 1)) {
-    log_event(tp::kLogError, kEvBandIgnored, now, sym, base, nullptr, out);
-    return false;
+  lane_ = lane;
+  uint16_t sym;
+  uint32_t base;
+  std::memcpy(&sym, in.raw + 4, 2);
+  std::memcpy(&base, in.raw + 12, 4);
+  switch (in.type) {
+    case kCtrlClear: do_clear(in, now, out); break;
+    case kCtrlBand: {
+      // Applied only while both books of the symbol are empty; otherwise ignored and logged (kind 0x30).
+      // MODEL-CHOICE: a base whose band would pass 2^32-1 is ignored the same way.
+      if (sym >= tp::kNumSymbols || sym_[sym].bid.count || sym_[sym].ask.count ||
+          base > 0xFFFFFFFFu - (tp::kBandTicks - 1)) {
+        log_event(tp::kLogError, kEvBandIgnored, now, base, 0, in.raw, out, sym);
+      } else {
+        sym_[sym].base = base;
+        log_event(tp::kLogState, kEvBand, now, base, 0, in.raw, out, sym);
+      }
+      break;
+    }
+    case kCtrlHalt:
+      if (sym >= tp::kNumSymbols) { log_event(tp::kLogError, kEvBadCtrl, now, in.type, 0, in.raw, out, sym); break; }
+      sym_[sym].halted = in.raw[1] != 0;
+      log_event(tp::kLogState, kEvHalt, now, sym_[sym].halted, 0, in.raw, out, sym);
+      break;
+    case kCtrlSnapshot:
+      for (uint16_t s = 0; s < tp::kNumSymbols; s++) {  // not logged by the engine: the logger copies MD
+        tp::MdTop q = top(s, now);
+        tp::Msg m;
+        std::memcpy(m.raw, &q, 32);
+        out.md.push_back(m);
+      }
+      out.snapshot = true;
+      break;
+    default: log_event(tp::kLogError, kEvBadCtrl, now, in.type, 0, in.raw, out, sym);
   }
-  S.base = base;
-  log_event(tp::kLogState, kEvBand, now, sym, base, nullptr, out);
-  return true;
 }
 
-void MatchEngine::set_halt(uint16_t sym, bool halted, uint64_t now, Output& out) {
-  out.clear();
-  sym_[sym].halted = halted;
-  log_event(tp::kLogState, kEvHalt, now, sym, halted, nullptr, out);
+static tp::Msg ctrl_msg(uint8_t type, uint16_t sym = 0, uint8_t b1 = 0, uint32_t base = 0) {
+  tp::Msg m;
+  std::memset(m.raw, 0, 32);
+  m.raw[0] = type;
+  m.raw[1] = b1;
+  std::memcpy(m.raw + 4, &sym, 2);
+  std::memcpy(m.raw + 12, &base, 4);
+  return m;
 }
+void MatchEngine::clear(uint64_t now, Output& out, uint8_t lane) { process_ctrl(ctrl_msg(kCtrlClear), lane, now, out); }
+bool MatchEngine::set_band(uint16_t sym, uint32_t base, uint64_t now, Output& out, uint8_t lane) {
+  process_ctrl(ctrl_msg(kCtrlBand, sym, 0, base), lane, now, out);
+  return out.log.size() == 1 && out.log[0].kind == tp::kLogState;
+}
+void MatchEngine::set_halt(uint16_t sym, bool halted, uint64_t now, Output& out, uint8_t lane) {
+  process_ctrl(ctrl_msg(kCtrlHalt, sym, halted ? 1 : 0), lane, now, out);
+}
+void MatchEngine::snapshot(uint64_t now, Output& out, uint8_t lane) { process_ctrl(ctrl_msg(kCtrlSnapshot), lane, now, out); }
 
 std::vector<MatchEngine::RestingOrder> MatchEngine::book(uint16_t sym) const {
   std::vector<RestingOrder> v;

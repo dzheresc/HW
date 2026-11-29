@@ -6,9 +6,10 @@
 //   tx::MatchEngine me;                      // band base kDefaultBandBase for every symbol, 16384 slots
 //   tx::Output out;
 //   me.process(msg, tag, now_ns, out);       // one OE input message (client -> exchange)
-//   me.clear(now_ns, out);                   // operator CLEAR
-//   me.set_band(sym, base, now_ns, out);     // PCIe band write (ignored unless both books are empty)
-//   me.set_halt(sym, on, now_ns, out);       // PCIe halt write
+//   me.process_ctrl(ctrl, lane, now_ns, out); // CTRL message from the register block: 'K' CLEAR, 'B' band,
+//                                            // 'H' halt, 'S' snapshot (same encoding as the HLS core)
+//   me.clear(now_ns, out); me.set_band(sym, base, now_ns, out); me.set_halt(sym, on, now_ns, out);
+//                                            // wrappers that build the CTRL message
 // `out` is cleared, then filled with the OE responses (each with its destination session tag), the MD messages
 // in publishing order (no header or sequence numbers: the transport adds them) and the engine's log records
 // (log_seq and dgram_id = 0: the logger fills them in). Points the spec leaves open are marked "MODEL-CHOICE"
@@ -40,31 +41,45 @@ struct Output {
   std::vector<tp::Msg> md;           // market data, in publishing order
   std::vector<tp::LogRecord> log;    // log records, in order
   bool new_epoch = false;            // CLEAR: everything above is in the old epoch; then epoch +1, MD seq 1
-  void clear() { oe.clear(); md.clear(); log.clear(); new_epoch = false; }
+  bool snapshot = false;             // 'S': md holds one 'Q' per symbol for a SNAPSHOT datagram
+  void clear() { oe.clear(); md.clear(); log.clear(); new_epoch = false; snapshot = false; }
 };
 
-// Exchange log event codes (proposal for the ku5p_exchange README, see model/README.md)
+// CTRL message types (byte 0 of a CTRL container; not protocol message types). Same as the HLS core.
+enum : uint8_t { kCtrlClear = 'K', kCtrlBand = 'B', kCtrlHalt = 'H', kCtrlSnapshot = 'S' };
+
+// Exchange log event codes (model/README.md). The 0x20 / 0x30 engine events are the HLS core's table, field for
+// field: component 1, port = the input's lane, msg = the input message (CTRL container or OE message).
 enum : uint16_t {
-  // kind 0x10 decision; peer_ip = order ref (0 if none), aux = see below, msg = the input message
+  // kind 0x20 state change
+  kEvClear = 1,       // peer_ip = 1 (next match id), aux = orders canceled
+  kEvBand = 2,        // peer_ip = base, peer_port = symbol
+  kEvHalt = 3,        // peer_ip = 1 halted / 0 resumed, peer_port = symbol
+  kEvBookFull = 4,    // first 'F' since a slot was last free: peer_port = symbol, aux = capacity
+  // kind 0x30 error (engine)
+  kEvBandIgnored = 1, // orders resting, symbol >= NSYM, or band past 2^32-1: peer_ip = base, peer_port = symbol
+  kEvBadCtrl = 2,     // unknown CTRL type, or halt for symbol >= NSYM: peer_ip = type, peer_port = symbol
+  // kind 0x30 error / drop, transport (exsim / RTL front end); numbered from 16 to stay clear of the engine's
+  kEvBadMagic = 16, kEvBadVersion = 17, kEvBadLength = 18, kEvBadCount = 19, kEvUnknownPort = 20,
+  kEvSessionsFull = 21, kEvInputFull = 22, kEvSocket = 23,
+  // kind 0x10 decision (model / exsim only; the HLS core leaves these to the logger tap): msg = the input
   kEvReject = 1,      // aux = reason char
-  kEvAccept = 2,      // aux = slot
+  kEvAccept = 2,      // peer_ip = order ref, aux = slot
   kEvMatch = 3,       // peer_ip = aggressor ref, aux = match id, msg = the MD 'E'
-  kEvRest = 4,        // aux = slot, msg = the MD 'A'
-  kEvIocCancel = 5,   // aux = canceled qty
-  kEvUserCancel = 6,  // aux = canceled qty
-  // kind 0x20 state change; peer_ip = symbol where it applies, aux = value
-  kEvBookFullOn = 1, kEvBookFullOff = 2,  // aux = live orders
-  kEvHalt = 3,                            // aux = 1 halted / 0 running
-  kEvBand = 4,                            // aux = new base
-  kEvClear = 5,                           // aux = orders canceled, peer_port = new epoch
-  // kind 0x30 error / drop (engine: band write ignored; the rest come from the transport, exsim / RTL)
-  kEvBandIgnored = 1,                     // peer_ip = symbol, aux = requested base
-  kEvBadMagic = 2, kEvBadVersion = 3, kEvBadLength = 4, kEvBadCount = 5, kEvUnknownPort = 6,
-  kEvSessionsFull = 7, kEvInputFull = 8, kEvSocket = 9,
+  kEvRest = 4,        // peer_ip = order ref, aux = slot, msg = the MD 'A'
+  kEvIocCancel = 5,   // peer_ip = order ref, aux = canceled qty
+  kEvUserCancel = 6,  // peer_ip = order ref, aux = canceled qty
   // kind 0x05 datagram header
   kEvHdrIn = 1, kEvHdrOut = 2,
   // kind 0x40 stats
   kEvStats = 1,
+};
+
+// Which log records the engine itself writes. All on for exsim; an HLS comparison can keep only the state /
+// error events (the core leaves message copies and decisions to the RTL logger tap).
+struct LogOptions {
+  bool copies = true;     // kinds 0x01 / 0x02 / 0x03
+  bool decisions = true;  // kind 0x10
 };
 
 struct Stats {
@@ -76,9 +91,12 @@ class MatchEngine {
   explicit MatchEngine(uint32_t capacity = tp::kOrderSlots, uint32_t band_base = tp::kDefaultBandBase);
 
   void process(const tp::Msg& in, Tag tag, uint64_t now, Output& out);
-  void clear(uint64_t now, Output& out);
-  bool set_band(uint16_t sym, uint32_t base, uint64_t now, Output& out);  // false: ignored (book not empty)
-  void set_halt(uint16_t sym, bool halted, uint64_t now, Output& out);
+  void process_ctrl(const tp::Msg& ctrl, uint8_t lane, uint64_t now, Output& out);
+  void clear(uint64_t now, Output& out, uint8_t lane = 0);
+  bool set_band(uint16_t sym, uint32_t base, uint64_t now, Output& out, uint8_t lane = 0);  // false: ignored
+  void set_halt(uint16_t sym, bool halted, uint64_t now, Output& out, uint8_t lane = 0);
+  void snapshot(uint64_t now, Output& out, uint8_t lane = 0);
+  LogOptions log_opts;
 
   // Inspection (tests, invariant checks, exsim)
   struct RestingOrder {
@@ -139,14 +157,18 @@ class MatchEngine {
   void emit_md(const tp::Msg& m, uint64_t now, Output& out);
   void log_event(uint8_t kind, uint16_t code, uint64_t now, uint32_t w20, uint32_t aux, const void* msg,
                  Output& out, uint16_t w24 = 0);
-  void full_state(uint64_t now, Output& out);
+  void decision(uint16_t code, uint64_t now, uint32_t w20, uint32_t aux, const void* msg, Output& out) {
+    if (log_opts.decisions) log_event(tp::kLogDecision, code, now, w20, aux, msg, out);
+  }
+  void do_clear(const tp::Msg& in, uint64_t now, Output& out);
 
   uint32_t cap_;
   std::vector<Slot> slots_;
   std::vector<int32_t> free_;  // LIFO of released slots
   uint32_t hwm_ = 0;           // next never-used slot
   uint32_t live_ = 0;
-  bool full_ = false;
+  bool full_logged_ = false;  // a book-full event was logged and no slot has been released since
+  uint8_t lane_ = 0;          // lane of the current input (log records)
   uint32_t next_match_ = 1;
   uint8_t epoch_ = 1;
   Sym sym_[tp::kNumSymbols];

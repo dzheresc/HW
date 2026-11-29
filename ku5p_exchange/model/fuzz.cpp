@@ -366,8 +366,13 @@ struct Fuzz {
     next_match = 1;
     sfree.clear();
     shwm = 0;
-    // one 'Q' per symbol that had orders, after that symbol's 'X's
+    // one 'Q' per symbol that had orders, after all the 'X's
     size_t nx = 0;
+    bool seen_q = false;
+    for (auto& m : out.md) {
+      if (m.type == tp::kMdTop) seen_q = true;
+      else if (seen_q) return fail("CLEAR: MD 'X' after a 'Q'");
+    }
     for (uint16_t s = 0; s < tp::kNumSymbols; s++) {
       const bool had = before[s].flags != 0;
       int q = 0;
