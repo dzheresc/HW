@@ -361,7 +361,8 @@ goes to the host over PCIe; `order_client` writes the same records to a file.
 
 Ordering: message-copy records are taken **at the engine boundary**: input messages when the engine
 accepts them, outputs when it emits them, so `log_seq` order is the processing order. An **input**
-datagram's header record (0x05) comes immediately before its message records. **Output** message
+datagram's header record (0x05) precedes its message records; other records (outputs of an earlier
+message of the same datagram) may come in between, and all of them are linked by `dgram_id`. **Output** message
 records are logged once (when the engine emits them) and linked to their datagram(s) by `dgram_id`;
 the output header record is written when the datagram is flushed, so it may follow its message
 records, and MD gets one header record per destination copy (all with the same `dgram_id`). Every PCIe write that changes

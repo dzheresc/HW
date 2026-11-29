@@ -12,8 +12,8 @@
 //                                            // wrappers that build the CTRL message
 // `out` is cleared, then filled with the OE responses (each with its destination session tag), the MD messages
 // in publishing order (no header or sequence numbers: the transport adds them) and the engine's log records
-// (log_seq and dgram_id = 0: the logger fills them in). Points the spec leaves open are marked "MODEL-CHOICE"
-// in match_engine.cpp and listed in model/README.md.
+// (log_seq and dgram_id = 0: the logger fills them in). Every rule follows protocol.md; there are no
+// open points left in the engine.
 #pragma once
 #include <cstdint>
 #include <vector>

@@ -171,7 +171,7 @@ static void test_refs_and_slots() {
   h.X(0, R(0));
   h.O(tp::kSell, 1, 1300, 1);  CHECK_EQ(h.ref(), R(0, 2));      // last released first
   h.O(tp::kSell, 1, 1300, 1);  CHECK_EQ(h.ref(), R(1, 2));
-  // one fill that empties both orders: the resting slot is released first, then the aggressor's (MODEL-CHOICE)
+  // one fill that empties both orders: the resting slot is released first, then the aggressor's (protocol.md)
   h.X(0, R(3));                                                  // free list: [3]
   h.O(tp::kBuy, 1, 1300, 1, tp::kIoc);  CHECK_EQ(h.ref(), R(3, 2));  // takes 3; frees resting 0, then 3
   h.O(tp::kBuy, 2, 1100, 1);  CHECK_EQ(h.ref(), R(3, 3));
@@ -541,6 +541,12 @@ static void test_ctrl() {
   CHECK_EQ(rec().kind, tp::kLogState); CHECK_EQ(rec().code, kEvHalt); CHECK_EQ(rec().peer_ip, 1u);
   CHECK_EQ(rec().peer_port, 1); CHECK_EQ(rec().aux, 0u); CHECK_EQ(rec().port, 2); CHECK_EQ(rec().ts, h.now);
   CHECK(std::memcmp(rec().msg, c.raw, 32) == 0); CHECK_EQ(rec().component, tp::kCompExchange);
+  ctrl(kCtrlHalt, 1, 0);
+  CHECK(!h.me.halted(1)); CHECK_EQ(rec().peer_ip, 0u);
+  for (uint8_t b : {0x02, 0x80, 0xFF}) {                   // any nonzero halt byte means halted (protocol.md)
+    ctrl(kCtrlHalt, 1, b);
+    CHECK(h.me.halted(1)); CHECK_EQ(rec().peer_ip, 1u);
+  }
   ctrl(kCtrlHalt, 1, 0);
   CHECK(!h.me.halted(1)); CHECK_EQ(rec().peer_ip, 0u);
   ctrl(kCtrlHalt, 4, 1);                                   // symbol >= NSYM

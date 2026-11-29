@@ -56,14 +56,11 @@ me.log_opts = {false, false};                // only the engine's state/error ev
 - For HLS comparisons, mask `ts` as protocol.md says. Everything else (refs, slots, match ids, response
   and MD order, log record content) is meant to be bit-exact.
 
-## Points the spec does not pin down (MODEL-CHOICE in the code)
+## Formerly open points (now in protocol.md)
 
-1. **Slot release order inside one event** matters, because the free list is LIFO. The model releases
-   a resting order's slot as soon as a fill empties it, in matching order. The aggressor's slot is
-   released after matching, on a full fill or after the `'C'` `'I'`. So when one fill empties both
-   orders, the resting slot goes on the free list first and the aggressor's slot is reused first.
-2. A band base whose band would pass 2^32-1 (`base > 2^32 - 4096`) is ignored like a band write on a
-   non-empty book (kind 0x30).
+Both are settled in protocol.md (57032fb, 6ca1920), and the model follows them:
+- the slot release order inside one event ("Order refs, slots and match ids");
+- the band-overflow rule and the nonzero halt byte ("Matching rules").
 
 ## Log event codes
 
