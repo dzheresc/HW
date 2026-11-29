@@ -2,7 +2,7 @@
 
 The first live session runs oec on zlab against `ku5p_exchange` on the KU5P card, over KU5P QSFP lane 2 ↔ zlab ConnectX-3 port A (`ens6`).
 
-This file covers only the client side and log capture. Loading or flashing the KU5P is a separate step with its own gates (architecture.md "Bench"). Nothing here changes the hardware.
+Sections 1-5 cover the client side and log capture; sections 6-8 add exchange control, the K7 trader and a first trading session. Loading or flashing the KU5P is a separate step with its own gates (architecture.md "Bench"). **Sections 1-5 change nothing on the FPGAs; sections 6-8 change FPGA state** (exchange and trader registers): see the ⚠ marks.
 
 **Session name:** pick it **once**, on the VM, and set the same value in every shell you use, including each zlab/oldgamer login:
 
@@ -144,3 +144,145 @@ Afterwards, copy both directories to the VM and merge the logs there:
 
 - **Clock offset:** the client's ts is CLOCK_REALTIME ns, while the exchange's is ns since the FPGA's reset. `--offset` applies to the next file. Take it from one known pair: the client's `OE-out O enter ... tok T` and the exchange's `OE-in O enter ... tok T`. Then `OFF ≈ ts_client − ts_exchange` (this includes the one-way wire time, a few µs).
 - **Gaps:** `log-dump` warns about `log_seq` gaps per file. Together with exlog's summary that tells whether the exchange log is complete. For replay it must be.
+
+## 6. Exchange control (exctl, oldgamer)
+
+`exctl` (ku5p_exchange/host, PR #39) writes the exchange's control registers. Every write is read back until the applied value matches, for up to 10 ms; a mismatch is `FAIL ... not applied`, exit 1. Run it as root on oldgamer; it refuses any card that isn't ku5p_exchange. Deploy it the same way as exlog: `scp ~/work/HW/ku5p_exchange/host/build/exctl oldgamer:exlog/`. `-n` prints the writes it would do and writes nothing.
+
+    sudo ~/exlog/exctl show          # read-only: epoch, SNAP_MS, LOG_CTRL, bands, halts, MD destinations
+
+**Before trading** (read-only checks, compare with the reset values in ku5p_exchange/README.md):
+- **Bands:** every symbol is `10000 .. 14095`, which is what oec's flow and the trader parameters below assume. Changing one is a ⚠ write, `sudo ~/exlog/exctl band SYM BASE`. The exchange refuses it while orders rest on that symbol (`FAIL ... not applied`).
+- **Halts:** no symbol is halted. ⚠ `exctl halt SYM on|off`; a halted symbol rejects new orders with `'J'` `'H'` and still accepts cancels.
+- **MD destinations:** both lanes are on, port 9100, with these addresses:
+
+  | lane | ip | mac | consumer |
+  |---|---|---|---|
+  | 1 | 10.20.0.1 | 02:4B:37:00:00:6E | K7 trader (SFP A) |
+  | 2 | 10.30.0.2 | 24:8A:07:6E:19:B0 | zlab `ens6` (oec md) |
+
+  If one differs (⚠ state-changing), set it with:
+
+      sudo ~/exlog/exctl md 1 ip=10.20.0.1 mac=02:4B:37:00:00:6E port=9100 on
+      sudo ~/exlog/exctl md 2 ip=10.30.0.2 mac=24:8A:07:6E:19:B0 port=9100 on
+
+  While its fields change, an enabled lane is disabled first and re-enabled last, so no MD goes to a half-written destination.
+- **SNAP_MS:** must be 1, the 1 ms snapshot heartbeat that both consumers rely on after a gap. ⚠ `exctl snap-ms N`; 0 (off) is for bring-up only.
+
+⚠ **CLEAR:** `sudo ~/exlog/exctl clear --yes` cancels **every** resting order of **every** session, the K7 trader's and oec's included. The epoch changes, and MD seq, order refs, match ids and the session table restart.
+- **Warn first:** warn the lead and R3 before using it, and note the time in `notes.txt`.
+- **What it does:** exctl writes `"CLR!"` and waits until `EPOCH` has changed; it refuses without `--yes`.
+- **Logs:** `exlog` keeps draining across a CLEAR, because log_seq doesn't restart.
+- **Consumers:** `oec md` reports the epoch change, and the trader marks its tops unknown until the next `'Q'`.
+
+## 7. K7 trader (trctl / trlog, oldgamer)
+
+The trader runs on the K7 card in oldgamer (PCI 02:00.0, 10ee:7022). SFP A is 10.20.0.1, KU5P lane 1, with the exchange at 10.20.0.2 / 02:4B:55:00:02:01. Orders go out from source port 9200 as user 100.
+
+- **Map:** R3's `k7_trader/README.md` has the map and owns the design.
+- **Tools:** `trlog` drains the trader's log and shows its counters. `trctl` (PR #39) writes its parameters with the same read-back (it polls the applied value, which lags the write; a grown `WR_LOST` or a set STATUS bit 1 means **lost**, exit 1).
+- **Deploy:** copy both to `~/trlog/` on oldgamer.
+
+### 7.1 Hand-off: loading the trader (R3)
+
+The K7 card is shared with R3's session (work-3-e5), and R3 does the JTAG load. **Send R3 a heads-up first, and wait for its OK.** R3 also needs to know that nobody is draining or writing the K7 at that moment; stop any running `trlog` by its PID first.
+
+The load is volatile over JTAG (R3's procedure, from k7_trader/README.md "Load"):
+1. PCI remove 02:00.0.
+2. Run `program.tcl` with `build/top.bit`; it uses the hw_server on oldgamer.
+3. Rescan the PCI bus.
+
+`fpgaflash -b k7 reboot` returns the card to its flash image afterwards.
+
+After R3 reports it loaded, check it read-only:
+
+    sudo ~/trlog/trctl show          # refuses unless ID K7PC, VERSION 0x0011xxxx, MAGIC "TRDR"
+                                     # expect: KILL off, USER 100, RATE 1/ms, SFP A link up, all symbols disabled
+    sudo ~/trlog/trlog --stats       # counters, T2T, POS / EDGE, WR_LOST 0
+
+### 7.2 Bring-up order
+
+The order is chosen so that the trader can't trade on half-written settings: kill first, kill off last. All steps are ⚠ state-changing.
+
+    T="sudo $HOME/trlog/trctl"
+    $T kill on                                   # 1. orders are dropped at the kill gate from now on
+    $T set 0 fv=12060 edge=2 clip=5 max_pos=50   # 2. per symbol (one line per symbol used)
+    $T user 100                                  # 3. user id in the trader's orders (bots 100..109)
+    $T rate 5                                    #    max orders per ms (resets to 1)
+    $T ack-timeout 1000                          #    us; a symbol whose order gets no final answer is disabled
+    $T show                                      # 4. check: exchange 10.20.0.2  02:4B:55:00:02:01
+    #    if not: $T ex-ip 10.20.0.2 ; $T ex-mac 02:4B:55:00:02:01
+    $T enable 0 on                               # 5. refused while clip or max_pos is 0
+    $T kill off                                  # 6. last: the trader may now send orders
+
+- `set` on an enabled symbol disables it first and re-enables it last. It leaves the symbol disabled if any write was not applied or if clip/max_pos is 0.
+- Each step prints `set ... old -> new`. Any `FAIL` (exit 1): stop there, leave kill on, and check with `trctl show`.
+- **`kill off` may FAIL** until #31's kill-release fix lands in the loaded build: the release goes through the shell's write queue and can read back late or not at all. If `trctl kill off` reports FAIL, **don't retry it**. Leave the trader killed, note it in `notes.txt` and report it to the lead and R3; the session then runs without the trader (steps 1-2 of §8 only).
+
+### 7.3 What to watch
+
+Run the trader's drainer next to exlog. The two use separate per-card locks, so they can run at the same time.
+
+    ssh oldgamer "cd $R || exit 1; sudo nohup ~/trlog/trlog -o tr.log --follow > trlog.out 2>&1 < /dev/null & echo \$! > trlog.pid"
+    ssh oldgamer "sudo ~/trlog/trlog --stats"    # read-only, works while the drainer runs
+
+- **Decisions:** `trlog --decode` (or `oec log-dump tr.log` afterwards) shows each evaluation, for example `eval sym 0 B fired fv 12060 qty 5`. A reason is logged only when it changes: edge-not-met, position-limit, rate-limit, order-outstanding, kill-switch, disabled, top-unknown.
+- **Positions:** `position sym 0 = 15 (fill qty 5)` on every fill. In `--stats`, the `pos` column and `edge_buy` / `edge_sell` give the realised edge per symbol.
+- **Tick-to-trade:** in `--stats`, count, min, max and mean, in cycles and ns, plus the histogram. Expect tens of cycles; the simulation gave 21-33.
+- **Health:** `SEQ_GAPS` 0, `RX_DROPS` 0, `WR_LOST` 0, `REJECTS` low, and `trlog.out` without log_seq gaps.
+
+### 7.4 Emergency stop
+
+    sudo ~/trlog/trctl kill on        # verified: polls until KILL reads 1, exit 0
+
+- **Verify:** `trctl kill on` exits 0 only once KILL reads back 1. The trader then sends no more orders: in `trlog --stats`, `ORDERS` stops growing and `KILL_DROPS` counts the orders the gate dropped.
+- **If trctl fails** (exit 1 or 2):
+  1. `sudo ~/exlog/exctl halt SYM on` for each symbol. The exchange then rejects every new order with `'H'`, and cancels still work.
+  2. Last resort: `sudo ~/ku5p_pcie/bin/fpgaflash -b k7 reboot` returns the K7 to its flash image, which isn't a trader. This needs R3's OK, as for any load.
+- **Afterwards:** kill stays on until the bring-up order of 7.2 is run again, ending with `kill off`.
+
+## 8. First trading session (outline)
+
+Everything is in one session dir `$R` ("Session name" at the top), and every process has its own log. The prerequisites are merged: exctl/trctl (#39), trlog's trader map (#36) and simcheck (trading_sim, #38). The lead and R3 are told before step 1.
+
+**§8 as written requires the HLS strategy core** (hls's `k7_trader/hls/strategy`, in progress) in the loaded K7 build. That core enforces the rate limit, one outstanding order per symbol and the ack timeout. R3's shell (PR #31) currently carries a **stub core**, which has none of the three: with the parameters below it would keep firing and **overshoot max_pos**. Check which core the loaded build has before step 3.
+- **HLS strategy core loaded:** use the parameters as written.
+- **Only the stub is loaded:** in step 3 use `set 0 fv=12060 edge=2 clip=1 max_pos=5` and `rate 1`.
+  - **Expect** a possible overshoot of a few lots past 5, because orders are already in flight when the limit is reached.
+  - **Watch** `position sym 0 = ...` in trlog and run `trctl kill on` (step 5) as soon as the position reaches 5; don't wait for the limit to stop it.
+  - **Report** the overshoot in `notes.txt`. simcheck's |pos| ≤ max_pos check will flag it, and with the stub that is expected.
+
+1. **Exchange up:**
+   - check with `exctl show` (bands 10000.., no halts, MD lanes 1+2 on, SNAP_MS 1) and `exlog --stats > stats-before.txt`;
+   - start `exlog -o ex.log --follow` (PID file);
+   - on zlab, start `oec --log md.log md --top --check` (window 1, before any order).
+2. **Liquidity:** on zlab, `oec --log flow.log flow --syms 0 --rate 50 --duration 300 --seed 1` rests a ladder around mid 12048 (asks from 12049). Wait until `md --top` shows a stable two-sided book.
+3. **Trader on, with a mispriced fv:**
+   - `trctl show` and `trlog --stats > tr-stats-before.txt`;
+   - start `trlog -o tr.log --follow` (PID file);
+   - run 7.2 with `set 0 fv=12060 edge=2 clip=5 max_pos=50` (stub core: `clip=1 max_pos=5`, `rate 1`, see above). Every ask up to 12058 is now `fv − edge` or less: the trader should buy IOC at once.
+4. **Observe fills:**
+   - `trlog` shows `fired` evaluations and positions rising by up to 5 per fill;
+   - `md --top` shows the asks being taken and flow refilling them;
+   - the flow status lines show `E` fills.
+
+   With the HLS core the position must stop at 50 (position-limit evaluations), and then no more orders go out for symbol 0. With the stub, kill at 5 (above).
+5. **Kill:** `trctl kill on` (7.4). Check that `ORDERS` stays constant for a few seconds while flow keeps running.
+6. **Wind down:**
+   - let flow finish (it cleans up its resting orders) and quit `md` (Ctrl-C, keep its summary);
+   - `trlog --stats > tr-stats-after.txt` and `exlog --stats > stats-after.txt`;
+   - stop both drainers by their PIDs (`sudo kill -INT $(cat $R/exlog.pid)`, the same for `trlog.pid`).
+
+   The trader's position stays as it is: that's the trader's state, not an open order.
+   - **Leave the trader safe:** kill on (step 5) and every symbol disabled (`trctl enable 0 off`, and the same for any other symbol used). `trctl show` must then read KILL ON and all four symbols off; copy that output into `notes.txt`.
+   - **Hand the K7 back to R3:** tell R3 the session is over. Include the trader's final state (kill on, all symbols disabled, the final positions from `trlog --stats`), and that our trlog has stopped (its PID file is in `$R`).
+7. **Collect** both session dirs on the VM (section 5), then:
+
+       cd ~/tsim
+       simcheck --t2t-scale 6.4 oldgamer-$S/ex.log oldgamer-$S/tr.log zlab-$S/flow.log zlab-$S/md.log > simcheck-$S.txt; echo rc=$?
+       oec log-dump zlab-$S/flow.log zlab-$S/md.log --offset $OFF_EX oldgamer-$S/ex.log --offset $OFF_TR oldgamer-$S/tr.log --rel > merged-$S.txt
+
+   - **simcheck invariants:** no crossed book, |pos| ≤ max_pos, trader fills = the exchange's fills to port 9200, final position = the signed sum of those fills, MD seq consecutive, the L3 replay matches every `'Q'`, no log_seq gaps, no transport drops, and every trader order IOC.
+   - **What to report:** exit 0 means a clean run. Put the summary (fills, position, realised edge, t2t p50/p99) in `notes.txt` with any violation.
+   - **`--t2t-scale 6.4`:** converts the K7's counted cycles to ns: 6.4 ns per counted edge (32/5, protocol.md), the same scale as the exchange's 156.25 MHz count, although the K7 clock is gated.
+   - **Offsets:** `OFF_EX` and `OFF_TR` come from one token or order each, as in section 5; the trader's ts is its card's own clock.
