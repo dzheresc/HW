@@ -43,13 +43,16 @@ interface and exact rules", decided 2026-11-29. In short:
 - **Ack timeout:** `ack_timeout_us` (param 19, BAR0 E3C, default 1000 µs; 0 = never) disables the
   symbol until the next enable write. Late responses still move the position.
 - **Realised edge:** per side, against the fv at order time.
+- **Decision records (dedup):** a 0x10 record is written only when the order fires, or when the reason changed
+  for that symbol. Every evaluation is counted in `stats().decisions[code]`. `log_opts.all_decisions`
+  writes every record, as a test aid.
 
 `on_word(msg, flags16, now, out, rx_ts)` takes the core's 16-bit input flags directly. `out.aux[i]` is the
 t2t start of order i (low 32 bits of `rx_ts`, or 0 for a parameter-triggered order).
 
 ## Log codes (core range 1..0xFF; 0x0100+ belong to the shell)
 
-Component 2, `port` 0 (SFP A). Message copies: 0x04 MD in, 0x01 OE in, 0x02 OE out (with `aux` =
+Component 2, `port` 0 (SFP A). Decision records are deduped (see Rules). Message copies: 0x04 MD in, 0x01 OE in, 0x02 OE out (with `aux` =
 tick-to-trade). Headers: 0x05 code 1 in, 2 out.
 
 | kind | code | name | peer_ip | peer_port | aux | byte 11 | msg |
@@ -70,13 +73,18 @@ tick-to-trade). Headers: 0x05 code 1 in, 2 out.
 | 0x30 | 2 | bad parameter (id or symbol) | param id | symbol | value | | |
 | 0x30 | 3 | order timeout (symbol disabled until the next enable write) | token | symbol | filled qty so far | | |
 | 0x30 | 4 | late response to a timed-out order (position still updated) | token | symbol | fill qty (0 if not an `'E'`) | | the response |
-| 0x30 | 16..19, 23 | transport drops (as the exchange: bad magic, version, length, count; socket) | peer | peer port | value | | first 32 bytes |
-| 0x30 | 24 | MD sequence gap (trsim) | seq received | expected seq (low 16) | messages lost | | |
+| 0x20 | 0x0100 | register write (shell / trsim) | BAR0 offset | | value | | |
+| 0x20 | 0x0101 | MD epoch change (shell / trsim) | old epoch | | new epoch | | |
+| 0x30 | 0x0110..0x0113, 0x0117 | transport drops (shell / trsim; same codes as the exchange: bad magic, version, length, count; socket) | peer | peer port | value | | first 32 bytes |
+| 0x30 | 0x0118 | MD sequence gap (shell / trsim; **provisional number**) | seq received | expected seq (low 16) | messages lost | | |
 | 0x40 | 1 | stats (trsim, every 100 ms) | OE datagrams in | drops | datagrams out | | u32: orders, fills, filled qty, rejects, gaps, epochs, timeouts, MD datagrams |
+| 0x40 | 2 | decision counters (trsim, every 100 ms) | late responses | | unmatched | | u32: evaluations by reason 1..8 (fired, edge, position, rate, outstanding, kill, disabled, unknown) |
 
 Parameter ids: 1 fv, 2 edge, 3 clip, 4 max_pos, 5 enable, 16 kill, 17 user, 18 rate, 19 ack_timeout_us. R3's shell
-also logs 0x20/0x0100 register writes and 0x20/0x0101 MD epoch changes. trsim will log 0x0100 records once the
-trader's BAR0 offsets for fv..rate are published (only ACK_TIMEOUT = E3C is known now). On the FPGA, a PCIe
+also logs 0x20/0x0100 register writes and 0x20/0x0101 MD epoch changes, and trsim does the same. Every
+parameter goes through a register write with R3's map: E0C LOG_CTRL, E10 KILL, E14 USER, E18 RATE, E1C/E20
+EX_MAC, E24 T2T_CTRL, E3C ACK_TIMEOUT, and per symbol E40 + 0x14·s + {0 fv, 4 edge, 8 clip, C max_pos, 10 enable}.
+The per-symbol stride 0x14 is provisional until R3's k7_trader/README.md is pushed. On the FPGA, a PCIe
 write is also logged with its address (protocol.md).
 
 Log volume: a decision record per `'Q'`, so a quiet book with the 1 ms snapshots gives 4 records/ms (about
@@ -85,7 +93,7 @@ so v1 may need the log-control enable bit for kind 0x10, or to skip decisions on
 
 ## Checks
 
-- `test_strategy`: 181 checks. They cover:
+- `test_strategy`: 203 checks. They cover:
   - every decision code and the check order;
   - the edge boundaries (equal fires, one tick short doesn't), one-sided and empty books, and signed
     fv ± edge at both ends of u32;
@@ -96,6 +104,7 @@ so v1 may need the log-control enable bit for kind 0x10, or to skip decisions on
   - ack timeout (at, and one ns past, the limit; 0 = never; re-enable), late fills and the late final
     response;
   - `on_word` flag mapping and per-order aux;
+  - decision dedup per symbol (fired always logged; repeated reasons counted only);
   - unmatched responses, bad params, and log options.
 - `fuzz_strategy`: a separately written shadow trader predicts every decision (code, side, qty), every
   order (side, price, qty, user, token), the positions and the realised edge.
@@ -108,8 +117,8 @@ so v1 may need the log-control enable bit for kind 0x10, or to skip decisions on
     - one outstanding order per symbol;
     - nothing fires on an unknown top, under kill, or when disabled/timed out;
     - orders per window ≤ rate;
-    - one decision per evaluated symbol.
-- Results: 4 seeds × 10M events (2 without and 2 with `-shrink`) PASS, with about 1M orders, 29k timeouts
+    - every evaluation counted, and a 0x10 record exactly when the order fires or the reason changed.
+- Results (zlab, native g++ 13): 4 seeds × 10M events (2 without and 2 with `-shrink`) PASS, with about 1M orders, 29k timeouts
   and 145k late-fill qty checked exactly.
 - Mutation check: 21 strategy mutations (incl. the timeout boundary, the timeout latch, late fills,
   clip 0); every one is caught by the unit tests, and all but the timeout boundary by the fuzz.
@@ -122,11 +131,15 @@ so v1 may need the log-control enable bit for kind 0x10, or to skip decisions on
 
 - Defaults: exchange 127.0.0.1:9000, OE from 127.0.0.1:9200, MD on 127.0.0.1:9100, log
   `trsim-<date>.log` (appended).
-- stdin commands: `fv S V`, `edge S V`, `clip S V`, `maxpos S V`, `enable S 0|1`, `kill 0|1`, `user N`,
-  `rate N`, `acktimeout US`, `stats`, `quit`.
+- stdin commands:
+  - `w OFFSET VALUE` is a BAR0 register write. It is logged as 0x20/0x0100 and then applied;
+    LOG_CTRL takes effect before it is logged. RO and reserved offsets are ignored and not logged.
+  - Shorthands for those writes: `fv S V`, `edge S V`, `clip S V`, `maxpos S V`, `enable S 0|1`,
+    `kill 0|1`, `user N`, `rate N`, `acktimeout US`. The command-line params are register writes too.
+  - Also `stats` and `quit`.
 - It sends a `count = 0` OE heartbeat at start (to create the session), then one IOC per datagram.
 - MD receive follows protocol.md: magic/version/count/length validation; an epoch change → tops
-  unknown, expect seq 1; a seq gap → tops unknown plus a 0x30/24 record; `SNAPSHOT` datagrams don't
+  unknown, expect seq 1; a seq gap → tops unknown plus a 0x30/0x0118 record; an epoch change also logs 0x20/0x0101; `SNAPSHOT` datagrams don't
   advance seq, and a snapshot whose seq is above the expected one is a gap.
 - Tick-to-trade is ns from MD datagram receive to order send (software has no cycles), in `aux` of the
   OE-out copy.

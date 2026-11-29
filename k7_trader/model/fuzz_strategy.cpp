@@ -7,7 +7,8 @@
 //  - |pos| <= max_pos at all times (no shrink); with shrink, a buy never ends above +max_pos and a sell never below
 //    -max_pos
 //  - never more than one outstanding order per symbol; nothing fires on an unknown top, under kill, or disabled
-//  - orders per 1 ms window <= rate; every trigger yields exactly one decision per evaluated symbol
+//  - orders per 1 ms window <= rate; every evaluation is counted; a 0x10 record is written exactly when the order
+//    fires or the reason changed for that symbol (dedup)
 //  - position and realised edge equal the shadow's, which are computed from the fills it generated
 //  - order timeouts (ack_timeout_us, incl. 0 = never) and late responses: answers can be slow or lost
 #include <cstdarg>
@@ -39,6 +40,8 @@ struct Shadow {
   int64_t pos[NS] = {}, eb[NS] = {}, es[NS] = {};
   struct O { bool on = false; uint32_t token = 0, qty = 0, fv = 0; uint8_t side = 0; uint64_t sent = 0; } o[NS], late[NS];
   uint64_t n_timeout = 0, late_qty = 0;
+  uint16_t last_logged[NS] = {};  // reason of the last 0x10 record per symbol
+  uint32_t count[9] = {};         // every evaluation by reason
   // at the start of every input: an order older than ack_us without a final answer is dropped, its symbol disabled
   void timeouts(uint64_t now) {
     if (!ack_us) return;
@@ -107,17 +110,22 @@ struct Fuzz {
   bool check_call(const std::vector<int>& syms) {
     std::vector<const tp::LogRecord*> dec;
     for (auto& r : out.log) if (r.kind == tp::kLogDecision) dec.push_back(&r);
-    if (dec.size() != syms.size()) return fail("%zu decisions, want %zu", dec.size(), syms.size());
-    size_t oi = 0;
+    size_t oi = 0, di = 0;
     for (size_t i = 0; i < syms.size(); i++) {
       const int s = syms[i];
-      const uint32_t fv_before = sh.fv[s];
+      const uint32_t fv_now = sh.fv[s];
       Shadow::Expect e = sh.eval(s, now);
-      const tp::LogRecord& d = *dec[i];
       by_code[e.code]++;
-      if (d.code != e.code || d.peer_port != s || d.rsvd0 != e.side || d.aux != e.qty || d.peer_ip != fv_before)
-        return fail("symbol %d: decision %u side %c qty %u, want %u side %c qty %u", s, d.code, d.rsvd0 ? d.rsvd0 : '-',
-                    d.aux, e.code, e.side ? e.side : '-', e.qty);
+      sh.count[e.code]++;
+      // dedup: a record only when it fires or the reason changed for this symbol
+      if (e.code == kDecFired || e.code != sh.last_logged[s]) {
+        sh.last_logged[s] = e.code;
+        if (di >= dec.size()) return fail("symbol %d: decision %u not logged", s, e.code);
+        const tp::LogRecord& d = *dec[di++];
+        if (d.code != e.code || d.peer_port != s || d.rsvd0 != e.side || d.aux != e.qty || d.peer_ip != fv_now)
+          return fail("symbol %d: decision %u side %c qty %u, want %u side %c qty %u", s, d.code, d.rsvd0 ? d.rsvd0 : '-',
+                      d.aux, e.code, e.side ? e.side : '-', e.qty);
+      }
       if (e.code != kDecFired) continue;
       if (oi >= out.orders.size()) return fail("fired without an order");
       const auto& o = out.orders[oi++].enter;
@@ -136,6 +144,9 @@ struct Fuzz {
       schedule(s, o);
     }
     if (oi != out.orders.size()) return fail("orders without a fired decision");
+    if (di != dec.size()) return fail("%zu decision records, want %zu (dedup)", dec.size(), di);
+    for (int c = 1; c <= 8; c++)
+      if (st.stats().decisions[c] != sh.count[c]) return fail("decision counter %d: model %u shadow %u", c, st.stats().decisions[c], sh.count[c]);
     for (int s = 0; s < NS; s++) {
       if (st.position(s) != sh.pos[s]) return fail("position %d: model %lld shadow %lld", s, (long long)st.position(s), (long long)sh.pos[s]);
       if (st.outstanding(s).active != sh.o[s].on) return fail("outstanding %d differs", s);
@@ -277,6 +288,9 @@ struct Fuzz {
       st.on_param(kPEdge, uint16_t(s), 1, now, out); sh.edge[s] = 1;
       st.on_param(kPEnable, uint16_t(s), 1, now, out); sh.en[s] = true;
     }
+    // the setup writes above evaluated tops that were all unknown: each symbol logged "top unknown" once
+    for (int c = 1; c <= 8; c++) sh.count[c] = st.stats().decisions[c];
+    for (auto& l : sh.last_logged) l = kDecTopUnknown;
     for (step = 1; step <= n && !failed; step++) {
       now += chance(20) ? 1000000 + r(5000000) : 1 + r(300000);
       for (int s = 0; s < NS && !failed; s++)

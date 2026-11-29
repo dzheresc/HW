@@ -35,6 +35,7 @@ struct H {
   Strategy st;
   Output out;
   uint64_t now = 5 * MS;
+  H() { st.log_opts.all_decisions = true; }  // the directed tests look at every evaluation; test_dedup covers the rule
   void tick(uint64_t ns = MS) { now += ns; }
   Output& P(uint8_t id, uint16_t sym, uint32_t v) { st.on_param(id, sym, v, now, out); return out; }
   // symbol set up: fv, edge, clip, max_pos, enable
@@ -412,7 +413,47 @@ static void test_core_flags() {
   CHECK_EQ(h.st.stats().gaps, 1u); CHECK_EQ(h.st.stats().epochs, 1u);
 }
 
+static void test_dedup() {
+  g_test = "dedup";
+  H h;
+  h.st.log_opts.all_decisions = false;                     // the spec behaviour
+  h.setup(0, 1000, 0, 5, 100);                              // 5 param writes: top unknown, logged once
+  CHECK_EQ(h.st.stats().decisions[kDecTopUnknown], 5u);
+  h.Q(0, 900, 5, 1100, 5);                                  // edge not met: new reason, logged
+  CHECK_EQ(h.last_dec(), kDecEdgeNotMet);
+  for (int i = 0; i < 10; i++) { h.Q(0, 900, 5, 1100, 5); CHECK(h.dec().empty()); }  // same reason: counted only
+  CHECK_EQ(h.st.stats().decisions[kDecEdgeNotMet], 11u);
+  h.Q(0, 900, 5, 990, 5);                                   // fires: always logged
+  CHECK_EQ(h.last_dec(), kDecFired);
+  h.Q(0, 900, 5, 990, 5);                                   // outstanding: new reason
+  CHECK_EQ(h.last_dec(), kDecOutstanding);
+  h.Q(0, 900, 5, 990, 5);
+  CHECK(h.dec().empty());
+  h.E(0, 5, 990, 0);
+  h.tick();
+  h.Q(0, 900, 5, 990, 5);                                   // fires again: logged even though the last was a fire
+  CHECK_EQ(h.last_dec(), kDecFired);
+  h.E(0, 5, 990, 0);
+  h.tick();
+  h.Q(0, 900, 5, 990, 5);
+  CHECK_EQ(h.last_dec(), kDecFired);                        // fired twice in a row: both logged
+  h.E(0, 5, 990, 0);
+  h.P(kPKill, 0, 1);                                        // global: one record per symbol whose reason changed
+  CHECK(h.dec() == (std::vector<int>{kDecKill, kDecTopUnknown, kDecTopUnknown, kDecTopUnknown}));  // 1..3: first record
+  h.P(kPRate, 0, 5);                                        // nothing changed for anyone: no records
+  CHECK(h.dec().empty());
+  // symbols are deduped separately
+  h.setup(1, 1000, 0, 5, 100);
+  h.P(kPKill, 0, 0);
+  h.Q(1, 900, 5, 1100, 5);
+  CHECK_EQ(h.last_dec(), kDecEdgeNotMet);                   // symbol 1's first edge record, despite symbol 0's
+  uint32_t total = 0;
+  for (int c = 1; c <= 8; c++) total += h.st.stats().decisions[c];
+  CHECK(total > 30u);
+}
+
 int main() {
+  test_dedup();
   test_timeout_and_late();
   test_core_flags();
   test_unknown_disabled();

@@ -6,8 +6,8 @@
 //         [-v] [--quiet]
 //
 // Defaults: exchange 127.0.0.1:9000, OE source 127.0.0.1:9200, MD on 127.0.0.1:9100, log trsim-<date>.log.
-// stdin: fv S V | edge S V | clip S V | maxpos S V | enable S 0|1 | kill 0|1 | user N | rate N | acktimeout US |
-//        stats | quit
+// stdin: w OFFSET VALUE (BAR0 register write) | fv S V | edge S V | clip S V | maxpos S V | enable S 0|1 | kill 0|1 |
+//        user N | rate N | acktimeout US (shorthands for register writes) | stats | quit
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -62,10 +62,21 @@ sockaddr_in sa(uint32_t ip, uint16_t port) {
   return a;
 }
 
-// transport log codes (kind 0x30), same numbers as the exchange's transport codes (ku5p_exchange/README.md)
-enum : uint16_t { kEvBadMagic = 16, kEvBadVersion = 17, kEvBadLength = 18, kEvBadCount = 19, kEvSocket = 23,
-                  kEvMdGap = 24 };  // 24: MD sequence gap, aux = messages lost (expected seq in peer_port low bits)
-enum : uint16_t { kEvHdrIn = 1, kEvHdrOut = 2, kEvStats = 1 };
+// Shell codes (0x0100+; the RTL shell on the K7, trsim in software; protocol.md "Event code ranges")
+enum : uint16_t {
+  kEvRegWrite = 0x0100,  // kind 0x20: register write, peer_ip = BAR0 offset, aux = value
+  kEvMdEpoch = 0x0101,   // kind 0x20: MD epoch change, peer_ip = old epoch, aux = new epoch
+  kEvBadMagic = 0x0110, kEvBadVersion = 0x0111, kEvBadLength = 0x0112, kEvBadCount = 0x0113, kEvSocket = 0x0117,
+  kEvMdGap = 0x0118,     // kind 0x30: MD seq gap, peer_ip = seq received, peer_port = expected (low 16), aux = lost
+                         //   (provisional: protocol.md has no number for it yet)
+};
+enum : uint16_t { kEvHdrIn = 1, kEvHdrOut = 2, kEvStats = 1, kEvStatsDecisions = 2 };
+
+// Trader BAR0 registers (R3's shell; per-symbol stride 0x14 is provisional until k7_trader/README.md has the map)
+enum : uint32_t {
+  kRegLogCtrl = 0xE0C, kRegKill = 0xE10, kRegUser = 0xE14, kRegRate = 0xE18, kRegExMacLo = 0xE1C, kRegExMacHi = 0xE20,
+  kRegT2tCtrl = 0xE24, kRegAckTimeout = 0xE3C, kRegSym = 0xE40, kSymStride = 0x14,
+};
 
 struct TrSim {
   // config
@@ -82,6 +93,7 @@ struct TrSim {
   int oe_fd = -1, md_fd = -1;
   FILE* log = nullptr;
   uint32_t log_seq = 0, oe_seq = 0;
+  uint32_t log_ctrl = 0x1FF, ex_mac_lo = 0, ex_mac_hi = 0, t2t_ctrl = 0;
   uint16_t dgram_id = 0;
   bool have_md = false;
   uint8_t epoch = 0;
@@ -90,6 +102,14 @@ struct TrSim {
 
   uint16_t next_dgram() { if (++dgram_id == 0) dgram_id = 1; return dgram_id; }
   void write(tp::LogRecord r) {
+    int bit = -1;  // LOG_CTRL enable bit of the record's kind
+    switch (r.kind) {
+      case 0x01: bit = 0; break; case 0x02: bit = 1; break; case 0x03: bit = 2; break; case 0x04: bit = 3; break;
+      case 0x05: bit = 4; break; case 0x10: bit = 5; break; case 0x20: bit = 6; break; case 0x30: bit = 7; break;
+      case 0x40: bit = 8; break;
+    }
+    const bool always = r.kind == tp::kLogState && r.code == kEvRegWrite;  // register writes are always logged
+    if (!always && bit >= 0 && !(log_ctrl >> bit & 1)) return;
     r.log_seq = ++log_seq;
     if (log) fwrite(&r, sizeof r, 1, log);
   }
@@ -174,6 +194,9 @@ struct TrSim {
       expect = h.seq;
     } else if (h.epoch != epoch) {
       f.epoch_change = true;
+      tp::LogRecord er = rec(tp::kLogState, kEvMdEpoch, ts);
+      er.peer_ip = epoch; er.aux = h.epoch;
+      write(er);
       epoch = h.epoch;
       expect = 1;
     }
@@ -228,6 +251,10 @@ struct TrSim {
     std::memcpy(r.msg, w, sizeof w);
     r.peer_ip = oe_rx; r.peer_port = uint16_t(drops); r.aux = tx;
     write(r);
+    tp::LogRecord d = rec(tp::kLogStats, kEvStatsDecisions, r.ts);  // every evaluation by reason (0x10 is deduped)
+    std::memcpy(d.msg, &s.decisions[1], 8 * sizeof(uint32_t));
+    d.peer_ip = s.late; d.aux = s.unmatched;
+    write(d);
     if (log) fflush(log);
     if (print) {
       std::printf("stats: orders %u fills %u qty %u rejects %u gaps %u epochs %u timeouts %u late %u unmatched %u md %u drops %u |",
@@ -239,24 +266,57 @@ struct TrSim {
     }
   }
 
+  // A BAR0 register write (R3's map): RW registers are logged 0x20/0x0100 (peer_ip = offset, aux = value), then
+  // applied (the strategy gets its param_wr); LOG_CTRL is logged after it takes effect. Others: ignored, not logged.
+  void reg_write(uint32_t off, uint32_t v) {
+    const uint64_t ts = now_ns();
+    auto logw = [&] { tp::LogRecord r = rec(tp::kLogState, kEvRegWrite, ts); r.peer_ip = off; r.aux = v; write(r); };
+    static const uint8_t sym_ids[5] = {kPFv, kPEdge, kPClip, kPMaxPos, kPEnable};
+    if (off == kRegLogCtrl) { log_ctrl = v & 0x1FF; logw(); std::printf("LOG_CTRL = 0x%03x\n", log_ctrl); return; }
+    if (off == kRegExMacLo || off == kRegExMacHi || off == kRegT2tCtrl) {
+      logw();
+      (off == kRegExMacLo ? ex_mac_lo : off == kRegExMacHi ? ex_mac_hi : t2t_ctrl) = v;  // no effect in software
+      return;
+    }
+    uint8_t id = 0;
+    uint16_t sym = 0;
+    if (off == kRegKill) id = kPKill;
+    else if (off == kRegUser) id = kPUser;
+    else if (off == kRegRate) id = kPRate;
+    else if (off == kRegAckTimeout) id = kPAckTimeout;
+    else if (off >= kRegSym && off < kRegSym + kSymStride * tp::kNumSymbols && (off & 3) == 0) {
+      sym = uint16_t((off - kRegSym) / kSymStride);
+      id = sym_ids[((off - kRegSym) % kSymStride) / 4];
+    }
+    if (!id) { std::printf("0x%03x: read-only or reserved, write ignored (not logged)\n", off); return; }
+    logw();
+    param(id, sym, v);
+  }
+
   void command(const std::string& line) {
-    char c[32] = {0};
-    unsigned a = 0, b = 0;
-    int n = std::sscanf(line.c_str(), "%31s %u %u", c, &a, &b);
+    char c[32] = {0}, sa_[32] = {0}, sb[32] = {0};
+    int n = std::sscanf(line.c_str(), "%31s %31s %31s", c, sa_, sb);
     std::string cmd = n >= 1 ? c : "";
+    const uint32_t a = uint32_t(std::strtoul(sa_, nullptr, 0)), b = uint32_t(std::strtoul(sb, nullptr, 0));
+    auto symreg = [&](uint32_t field) { return kRegSym + kSymStride * a + 4 * field; };
     if (cmd.empty()) return;
-    if (cmd == "fv" && n == 3) param(kPFv, uint16_t(a), b);
-    else if (cmd == "edge" && n == 3) param(kPEdge, uint16_t(a), b);
-    else if (cmd == "clip" && n == 3) param(kPClip, uint16_t(a), b);
-    else if (cmd == "maxpos" && n == 3) param(kPMaxPos, uint16_t(a), b);
-    else if (cmd == "enable" && n == 3) param(kPEnable, uint16_t(a), b);
-    else if (cmd == "kill" && n == 2) param(kPKill, 0, a);
-    else if (cmd == "user" && n == 2) param(kPUser, 0, a);
-    else if (cmd == "rate" && n == 2) param(kPRate, 0, a);
-    else if (cmd == "acktimeout" && n == 2) param(kPAckTimeout, 0, a);
+    if (a >= tp::kNumSymbols && (cmd == "fv" || cmd == "edge" || cmd == "clip" || cmd == "maxpos" || cmd == "enable")) {
+      std::printf("bad symbol\n");
+      return;
+    }
+    if (cmd == "w" && n == 3) reg_write(a, b);
+    else if (cmd == "fv" && n == 3) reg_write(symreg(0), b);
+    else if (cmd == "edge" && n == 3) reg_write(symreg(1), b);
+    else if (cmd == "clip" && n == 3) reg_write(symreg(2), b);
+    else if (cmd == "maxpos" && n == 3) reg_write(symreg(3), b);
+    else if (cmd == "enable" && n == 3) reg_write(symreg(4), b);
+    else if (cmd == "kill" && n == 2) reg_write(kRegKill, a);
+    else if (cmd == "user" && n == 2) reg_write(kRegUser, a);
+    else if (cmd == "rate" && n == 2) reg_write(kRegRate, a);
+    else if (cmd == "acktimeout" && n == 2) reg_write(kRegAckTimeout, a);
     else if (cmd == "stats") stats(true);
     else if (cmd == "quit" || cmd == "exit") g_stop = 1;
-    else std::printf("commands: fv S V | edge S V | clip S V | maxpos S V | enable S 0|1 | kill 0|1 | user N | rate N | acktimeout US | stats | quit\n");
+    else std::printf("commands: w OFFSET VALUE | fv S V | edge S V | clip S V | maxpos S V | enable S 0|1 | kill 0|1 | user N | rate N | acktimeout US | stats | quit\n");
   }
 
   int run() {
@@ -281,7 +341,12 @@ struct TrSim {
     if (bind(md_fd, (sockaddr*)&m, sizeof m) < 0) { std::perror("bind MD port"); return 1; }
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
-    for (auto& p : init) param(p.id, p.sym, p.v);
+    for (auto& p : init) {  // command-line params go through the registers too (logged as writes)
+      static const uint32_t field[6] = {0, 0, 1, 2, 3, 4};
+      uint32_t off = p.id == kPKill ? kRegKill : p.id == kPUser ? kRegUser : p.id == kPRate ? kRegRate
+                   : p.id == kPAckTimeout ? kRegAckTimeout : kRegSym + kSymStride * p.sym + 4 * field[p.id];
+      reg_write(off, p.v);
+    }
     {  // OE heartbeat: creates the session at the exchange before the first order
       tp::Header h{};
       h.magic = tp::kMagicOE; h.version = tp::kVersion; h.seq = ++oe_seq;
@@ -369,7 +434,7 @@ void usage() {
                "usage: trsim [--host IP] [--port 9000] [--bind IP] [--src-port 9200] [--md-bind IP:PORT]\n"
                "             [--log FILE | --no-log] [--user N] [--rate N] [--ack-timeout US] [--kill]\n"
                "             [--sym S:fv=F,edge=E,clip=C,max_pos=M,enable=0|1]... [--stats-ms 100] [-v] [--quiet]\n"
-               "stdin: fv S V | edge S V | clip S V | maxpos S V | enable S 0|1 | kill 0|1 | user N | rate N | stats | quit\n");
+               "stdin: w OFFSET VALUE | fv S V | edge S V | clip S V | maxpos S V | enable S 0|1 | kill 0|1 | user N | rate N | stats | quit\n");
 }
 
 }  // namespace

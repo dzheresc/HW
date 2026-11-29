@@ -36,7 +36,8 @@ struct MdFlags {
 
 // Log codes (component 2; the core's codes are 1..0xFF, 0x0100+ are the shell's). Table: k7_trader/model/README.md
 enum : uint16_t {
-  // kind 0x10: one record per evaluation; peer_port = symbol, peer_ip = fv, aux = order qty (fired) or 0,
+  // kind 0x10: per evaluation, but only written when it fires or when the reason differs from the last one logged
+  // for that symbol (every evaluation is counted in Stats::decisions); peer_port = symbol, peer_ip = fv, aux = order qty (fired) or 0,
   // rsvd0 (byte 11) = side considered ('B' / 'S' / 0), msg = the order (fired) or the top used (else 0)
   kDecFired = 1, kDecEdgeNotMet = 2, kDecPositionLimit = 3, kDecRateLimit = 4, kDecOutstanding = 5,
   kDecKill = 6, kDecDisabled = 7, kDecTopUnknown = 8,
@@ -55,7 +56,8 @@ enum : uint16_t {
 };
 
 struct LogOptions {
-  bool copies = true;  // kinds 0x04 MD in, 0x01 OE in, 0x02 OE out (the FPGA logger taps these)
+  bool copies = true;          // kinds 0x04 MD in, 0x01 OE in, 0x02 OE out (the FPGA logger taps these)
+  bool all_decisions = false;  // test aid: write every 0x10 record (the spec dedups them, see evaluate())
 };
 
 struct Output {
@@ -74,7 +76,7 @@ struct SymParams {
 struct Stats {
   uint32_t orders = 0, fills = 0, filled_qty = 0, rejects = 0, gaps = 0, epochs = 0, unmatched = 0, timeouts = 0,
            late = 0;
-  uint32_t decisions[9] = {};  // by decision code
+  uint32_t decisions[9] = {};  // every evaluation, by decision code (logged or not)
 };
 
 class Strategy {
@@ -127,6 +129,7 @@ class Strategy {
   uint32_t rate_ = 1;  // orders per 1 ms window
   uint32_t ack_to_us_ = 1000;
   bool tdis_[tp::kNumSymbols] = {};
+  uint16_t last_logged_[tp::kNumSymbols] = {};  // reason of the last 0x10 record written per symbol (0 = none)
   Outstanding late_[tp::kNumSymbols];  // the last timed-out order per symbol (its late responses still count)
   tp::MdTop top_[tp::kNumSymbols] = {};
   bool known_[tp::kNumSymbols] = {};

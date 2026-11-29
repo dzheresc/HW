@@ -73,8 +73,11 @@ void Strategy::on_md(const tp::Msg& m, MdFlags f, uint64_t now, Output& out, uin
 // order outstanding, edge not met, position limit, rate limit, then fired. Buy is considered before sell.
 void Strategy::evaluate(uint16_t s, uint64_t now, Output& out, uint32_t aux) {
   const SymParams& p = p_[s];
+  // dedup (architecture.md): the record is written when the order fires or the reason changed for this symbol
   auto decide = [&](uint16_t code, uint8_t side, uint32_t qty, const void* msg) {
     st_.decisions[code]++;
+    if (code != kDecFired && code == last_logged_[s] && !log_opts.all_decisions) return;
+    last_logged_[s] = code;
     log(tp::kLogDecision, code, now, p.fv, s, qty, msg, out, side);
   };
   if (!known_[s]) return decide(kDecTopUnknown, 0, 0, nullptr);

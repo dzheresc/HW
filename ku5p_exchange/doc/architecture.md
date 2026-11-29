@@ -111,6 +111,10 @@ Three new projects, each a self-contained folder in HW (protocol: `doc/protocol.
   positive = good, against the `fv` stored with the order: buy `(fv − px)·q`, sell `(px − fv)·q`.
 - **Defaults after reset:** every symbol disabled, `fv`/`edge`/`clip`/`max_pos` 0, `kill` 0, `user`
   100, `rate` 1, `ack_timeout_us` 1000. `clip` is clamped to 2^20−1, `max_pos` to 2^31−1.
+- **Decision records (dedup):** every evaluation updates a per-reason counter; a 0x10 record is
+  written only when the order **fires**, or when the reason differs from the last reason logged for
+  that symbol (a steady "edge not met" on every snapshot logs once). The per-reason counters go in the
+  100 ms stats snapshot (kind 0x40). Kind 0x10 also has its own `LOG_CTRL` enable bit (bit 5).
 - Log codes (core range 1..0xFF): `k7_trader/model/README.md`.
 - HLS `strategy` core; RTL as for the exchange (from k7_link, PCIe Gen2 x4 from k7_cap).
 - The K7 card is shared with the R3 session (work-3-e5): warn it before any JTAG load / reflash.
