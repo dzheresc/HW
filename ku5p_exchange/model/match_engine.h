@@ -59,9 +59,11 @@ enum : uint16_t {
   // kind 0x30 error (engine)
   kEvBandIgnored = 1, // orders resting, symbol >= NSYM, or band past 2^32-1: peer_ip = base, peer_port = symbol
   kEvBadCtrl = 2,     // unknown CTRL type, or halt for symbol >= NSYM: peer_ip = type, peer_port = symbol
-  // kind 0x30 error / drop, transport (exsim / RTL front end); numbered from 16 to stay clear of the engine's
-  kEvBadMagic = 16, kEvBadVersion = 17, kEvBadLength = 18, kEvBadCount = 19, kEvUnknownPort = 20,
-  kEvSessionsFull = 21, kEvInputFull = 22, kEvSocket = 23,
+  // shell codes (RTL front end / register block on the FPGA, exsim in software): 0x0100 and up
+  kEvRegWrite = 0x0100,  // kind 0x20: register write, peer_ip = BAR0 offset, aux = value
+  kEvMdEpoch = 0x0101,   // kind 0x20: MD epoch change seen by a receiver (not sent by the exchange)
+  kEvBadMagic = 0x0110, kEvBadVersion = 0x0111, kEvBadLength = 0x0112, kEvBadCount = 0x0113,  // kind 0x30
+  kEvUnknownPort = 0x0114, kEvSessionsFull = 0x0115, kEvInputFull = 0x0116, kEvSocket = 0x0117,
   // kind 0x10 decision (model / exsim only; the HLS core leaves these to the logger tap): msg = the input
   kEvReject = 1,      // aux = reason char
   kEvAccept = 2,      // peer_ip = order ref, aux = slot

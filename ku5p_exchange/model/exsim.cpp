@@ -5,7 +5,8 @@
 //         [--halt SYM]... [--lane N] [--hb-ms 1] [--stats-ms 100] [--cap SLOTS] [-v] [--quiet]
 //
 // Defaults: OE on 127.0.0.1:9000, MD to 127.0.0.1:9100, log exsim-<date>.log (appended), band base 10000.
-// stdin commands (one per line): clear | halt SYM | resume SYM | band SYM BASE | stats | quit
+// stdin commands (one per line): w OFFSET VALUE (a BAR0 register write, ku5p_exchange/README.md) | clear |
+//   halt SYM | resume SYM | band SYM BASE | snap MS (shorthands for register writes) | stats | quit
 // See model/README.md for the behaviour and the log event codes.
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -66,9 +67,17 @@ struct Session {
   Tag tag;
   uint32_t next_seq;  // OE message counter: the first response message of a session in an epoch is 1
 };
-struct Dest {
+struct Dest {  // one MD destination = one lane's MD_DST_* registers
   uint32_t ip;
   uint16_t port;
+  bool en = true;
+  uint32_t mac_lo = 0, mac_hi = 0;  // kept for read-back fidelity; UDP sockets don't use them
+};
+
+// BAR0 trading registers that exsim implements (ku5p_exchange/README.md "BAR0 trading registers")
+enum : uint32_t {
+  kRegLogCtrl = 0xE0C, kRegClear = 0xE10, kRegSnapMs = 0xE14, kRegBand = 0xE40, kRegHalt = 0xE44, kRegMdDst = 0xE80,
+  kClearMagic = 0x434C5221,  // "CLR!"
 };
 
 struct ExSim {
@@ -88,6 +97,7 @@ struct ExSim {
   int fd = -1, md_fd = -1;
   FILE* log = nullptr;
   uint32_t log_seq = 0;
+  uint32_t log_ctrl = 0x1FF;  // LOG_CTRL: enable bits for kinds 0x01..0x05, 0x10, 0x20, 0x30, 0x40
   uint16_t dgram_id = 0, in_dgram = 0;
   uint32_t md_seq = 1;
   std::vector<Session> sessions;
@@ -95,7 +105,17 @@ struct ExSim {
   uint32_t rx_dgrams = 0, tx_dgrams = 0, rx_msgs = 0, drops = 0;
 
   uint16_t next_dgram() { if (++dgram_id == 0) dgram_id = 1; return dgram_id; }
+  static int kind_bit(uint8_t k) {
+    switch (k) {
+      case 0x01: return 0; case 0x02: return 1; case 0x03: return 2; case 0x04: return 3; case 0x05: return 4;
+      case 0x10: return 5; case 0x20: return 6; case 0x30: return 7; case 0x40: return 8;
+      default: return -1;
+    }
+  }
   void write_log(tp::LogRecord r) {
+    // register-write records are always logged (protocol.md); everything else follows LOG_CTRL
+    const int b = kind_bit(r.kind);
+    if (!(r.kind == tp::kLogState && r.code == kEvRegWrite) && b >= 0 && !(log_ctrl >> b & 1)) return;
     r.log_seq = ++log_seq;
     if (log) fwrite(&r, sizeof r, 1, log);
   }
@@ -191,6 +211,7 @@ struct ExSim {
       tp::Header h = hdr(tp::kMagicMD, uint8_t(n), md_seq, epoch);
       md_seq += uint32_t(n);
       for (auto& d : md_dst) {
+        if (!d.en) continue;
         send_dgram(d.ip, d.port, h, &out.md[b], n, md_fd);
         hdrs.push_back({h, d.ip, d.port, id, now_ns()});
       }
@@ -254,14 +275,14 @@ struct ExSim {
     me->snapshot(ts, out, lane);  // CTRL 'S': one 'Q' per symbol
     const uint16_t id = next_dgram();
     tp::Header h = hdr(tp::kMagicMD, uint8_t(out.md.size()), md_seq, me->epoch(), tp::kFlagSnapshot);
-    for (auto& d : md_dst) send_dgram(d.ip, d.port, h, out.md.data(), int(out.md.size()), md_fd);
+    for (auto& d : md_dst) if (d.en) send_dgram(d.ip, d.port, h, out.md.data(), int(out.md.size()), md_fd);
     for (auto& m : out.md) {
       tp::LogRecord r = rec(tp::kLogMdOut, 0, ts);
       r.dgram_id = id;
       std::memcpy(r.msg, m.raw, 32);
       write_log(r);
     }
-    for (auto& d : md_dst) log_hdr(h, kEvHdrOut, id, d.ip, d.port, ts);
+    for (auto& d : md_dst) if (d.en) log_hdr(h, kEvHdrOut, id, d.ip, d.port, ts);
   }
 
   // Stats record (kind 0x40 code 1): msg words orders, fills, cancels, rejects, live, next MD seq, rx dgrams,
@@ -282,26 +303,73 @@ struct ExSim {
                   rx_dgrams, rx_msgs, tx_dgrams, drops);
   }
 
-  void command(const std::string& line) {
-    char cmd[32] = {0};
-    unsigned a = 0, b = 0;
-    int n = std::sscanf(line.c_str(), "%31s %u %u", cmd, &a, &b);
-    const std::string c = n >= 1 ? cmd : "";
+  // A BAR0 register write (ku5p_exchange/README.md): RW/WO registers are logged as 0x20/0x0100 (peer_ip = offset,
+  // aux = value) and applied; RO and reserved offsets are ignored and not logged. LOG_CTRL is logged after it
+  // takes effect, everything else when written (before the engine's own records).
+  void reg_write(uint32_t off, uint32_t v) {
     const uint64_t ts = now_ns();
+    auto logw = [&] {
+      tp::LogRecord r = rec(tp::kLogState, kEvRegWrite, ts);
+      r.peer_ip = off;
+      r.aux = v;
+      write_log(r);
+    };
+    const uint32_t sym = (off - kRegBand) / 0x10, lane = (off - kRegMdDst) / 0x10;
+    if (off == kRegLogCtrl) {
+      log_ctrl = v & 0x1FF;  // bit 31 LOG_CLEAR has nothing to clear in a file log
+      logw();
+      std::printf("LOG_CTRL = 0x%03x\n", log_ctrl);
+    } else if (off == kRegClear) {
+      logw();
+      if (v == kClearMagic) do_clear();
+      else std::printf("CLEAR: 0x%08x is not \"CLR!\" (0x%08x), ignored\n", v, kClearMagic);
+    } else if (off == kRegSnapMs) {
+      logw();
+      hb_ms = std::min<uint32_t>(v, 1000);
+      std::printf("SNAP_MS = %u%s\n", hb_ms, hb_ms ? "" : " (snapshots off)");
+    } else if (off >= kRegBand && off < kRegBand + 0x40 && (off & 0xF) <= 4 && (off & 3) == 0) {
+      logw();
+      if ((off & 0xF) == 0) {
+        bool ok = me->set_band(uint16_t(sym), v, ts, out, lane_);
+        for (auto& r : out.log) write_log(r);
+        std::printf("BAND_BASE[%u] = %u: %s\n", sym, v, ok ? "applied" : "ignored (book not empty or past 2^32-1)");
+      } else {
+        me->set_halt(uint16_t(sym), v != 0, ts, out, lane_);
+        for (auto& r : out.log) write_log(r);
+        std::printf("HALT[%u] = %u: %s\n", sym, v, v ? "halted" : "running");
+      }
+    } else if (off >= kRegMdDst && off < kRegMdDst + 0x40 && (off & 3) == 0) {
+      logw();
+      if (md_dst.size() <= lane) md_dst.resize(lane + 1, Dest{0, tp::kPortMD, false});
+      Dest& d = md_dst[lane];
+      switch (off & 0xF) {
+        case 0x0: d.ip = v; break;
+        case 0x4: d.mac_lo = v; break;
+        case 0x8: d.mac_hi = v; d.en = (v >> 31) & 1; break;
+        case 0xC: d.port = uint16_t(v); break;
+      }
+      std::printf("MD lane %u: %s:%u %s\n", lane, ip_str(d.ip).c_str(), d.port, d.en ? "enabled" : "disabled");
+    } else {
+      std::printf("0x%03x: read-only or reserved, write ignored (not logged)\n", off);
+    }
+  }
+  uint8_t lane_ = 0;  // CTRL records carry the lane of the register block's path; exsim has one
+
+  void command(const std::string& line) {
+    char cmd[32] = {0}, sa_[32] = {0}, sb[32] = {0};
+    int n = std::sscanf(line.c_str(), "%31s %31s %31s", cmd, sa_, sb);
+    const std::string c = n >= 1 ? cmd : "";
+    const uint32_t a = uint32_t(std::strtoul(sa_, nullptr, 0)), b = uint32_t(std::strtoul(sb, nullptr, 0));
     auto symok = [&] { if (a < unsigned(tp::kNumSymbols)) return true; std::printf("bad symbol\n"); return false; };
     if (c.empty()) return;
-    if (c == "clear") do_clear();
-    else if ((c == "halt" || c == "resume") && n >= 2 && symok()) {
-      me->set_halt(uint16_t(a), c == "halt", ts, out);
-      for (auto& r : out.log) write_log(r);
-      std::printf("symbol %u %s\n", a, c == "halt" ? "halted" : "running");
-    } else if (c == "band" && n >= 3 && symok()) {
-      bool ok = me->set_band(uint16_t(a), b, ts, out);
-      for (auto& r : out.log) write_log(r);
-      std::printf("band %u: %s\n", a, ok ? "set" : "ignored (book not empty)");
-    } else if (c == "stats") stats(true);
+    if (c == "w" && n >= 3) reg_write(a, b);
+    else if (c == "clear") reg_write(kRegClear, kClearMagic);
+    else if ((c == "halt" || c == "resume") && n >= 2 && symok()) reg_write(kRegHalt + 0x10 * a, c == "halt");
+    else if (c == "band" && n >= 3 && symok()) reg_write(kRegBand + 0x10 * a, b);
+    else if (c == "snap" && n >= 2) reg_write(kRegSnapMs, a);
+    else if (c == "stats") stats(true);
     else if (c == "quit" || c == "exit") g_stop = 1;
-    else std::printf("commands: clear | halt SYM | resume SYM | band SYM BASE | stats | quit\n");
+    else std::printf("commands: w OFFSET VALUE | clear | halt SYM | resume SYM | band SYM BASE | snap MS | stats | quit\n");
     std::fflush(stdout);
   }
 
@@ -369,7 +437,8 @@ struct ExSim {
     uint8_t buf[2048];
     while (!g_stop) {
       uint64_t t = mono_ms();
-      if (t >= next_hb) { snapshot(); next_hb += hb_ms; if (next_hb <= t) next_hb = t + hb_ms; }
+      if (!hb_ms) next_hb = t + 1000;  // snapshots off: just keep the timer away
+      else if (t >= next_hb) { snapshot(); next_hb += hb_ms; if (next_hb <= t) next_hb = t + hb_ms; }
       if (t >= next_stats) { stats(false); next_stats += stats_ms; if (next_stats <= t) next_stats = t + stats_ms; }
       t = mono_ms();
       const uint64_t wake = std::min(next_hb, next_stats);
@@ -412,7 +481,7 @@ void usage() {
                "usage: exsim [--bind IP] [--port 9000] [--md-dest IP[:PORT]]... [--log FILE | --no-log]\n"
                "             [--band-base B] [--band SYM=B]... [--halt SYM]... [--lane N] [--hb-ms 1]\n"
                "             [--stats-ms 100] [--cap SLOTS] [-v] [--quiet]\n"
-               "stdin: clear | halt SYM | resume SYM | band SYM BASE | stats | quit\n");
+               "stdin: w OFFSET VALUE | clear | halt SYM | resume SYM | band SYM BASE | snap MS | stats | quit\n");
 }
 
 }  // namespace
