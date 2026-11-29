@@ -51,3 +51,32 @@ Transport codes are 0x0110..0x0117: on the FPGA they come from the RTL front end
 
 Counters are since reset/start and not cleared by `CLEAR`, except `live` and the MD seq. On the FPGA,
 rx/tx datagrams are summed over the lanes; per-lane counts are in the BAR0 counters.
+
+## BAR0 trading registers (0xE00–0xFFC)
+
+The pre-existing ku5p_pcie / ku5p_10g map below 0xE00 (VERSION, FEAT, SPI flash, REBOOT, per-port
+registers) is unchanged; ku5p_10g's latency generator (0xE00–0xE7C) is not part of this design.
+All registers are 32-bit. Writes to this range are logged as kind 0x20 code 0x0100 (protocol.md).
+
+| offset | name | access | meaning |
+|---|---|---|---|
+| 0xE00 | `LOG_COUNT` | RO | protocol.md "Log registers" |
+| 0xE04 | `LOG_DATA` | RO | 32-bit reads only |
+| 0xE08 | `LOG_DROPS` | RO | |
+| 0xE0C | `LOG_CTRL` | RW | |
+| 0xE10 | `CLEAR` | WO | write 0x434C5221 ("CLR!") to run CLEAR; other values are ignored (and logged) |
+| 0xE14 | `SNAP_MS` | RW | MD snapshot period in ms, reset 1 |
+| 0xE28 | `MAGIC` | RO | 0x45584348 "EXCH" |
+| 0xE34 | `LOG_SEQ` | RO | last log sequence number assigned |
+| 0xE38 | `EPOCH` | RO | current epoch |
+| 0xE40 + 0x10·s | `BAND_BASE[s]` | RW | price band base of symbol s (0..3), reset 10000; applied only while the symbol's books are empty |
+| 0xE44 + 0x10·s | `HALT[s]` | RW | nonzero = halted |
+| 0xE80 + 0x10·l | `MD_DST_IP[l]` | RW | MD destination for lane l (0..3), IPv4 numeric |
+| 0xE84 + 0x10·l | `MD_DST_MAC_LO[l]` | RW | destination MAC bytes 0..3 |
+| 0xE88 + 0x10·l | `MD_DST_MAC_HI[l]` | RW | [15:0] MAC bytes 4..5, [31] enable |
+| 0xE8C + 0x10·l | `MD_DST_PORT[l]` | RW | UDP port, reset 9100 |
+| 0xF00–0xFFC | counters | RO | orders, fills, cancels, rejects per reason, resting, MD seq, per-lane rx/tx/drops (layout with the RTL) |
+
+Reset MD destinations: lane 1 → 10.20.0.1 (K7 SFP A), lane 2 → 10.30.0.2 (zlab ens6), both enabled;
+lanes 0 and 3 disabled. `exsim` accepts the same writes on stdin (`w <offset> <value>`) and logs them
+the same way.
