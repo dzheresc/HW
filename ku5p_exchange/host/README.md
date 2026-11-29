@@ -15,7 +15,10 @@ On the build VM, in `hw-cxx:1` (node 0), from this folder:
 
 This produces `build/exlog`, a static binary. Don't build on the lab hosts.
 
-Deploy to oldgamer with `./deploy.sh` (`-n` first to see what it would do). It copies this folder's built tools to `~/hwtools/bin` there with scp: each file goes to a temporary name, its sha256 is compared on the target, and only then is it renamed into place, so a running copy keeps its old file. Nothing is built on the target. `./test_deploy.sh` tests it in `--local` mode.
+Deploy to oldgamer with `./deploy.sh` (`-n` first to see what it would do). It copies this folder's built tools to `~/hwtools/bin` there with scp.
+- **Temp file:** each file goes to a unique temporary name (`mktemp` on the target), its sha256 is compared on the target, and only then is it renamed into place, so a running copy keeps its old file.
+- **Refusals:** it refuses a stale build (`make -q`: a source is newer than the binary) and uncommitted changes in `host/` or `include/` (unless `--allow-dirty`).
+- **Version file:** each installed tool gets a `<tool>.version` file next to it, with `git describe`, sha256 and deploy time. Nothing is built on the target. `./test_deploy.sh` tests it in `--local` mode on a copy of the folder: the dry run, the uncommitted-tree refusal, install with `.version`, a corrupted copy, and a stale source.
 
 ## Run (oldgamer, root, no driver bound)
 
