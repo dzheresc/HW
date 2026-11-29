@@ -111,7 +111,12 @@ struct Tb {
     if (qlat) { msg_t c = mk('C'); setf<1, 1>(c, 'I'); setf<16, 4>(c, qty); pend.push_back({ev + 1, c}); return; }
     if (ack_ns && p(0.2)) { probes.push_back(now + ack_ns); probes.push_back(now + ack_ns + 1); }
     if (p(0.05)) return;  // never answered: the ack timeout handles it
-    if (p(0.1)) { msg_t j = mk('J'); setf<1, 1>(j, 'R'); setf<2, 1>(j, 'O'); pend.push_back({t, j}); return; }
+    if (p(0.1)) {
+      msg_t j = mk('J'); setf<1, 1>(j, 'R'); setf<2, 1>(j, 'O'); pend.push_back({t, j});
+      // a second final after the 'J': unmatched, also when the 'J' was late (it must end the late state)
+      if (p(0.3)) { msg_t d = mk('C'); setf<16, 4>(d, 1); pend.push_back({t + 1 + r(3), d}); }
+      return;
+    }
     msg_t a = mk('A'); setf<12, 4>(a, px); setf<16, 4>(a, qty); setf<20, 4>(a, r(1 << 20));
     pend.push_back({t, a});
     uint32_t left = qty;
@@ -207,6 +212,9 @@ int main() {
       } else if (!qlat && tb.p(0.01)) {  // stray OE response (unknown token or symbol)
         msg_t m = 0; setf<0, 1>(m, "AECJZE"[tb.r(6)]); setf<4, 2>(m, tb.r(NSYM + 2)); setf<8, 4>(m, tb.r(1u << 31));
         setf<1, 1>(m, "BSBSx"[tb.r(5)]); setf<12, 4>(m, 90000 + tb.r(20000)); setf<16, 4>(m, 1 + tb.r(50));  // stray fill
+        if (tb.p(0.2)) {  // extreme stray fill: the 64-bit position / edge sums wrap (two's complement)
+          setf<12, 4>(m, tb.p(0.5) ? 0u : 0xFFFFFFFFu); setf<16, 4>(m, 0xFFFFFFFFu - tb.r(3));
+        }
         iw = tb.word(m, IN_FIRST | IN_LAST);
       } else {
         auto v = tb.md_dgram();

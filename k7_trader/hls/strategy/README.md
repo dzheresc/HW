@@ -181,7 +181,14 @@ Mutation checks (each must fail; all six do):
 - edge `<=` → `<`;
 - dedup off for one code;
 - unmatched-fill side check removed;
-- late fill using the current fv instead of the order's.
+- late fill using the current fv instead of the order's;
+- (added after verif's PR #43 review) a late `'J'` that does not end the late state: caught now that
+  a second final response can follow a `'J'`;
+- the edge product truncated to 48 bits: caught by stray `'E'`s with qty near 2^32 and price 0 or
+  2^32-1.
+
+Position and edge sums are 64-bit two's complement and wrap, as in the model (architecture.md
+"Position and edge"). The `d · q` product is 34 × 34 bits truncated to 64.
 
 **Latency.** The order beat is written about **7 cycles after the input is read** (≈ 43 ns). That
 comes from the HLS schedule of the `'Q'` path: input read → timeout compares → decode → 3 rule
