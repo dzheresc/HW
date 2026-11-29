@@ -67,5 +67,19 @@ cong/
 /udp/udp_sender/
 /udp_2/udp_sender/
 
-# k7_echo host tool (static binary, built in Docker)
-k7_echo/host/k7echo
+# Host tool binaries: <project>/host/ holds only sources, so ignore extensionless files there
+# (k7echo, k7link, qsfp10g, ...). Subfolders and build files without an extension stay tracked.
+/*/host/*
+!/*/host/*.*
+!/*/host/*/
+!/*/host/Makefile
+!/*/host/Dockerfile
+
+# Build timing and timing-report dumps
+build.time
+*_pins.txt
+
+# xsim leftovers (*.log, *.jou, *.pb, *.out and xsim.dir/ are covered above)
+*.wdb
+*.wcfg.bak
+webtalk/
