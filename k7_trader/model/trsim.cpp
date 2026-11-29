@@ -236,7 +236,7 @@ struct TrSim {
     if (!have_oe || h.epoch != oe_epoch) { have_oe = true; oe_epoch = h.epoch; oe_expect = 1; }
     if (h.count) {
       const int32_t d = int32_t(h.seq - oe_expect);
-      if (d < -1024) {  // far behind: the exchange restarted on the same epoch value; resync and deliver
+      if (d < -1024 || (d < 0 && h.seq == 1)) {  // far behind, or back at 1: an exchange restart; resync, deliver
         oe_restarts++;
         tp::LogRecord r = rec(tp::kLogError, kEvOeRestart, ts);
         r.dgram_id = id; r.peer_ip = h.seq; r.peer_port = uint16_t(oe_expect); r.aux = h.count;

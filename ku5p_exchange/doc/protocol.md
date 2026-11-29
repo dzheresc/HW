@@ -333,12 +333,15 @@ the datagram's first message; it counts messages, starting at 1 in each epoch). 
 expects `seq` 1 again. With `d` = `seq` − expected (signed 32-bit difference, so the counter can
 wrap):
 - `d` = 0: in order, processed.
-- −1024 ≤ `d` ≤ −1 (**behind** by 1..1024): a duplicate or a replay. It is **dropped** and logged
+- −1024 ≤ `d` ≤ −1 (**behind** by 1..1024) and `seq` ≠ 1: a duplicate or a replay. It is **dropped** and logged
   (kind 0x30 code 0x0119, `peer_ip` = seq received, `peer_port` = expected seq (low 16 bits), `aux` =
   count), because every `'E'` moves the trader's position and a duplicate would count twice.
-- `d` < −1024 (further behind): the exchange restarted (and landed on the same epoch value). It is
+- `d` < −1024 (further behind), **or** `seq` = 1 with `d` < 0 (a restart early in the session, before
+  1024 messages, would otherwise look like a duplicate): the exchange restarted (and landed on the
+  same epoch value). It is
   logged (kind 0x30 code 0x011F "OE seq restart", same words), the expected value is resynced to
-  this datagram, and it is **processed**, so no fills are lost.
+  this datagram, and it is **processed**, so no fills are lost. The price of the `seq` = 1 rule: a duplicate of a
+  session's very first datagram can't be told from a restart and is processed twice.
 - `d` > 0 (**ahead**): a gap. It is logged (kind 0x30 code 0x011A, `aux` = messages missing) and the
   datagram is processed.
 

@@ -1,7 +1,8 @@
 #!/bin/bash
 # test_trsim.sh TRSIM: trsim's OE-response seq rule (protocol.md "Received OE responses"), with crafted datagrams to
 # its OE port: in order, duplicate (behind by 1), wrapped duplicate (behind by 260, across 2^32), restart (behind by
-# 2000: resync and deliver), gap (ahead), and an epoch change (expect 1 again). Needs python3. Exit 0 = PASS.
+# 2000: resync and deliver), gap (ahead), an epoch change (expect 1 again), and an early restart (seq 1 while
+# behind: restart, not duplicate). Needs python3. Exit 0 = PASS.
 set -u
 TR=$1
 T=$(mktemp -d /tmp/test_trsim.XXXXXX)
@@ -27,7 +28,10 @@ send(4, 1)                         # in order: expected 5
 send(5 - 2000, 1)                  # behind by 2000: restart, resync to this one, delivered (expected 5 - 1999)
 send(5 - 1999 + 10, 1)             # ahead by 10: gap, delivered
 send(1, 2)                         # new epoch: seq 1 is in order
-send(1, 2)                         # and again: duplicate
+send(2, 2)                         # in order: expected 3
+send(2, 2)                         # behind by 1: duplicate
+send(1, 2)                         # back at 1 while behind: an early restart, resynced and delivered
+send(1, 2)                         # now seq 1 again is behind by 1 but still seq 1: restart again (not a duplicate)
 P
 sleep 0.2; echo quit >&3; exec 3>&-; wait
 python3 - "$T/tr.log" <<'P'
@@ -38,7 +42,8 @@ for i in range(len(r) // 64):
     k, code = r[64*i+9], struct.unpack_from('<H', r, 64*i+12)[0]
     if k == 0x30 and code >= 0x0119: got.append(hex(code))
     if k == 0x01: got.append('in')    # an OE response message delivered to the strategy
-want = ['in', 'in', 'in', '0x119', '0x119', 'in', '0x11f', 'in', '0x11a', 'in', 'in', '0x119']
+want = ['in', 'in', 'in', '0x119', '0x119', 'in', '0x11f', 'in', '0x11a', 'in', 'in', 'in', '0x119',
+        '0x11f', 'in', '0x11f', 'in']
 print('got ', ' '.join(got)); print('want', ' '.join(want))
 print('PASS' if got == want else 'FAIL'); sys.exit(0 if got == want else 1)
 P
