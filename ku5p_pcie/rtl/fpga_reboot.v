@@ -17,7 +17,9 @@
 // BITSTREAM.CONFIG.NEXT_CONFIG_ADDR does (see the README, MultiBoot).
 //
 // BOOTSTS read (USP, once, when the ICAP reports AVAIL after configuration):
-//   write FFFFFFFF, AA995566, 20000000, 2802C001 (type 1 read, BOOTSTS = reg 0x16, 1 word), 20000000, 20000000;
+//   write FFFFFFFF, 000000BB, 11220044 (bus width words: Xilinx's ICAPE3 simulation model needs them,
+//   UG570 lists them; harmless on the device), FFFFFFFF, AA995566, 20000000, 20000000,
+//   2802C001 (type 1 read, BOOTSTS = reg 0x16, 1 word), 20000000, 20000000;
 //   CSIB high, RDWRB high; CSIB low for RD_CYC cycles: the first nonzero word on O is BOOTSTS;
 //   CSIB high, RDWRB low; write 30008001, 0000000D (DESYNC), 20000000, 20000000.
 // bootsts / bootsts_info are static once bootsts_done is set (they cross into the clk domain
@@ -31,7 +33,8 @@ module fpga_reboot #(
   parameter [31:0] WBSTAR        = 32'h0000_0000,
   parameter [31:0] WBSTAR_UPDATE = 32'h0000_0000,
   parameter [31:0] WBSTAR_GOLDEN = 32'h0000_0000,
-  parameter integer RD_CYC = 16
+  parameter integer RD_CYC = 16,
+  parameter [4:0]  RD_REG = 5'h16     // register read at start-up: BOOTSTS (0x0C IDCODE for tests)
 ) (
   input  wire        clk,
   input  wire        go,
@@ -74,15 +77,17 @@ module fpga_reboot #(
   reg [7:0]  bs_first = 8'd0, bs_cnt = 8'd0;
   reg        bs_done = 1'b0;
 
-  reg [31:0] rd_word;   // BOOTSTS read command words (0..5), then DESYNC (6..9)
+  reg [31:0] rd_word;   // register read command words (0..9), then DESYNC (10..13)
   always @* begin
     case (n[3:0])
       4'd0: rd_word = 32'hFFFF_FFFF;
-      4'd1: rd_word = 32'hAA99_5566;
-      4'd2: rd_word = 32'h2000_0000;
-      4'd3: rd_word = 32'h2802_C001;
-      4'd6: rd_word = 32'h3000_8001;
-      4'd7: rd_word = 32'h0000_000D;
+      4'd1: rd_word = 32'h0000_00BB;   // bus width sync
+      4'd2: rd_word = 32'h1122_0044;   // bus width detect
+      4'd3: rd_word = 32'hFFFF_FFFF;
+      4'd4: rd_word = 32'hAA99_5566;
+      4'd7: rd_word = 32'h2800_0001 | ({27'd0, RD_REG} << 13);   // type 1 read, 1 word
+      4'd10: rd_word = 32'h3000_8001;
+      4'd11: rd_word = 32'h0000_000D;
       default: rd_word = 32'h2000_0000;
     endcase
   end
@@ -103,11 +108,11 @@ module fpga_reboot #(
   always @(posedge icap_clk) begin
     case (st)
       S_WAIT: if (icap_avail) begin st <= S_RDCMD; n <= 8'd0; end
-      S_RDCMD: begin                       // 6 command words with CSIB low, then CSIB high
-        csib <= (n == 8'd6);
+      S_RDCMD: begin                       // 10 command words with CSIB low, then CSIB high
+        csib <= (n == 8'd10);
         data <= bswap(rd_word);
         n    <= n + 8'd1;
-        if (n == 8'd6) begin st <= S_RDSW; n <= 8'd0; end
+        if (n == 8'd10) begin st <= S_RDSW; n <= 8'd0; end
       end
       S_RDSW: begin rdwrb <= 1'b1; st <= S_RD; end   // CSIB is high: switch to read
       S_RD: begin
@@ -117,15 +122,15 @@ module fpga_reboot #(
           bs_cnt <= bs_cnt + 8'd1;
         end
         n <= n + 8'd1;
-        if (n == RD_CYC + 1) begin st <= S_RDEND; n <= 8'd6; end
+        if (n == RD_CYC + 1) begin st <= S_RDEND; n <= 8'd10; end
       end
-      S_RDEND: begin                       // back to write, then DESYNC + 2 NOOPs (words 6..9)
+      S_RDEND: begin                       // back to write, then DESYNC + 2 NOOPs (words 10..13)
         if (rdwrb) rdwrb <= 1'b0;
         else begin
-          csib <= (n == 8'd10);
+          csib <= (n == 8'd14);
           data <= bswap(rd_word);
           n    <= n + 8'd1;
-          if (n == 8'd10) begin st <= S_IDLE; bs_done <= 1'b1; end
+          if (n == 8'd14) begin st <= S_IDLE; bs_done <= 1'b1; end
         end
       end
       S_IDLE: if (req_s[2]) begin st <= S_PROG; n <= 8'd0; end

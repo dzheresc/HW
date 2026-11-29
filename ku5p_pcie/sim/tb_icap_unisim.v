@@ -1,0 +1,38 @@
+// fpga_reboot against Xilinx's own ICAPE3 simulation model (unisims_ver: ICAPE3 + SIM_CONFIGE3),
+// which models the configuration registers: checks that the start-up register read protocol works
+// on the real model (read IDCODE: must return the model's DEVICE_ID), shows what BOOTSTS reads as,
+// and that a "UPDT" reboot writes WBSTAR = 0x800000 into the model's WBSTAR register before IPROG.
+// Needs -L unisims_ver and glbl.
+`timescale 1ps/1ps
+module tb_icap_unisim;
+  reg clk = 0, iclk = 0, go = 0;
+  always #2000 clk = ~clk;      // 250 MHz
+  always #10000 iclk = ~iclk;   // 50 MHz (CFGMCLK)
+  wire [31:0] id_v, id_i, bs_v, bs_i;
+  fpga_reboot #(.FAMILY("USP"), .RD_REG(5'h0C)) d_id (
+    .clk(clk), .go(1'b0), .sel(2'd0), .icap_clk(iclk), .busy(), .bootsts(id_v), .bootsts_info(id_i));
+  fpga_reboot #(.FAMILY("USP"), .WBSTAR_UPDATE(32'h0080_0000)) d_bs (
+    .clk(clk), .go(go), .sel(2'd1), .icap_clk(iclk), .busy(), .bootsts(bs_v), .bootsts_info(bs_i));
+
+  // the model's WBSTAR register, as written by d_bs's IPROG sequence
+  reg [31:0] wb_seen = 32'hDEAD_BEEF;
+  always @(d_bs.g_usp.icap.SIM_CONFIGE3_INST.wbstar_reg[0])
+    wb_seen = d_bs.g_usp.icap.SIM_CONFIGE3_INST.wbstar_reg[0];
+
+  integer err = 0;
+  initial begin
+    wait (id_i[31] && bs_i[31]);
+    $display("IDCODE read: %08x info %08x (first nonzero at read cycle %0d)", id_v, id_i, id_i[7:0]);
+    $display("BOOTSTS read: %08x info %08x", bs_v, bs_i);
+    if (id_v !== 32'h0362_8093 || id_i[30]) begin
+      $display("FAIL: IDCODE via the start-up read is %08x, want the model's DEVICE_ID 03628093", id_v); err = err + 1; end
+    #1000000;
+    @(posedge clk) go <= 1; @(posedge clk) go <= 0;
+    #5000000;
+    $display("model WBSTAR after UPDT reboot: %08x", wb_seen);
+    if (wb_seen !== 32'h0080_0000) begin $display("FAIL: WBSTAR %08x, want 00800000", wb_seen); err = err + 1; end
+    if (!err) $display("PASS icap_unisim: register read on the Xilinx model, WBSTAR written");
+    $finish;
+  end
+  initial begin repeat (20) #1_000_000_000; $display("FAIL: timeout after 20 ms (no read done)"); $finish; end
+endmodule
