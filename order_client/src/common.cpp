@@ -2,6 +2,7 @@
 #include "oec.h"
 #include <arpa/inet.h>
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
@@ -240,10 +241,13 @@ int OeSession::recv(std::vector<tp::Msg>& out, int64_t timeout_ns) {
 int open_md_socket(const Common& c) {
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) return -1;
-  int one = 1, sz = 8 << 20;
-  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  // No SO_REUSEADDR: a second listener on the MD port would bind silently and the unicast
+  // datagrams would go to only one of them.
+  int sz = 8 << 20;
   setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
   if (!bind_local(fd, c.bind_ip, c.md_port)) {
+    if (errno == EADDRINUSE)
+      fprintf(stderr, "oec md: port %u is in use: another market data listener is running\n", c.md_port);
     ::close(fd);
     return -1;
   }
@@ -288,7 +292,7 @@ std::string reason_str(uint8_t type, uint8_t r) {
     switch (r) {
       case tp::kRejSymbol: return "S bad-symbol";
       case tp::kRejPrice: return "P price-band";
-      case tp::kRejQty: return "Q qty-0";
+      case tp::kRejQty: return "Q qty-0-or-too-big";
       case tp::kRejSideTif: return "D side/tif";
       case tp::kRejFull: return "F book-full";
       case tp::kRejUnknownRef: return "R unknown-ref";
@@ -453,12 +457,15 @@ std::string fmt_log(const tp::LogRecord& r) {
       if (r.component == tp::kCompClient) {
         if (r.kind == tp::kLogDecision)
           name = r.code == kEvMidMove ? "mid-move" : r.code == kEvEnter ? "enter" : r.code == kEvCancelOff ? "cancel-off-ladder"
-               : r.code == kEvReplace ? "replace" : r.code == kEvCleanup ? "cleanup" : r.code == kEvReplay ? "replay" : "";
+               : r.code == kEvReplace ? "replace" : r.code == kEvCleanup ? "cleanup" : r.code == kEvReplay ? "replay"
+               : r.code == kEvLateAck ? "late-ack-cancel" : "";
         else if (r.kind == tp::kLogState) name = r.code == kStStart ? "start" : r.code == kStStop ? "stop" : "";
         else if (r.kind == tp::kLogError)
           name = r.code == kErrTimeout ? "timeout" : r.code == kErrSocket ? "socket" : r.code == kErrMdGap ? "md-gap"
                : r.code == kErrMalformed ? "malformed" : r.code == kErrMdReset ? "md-seq-reset"
-               : r.code == kErrBookCheck ? "book-check" : r.code == kErrUnmatched ? "unmatched-response" : "";
+               : r.code == kErrBookCheck ? "book-check" : r.code == kErrUnmatched ? "unmatched-response"
+               : r.code == kErrOeGap ? "oe-seq-gap" : r.code == kErrCancelRej ? "cancel-rejected"
+               : r.code == kErrCleanup ? "cleanup-incomplete" : r.code == kErrNotMd ? "not-md" : "";
         else if (r.kind == tp::kLogStats) name = r.code == kStatFlow ? "flow" : r.code == kStatMd ? "md" : "";
       }
       uint32_t w[8];
@@ -472,12 +479,22 @@ std::string fmt_log(const tp::LogRecord& r) {
 }
 
 // ---- helpers -----------------------------------------------------------------------------------
-bool parse_u32(const std::string& s, uint32_t& v) {
-  if (s.empty()) return false;
+bool parse_u64(const std::string& s, uint64_t& v) {
+  // Base 10 (a leading zero is NOT octal: "010" = 10); "0x.." is accepted explicitly as hex.
+  if (s.empty() || s[0] == '-' || s[0] == '+' || s[0] == ' ') return false;
+  bool hex = s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
+  const char* p = s.c_str() + (hex ? 2 : 0);
+  if (!*p || !isxdigit((unsigned char)*p)) return false;
   char* e;
   errno = 0;
-  unsigned long long x = strtoull(s.c_str(), &e, 0);
-  if (*e || errno || x > 0xffffffffull || s[0] == '-') return false;
+  unsigned long long x = strtoull(p, &e, hex ? 16 : 10);
+  if (*e || errno) return false;
+  v = x;
+  return true;
+}
+bool parse_u32(const std::string& s, uint32_t& v) {
+  uint64_t x;
+  if (!parse_u64(s, x) || x > 0xffffffffull) return false;
   v = uint32_t(x);
   return true;
 }
@@ -562,7 +579,11 @@ bool Opts::flag(const char* n) {
 bool Opts::str(const char* n, std::string& v) {
   std::string pfx = std::string(n) + "=";
   for (size_t i = 0; i < a.size(); i++) {
-    if (a[i] == n && i + 1 < a.size()) {
+    if (a[i] == n) {
+      if (i + 1 >= a.size()) {
+        fprintf(stderr, "oec: %s needs a value\n", n);
+        exit(2);
+      }
       v = a[i + 1];
       a.erase(a.begin() + i, a.begin() + i + 2);
       return true;
@@ -589,8 +610,9 @@ bool Opts::i64(const char* n, int64_t& v) {
   std::string s;
   if (!str(n, s)) return false;
   char* e;
-  v = strtoll(s.c_str(), &e, 0);
-  if (*e || s.empty()) die_opt(n, s);
+  errno = 0;
+  v = strtoll(s.c_str(), &e, 10);
+  if (*e || s.empty() || errno) die_opt(n, s);
   return true;
 }
 bool Opts::dbl(const char* n, double& v) {
@@ -661,9 +683,20 @@ uint32_t Tracker::apply(const tp::Msg& m, uint64_t now) {
       if (c != cancels.end()) {
         uint32_t tok = by_ref(c->second);
         cancels.erase(c);
-        // 'R': the order no longer exists (filled, canceled, CLEAR). 'W'/'S': it can never be
-        // canceled by us. Either way stop tracking it, so flow mode does not retry forever.
-        if (tok) orders[tok].done = true, orders[tok].leaves = 0;
+        if (tok) {
+          auto& o = orders[tok];
+          o.cancel_sent = false;
+          // 'R' with our own symbol: the ref is not live, the order is gone (filled/canceled/CLEAR).
+          // Anything else ('S', 'W', 'R' for another symbol): the order may still rest -> keep it.
+          if (m.rejected.reason == tp::kRejUnknownRef && m.rejected.symbol == o.sym) {
+            o.done = true;
+            o.leaves = 0;
+          } else {
+            o.cancel_rejects++;
+            uint32_t w[3] = {m.rejected.reason, m.rejected.symbol, o.ref};
+            g_log.event(tp::kLogError, kErrCancelRej, tok, o.sym, o.cancel_rejects, w, 3);
+          }
+        }
         return tok ? tok : m.rejected.token;
       }
       break;

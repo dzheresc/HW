@@ -31,7 +31,7 @@ int cmd_logdump(std::vector<std::string>& a) {
     if (s == "--offset") {
       const std::string& v = need("--offset");
       char* e;
-      pending_off = strtoll(v.c_str(), &e, 0);
+      pending_off = strtoll(v.c_str(), &e, 10);
       if (*e || v.empty()) return fprintf(stderr, "oec log-dump: bad --offset %s\n", v.c_str()), 2;
     } else if (s == "--kind") {
       for (auto& k : split(need("--kind"), ',')) {

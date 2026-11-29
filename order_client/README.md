@@ -13,7 +13,18 @@ On the build VM, in the `hw-cxx:1` image (node 0):
 This produces `build/oec` and `build/oec-stub`, both static, so they run on zlab (Ubuntu 24.04) as they are. Don't build on the lab hosts.
 
 - `src/`: `oec`. `main.cpp` (CLI), `common.cpp` (clock, log file, UDP, decoding, response tracker), `orders.cpp` (buy/sell/cancel/batch), `flow.cpp`, `md.cpp`, `logdump.cpp`.
-- `test/stub.cpp`: `oec-stub`, a loopback stand-in for the exchange used to test `oec` before `exsim` existed. It is **not** a matching engine: orders never match. Options: `--port`, `--md-port`, `--drop-md N` (drops every Nth MD datagram), `--clear-after N` (CLEAR after N input messages), `--fill-ioc` (a canned full `'E'` for IOC orders). For real testing use `exsim` (`ku5p_exchange/model`).
+- `test/stub.cpp`: `oec-stub`, a loopback stand-in for the exchange that `oec`'s regression tests use. It is **not** a matching engine: orders never match. For real testing use `exsim` (`ku5p_exchange/model`). Options:
+  - `--port`, `--md-port`;
+  - `--drop-md N`: drops every Nth MD datagram;
+  - `--clear-after N`: CLEAR after N input messages;
+  - `--fill-ioc`: a canned full `'E'` for IOC orders;
+  - `--delay-every N --delay-ms D`: late responses to every Nth order;
+  - `--reject-first-cancel N`: `'J'` `'W'` to the first cancel of every Nth ref;
+  - `--reject-all-cancels`;
+  - `--split-md`: a snapshot between an event's L3 and its `'Q'`.
+
+  On SIGTERM the stub prints `resting N`.
+- `test/regress.sh [build dir]`: regression tests against the stub. Each case uses its own port pair; the exit code is the number of failures. Run it on node 0: `numactl --cpunodebind=0 --membind=0 test/regress.sh`.
 
 ## Usage
 
@@ -25,12 +36,13 @@ Common options: `--host IP` (10.30.0.1), `--port N` (9000), `--md-port N` (9100)
 |---|---|
 | `buy\|sell SYM QTY@PRICE [--ioc] [--user N] [--token T]` | one order; prints the request and every response (`->` / `<-`, with the latency of `'A'`/`'J'`) |
 | `cancel SYM REF [--user N] [--token T]` | cancel by order ref (from the `'A'`) |
-| `batch FILE.csv [--pack N] [--rate R]` | lines `side,symbol,qty,price,tif[,user,token]`; `#` comments and a `side,...` header are skipped; `--pack` = messages per datagram (1..40) |
+| `batch FILE.csv [--pack N] [--rate R]` | lines `side,symbol,qty,price,tif[,user,token]`; `#` comments and a `side,...` header are skipped; `--pack` = messages per datagram (1..40); `--rate` = messages/s (default 10000, so a big file can't overrun the exchange's 512-message input FIFO; 0 = unpaced), with responses drained while pacing |
 | `flow [options]` | liquidity (below) |
 | `flow --replay FILE.csv [--cleanup] [-v]` | timed replay (below) |
 | `md [--top] [--check] [--hb] [--duration S] [--count N] [--from IP]` | market data listener |
 | `log-dump [--offset NS] FILE [[--offset NS] FILE ...] [--kind 1,2] [--comp ex,tr,cl] [--rel] [--no-merge] [--raw]` | decode and merge logs |
 
+- **Numbers** are decimal (a leading zero is not octal: `010` = 10), or hex with an explicit `0x`; trailing junk is an error.
 - **SYM** is the numeric symbol id (0..3). **PRICE** is integer ticks, or a decimal price that must be a multiple of `--tick` (`12.34` = 1234 ticks at the default 0.01). Output shows ticks with the decimal price in parentheses: `10125(101.25)`.
 - **Users:** 1 for manual commands, 2 for flow (both changed with `--user`); bots use 100+.
 - **Token:** if not given, a per-run counter seeded from the clock (milliseconds × 4096).
@@ -49,9 +61,13 @@ Rests DAY orders on both sides of a drifting mid and keeps cancel/replacing them
 2. otherwise, enter an order at the first empty ladder level (best first, alternating sides);
 3. otherwise, with probability `--replace`, cancel a random resting order; its level is refilled once the `'C'` arrives.
 
-The mid moves ±1 tick at random, `--walk-hz` times per second per symbol. The ladder is `depth` levels per side: bids at `mid - spread/2 - i`, asks at `best bid + spread + i`, clamped to the band. When the run ends, every resting order is canceled (`--no-cleanup` keeps them). A status line is printed every `--stats-ms`.
+The mid moves ±1 tick at random, `--walk-hz` times per second per symbol. The ladder is `depth` levels per side: bids at `mid - spread/2 - i`, asks at `best bid + spread + i`, clamped to the band. A status line is printed every `--stats-ms`.
 
-Options: `--syms 0,1` (0), `--mid T` (band middle), `--band-base T` (10000), `--spread T` (2), `--depth N` (5), `--size Q` (10; each order is random in size/2 .. 1.5·size), `--rate MSG/S` (100), `--duration S` (10), `--walk-hz F` (5), `--replace F` (1.0), `--seed N` (clock), `-v` (print every message). Flow trades as user 2 (source port 9002) unless `--user` is given.
+- **Late 'A':** an order with no `'A'` within `--timeout` no longer holds its ladder level (the level is refilled), but it stays tracked. If its `'A'` arrives late, it is canceled at once (log 0x10 code 7, counted as `late-A`).
+- **Rejected cancel:** a `'J'` `'R'` to a cancel means the order is gone. Any other `'J'` keeps the order, which is retried later. After 3 rejected cancels the order is left alone and reported.
+- **Cleanup:** when the run ends (`--no-cleanup` skips this), every open order is canceled, including orders acked during cleanup, until nothing is open or nothing has progressed for max(2 s, 2 × `--timeout`). A cleanup that leaves orders open says how many and why (never acked, cancel unanswered, cancel rejected 3×), logs 0x30 code 10, and exits 1.
+
+Options: `--syms 0,1` (0), `--mid T` (band middle), `--band-base T` (10000), `--spread T` (2), `--depth N` (5), `--size Q` (10; each order is random in size/2 .. 1.5·size), `--rate MSG/S` (100), `--duration S` (10), `--walk-hz F` (5), `--replace F` (1.0), `--seed N` (clock; it fixes the random stream only, not a replayable run, since decisions also depend on response timing and tokens on the clock), `-v` (print every message). Flow trades as user 2 (source port 9002) unless `--user` is given.
 
 Replay CSV:
 
@@ -78,7 +94,7 @@ Binds `--md-port` and decodes every MD datagram. It prints one line per message,
 - **Sequence:** `seq` is the number of the first message. A forward jump is a gap: it is reported, logged (0x30 code 3) and makes the top of book unknown until the next `'Q'`. A `SNAPSHOT` datagram (the 1 ms heartbeat) carries the next number and doesn't consume it; its `'Q'`s refresh the top of book. Pass `--hb` to print snapshot lines.
 - **Epoch:** an epoch change (CLEAR) resets all state and expects `seq` 1 next.
 - Snapshots arrive every 1 ms even under traffic. Anything on the MD port that isn't `magic` MD / `version` 2 is dropped with a log record.
-- **`--check`:** keeps an L3 book from `'A'`/`'E'`/`'X'` and checks every `'Q'` against it, and every snapshot `'Q'` against the last sequenced `'Q'`. The L3 check stops after a gap.
+- **`--check`:** keeps an L3 book from `'A'`/`'E'`/`'X'` and checks every `'Q'` against it, and every snapshot `'Q'` against the last sequenced `'Q'`; this second check is skipped when the last sequenced datagram did not end with a `'Q'`, because an event may be split around the snapshot. The L3 check stops after a gap.
 
 ### log-dump
 
@@ -98,6 +114,7 @@ Event codes:
 | 0x10 | 4 | flow: cancel/replace | as 3 |
 | 0x10 | 5 | flow: cleanup | count, then one record per cancel as 3 |
 | 0x10 | 6 | replay event sent | line / `'O'`,`'X'` / token or ref |
+| 0x10 | 7 | flow: cancel of a late-acked order | as 3 |
 | 0x20 | 1 | start | flow: nsyms / user / duration ms / mid, spread, depth, size, rate, seed; replay: events / 1; md: md port |
 | 0x20 | 2 | stop | open orders / interrupted / skipped |
 | 0x30 | 1 | timeout | token / 0 = order, 1 = cancel, 2 = replay ref missing / ref |
@@ -108,11 +125,14 @@ Event codes:
 | 0x30 | 6 | L3 / snapshot check mismatch | seq / sym / ref or 1 |
 | 0x30 | 7 | unmatched OE response | type |
 | 0x30 | 8 | OE response seq gap | expected / 0 gap, 1 backwards / difference / expected, got, epoch |
+| 0x30 | 9 | cancel rejected (not `'R'`), order kept | token / sym / rejects so far / reason, J symbol, ref |
+| 0x30 | 10 | flow cleanup incomplete | open orders / 0 / 0 / never acked, cancel pending, rejected 3x, other |
+| 0x30 | 11 | non-MD datagram on the MD port | bytes / count / src ip / magic, version |
 | 0x40 | 1 | flow stats (every --stats-ms) | open / 0 / elapsed ms / O, X, A, E, C, J, fill qty, timeouts |
 | 0x40 | 2 | md stats (1 s, and final with w24 = 1) | next seq / 0 or 1 / 0 / dgrams, msgs, snapshots, gaps, lost, resets, malformed, mismatches |
 
 ## Status
 
-- Tested against `oec-stub` on localhost: every command, flow at 500 msg/s with MD loss and CLEAR injected, replay, and log-dump merging.
+- Tested against `oec-stub` on localhost: every command, flow at 500 msg/s with MD loss and CLEAR injected, replay, log-dump merging, and `test/regress.sh` (11 cases).
 - End to end against `exsim`: pending.
 - Not deployed to zlab yet.

@@ -61,6 +61,7 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
   uint64_t dgrams = 0, msgs = 0, hbs = 0, gaps = 0, missing = 0, resets = 0, bad = 0, mismatches = 0, backwards = 0;
   uint32_t expected = 0;  // next expected seq (0 = unknown, first datagram)
   uint8_t epoch = 0;
+  bool last_ended_q = true;  // last sequenced datagram ended with a 'Q' (event complete)
   bool book_ok = true;
   std::map<uint16_t, L3> books;
   std::map<uint16_t, Top> tops;
@@ -135,7 +136,8 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
         r != tp::kHdrBytes + h.count * tp::kMsgBytes) {
       bad++;
       uint32_t w[2] = {h.magic, h.version};
-      g_log.event(tp::kLogError, kErrMalformed, uint32_t(r), h.count, sip, w, 2);
+      bool not_md = h.magic != tp::kMagicMD || h.version != tp::kVersion;
+      g_log.event(tp::kLogError, not_md ? kErrNotMd : kErrMalformed, uint32_t(r), h.count, sip, w, 2);
       if (!top) printf("!! malformed MD datagram from %s: %zd bytes, %s\n", ip_str(sip).c_str(), r, fmt_hdr(h).c_str());
       continue;
     }
@@ -181,7 +183,9 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
         bool changed = !tt.have || memcmp(&tt.q.flags, &m.md_top.flags, 1) || tt.q.bid_px != m.md_top.bid_px ||
                        tt.q.bid_qty != m.md_top.bid_qty || tt.q.ask_px != m.md_top.ask_px ||
                        tt.q.ask_qty != m.md_top.ask_qty;
-        if (changed && tt.have && book_ok) {
+        // Only meaningful between events: if the last sequenced datagram did not end with a 'Q',
+        // an event's MD may be split around this snapshot (L3 sent, its 'Q' still to come).
+        if (changed && tt.have && book_ok && last_ended_q) {
           // A snapshot must equal the last sequenced 'Q' unless messages were lost.
           mismatches++;
           g_log.event(tp::kLogError, kErrBookCheck, h.seq, m.md_top.symbol, 1);
@@ -193,6 +197,7 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
       }
       continue;
     }
+    last_ended_q = buf[tp::kHdrBytes + (h.count - 1) * 32] == tp::kMdTop;
     for (int i = 0; i < h.count; i++) {
       tp::Msg m;
       memcpy(m.raw, buf + tp::kHdrBytes + i * 32, 32);

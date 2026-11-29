@@ -145,18 +145,18 @@ int cmd_cancel(Common& c, std::vector<std::string>& a) {
   return rej ? 1 : 0;
 }
 
-// oec batch file.csv [--pack N] [--rate MSG_PER_S]
+// oec batch file.csv [--pack N] [--rate MSG_PER_S (default 10000, 0 = unpaced)]
 // Lines: side,symbol,qty,price,tif[,user,token]; '#' comments, blank lines and a header line
 // starting with "side" are skipped.
 int cmd_batch(Common& c, std::vector<std::string>& a) {
   Opts o(a);
   uint32_t pack = 1;
-  double rate = 0;
+  double rate = 10000;  // msg/s; the exchange's input FIFO holds 512 messages, so never burst a file
   o.u32("--pack", pack);
   o.dbl("--rate", rate);
   if (o.bad_left("batch")) return 2;
   if (a.size() != 1 || pack < 1 || pack > uint32_t(tp::kMaxMsgsPerDgram)) {
-    fprintf(stderr, "usage: oec batch file.csv [--pack 1..40] [--rate MSG_PER_S]\n");
+    fprintf(stderr, "usage: oec batch file.csv [--pack 1..40] [--rate MSG_PER_S (10000; 0 = unpaced)]\n");
     return 2;
   }
   std::ifstream f(a[0]);
@@ -175,7 +175,7 @@ int cmd_batch(Common& c, std::vector<std::string>& a) {
     uint32_t sym, qty, px, user = c.user, tok = 0;
     bool ok = v.size() >= 4 && v.size() <= 7 && parse_side(v[0], side) && parse_u32(v[1], sym) && sym <= 0xffff &&
               parse_u32(v[2], qty) && parse_price(v[3], px) && (v.size() < 5 || parse_tif(v[4], tif)) &&
-              (v.size() < 6 || v[5].empty() || parse_u32(v[5], user)) &&
+              (v.size() < 6 || v[5].empty() || (parse_u32(v[5], user) && user <= 0xffff)) &&
               (v.size() < 7 || v[6].empty() || parse_u32(v[6], tok));
     if (!ok) {
       fprintf(stderr, "oec batch: %s:%d: bad line: %s\n", a[0].c_str(), ln, line.c_str());

@@ -1,12 +1,18 @@
 // stub.cpp - oec-stub: tiny loopback stand-in for the exchange, to test oec without exsim.
 // NOT a matching engine: orders never match. It answers 'O' with 'A' (or 'J' for the simple
 // checks), IOC with 'A' + 'C' 'I' (or, with --fill-ioc, a canned full 'E'), 'X' with 'C' 'U' / 'J',
-// publishes MD 'A'/'X' + 'Q' for resting orders and 1 ms snapshot heartbeats, and can inject MD
-// gaps (--drop-md N) and an epoch change (--clear-after N).
+// publishes MD 'A'/'X' + 'Q' for resting orders and 1 ms snapshot heartbeats, and can inject faults
+// for oec's regression tests: MD gaps (--drop-md N), an epoch change (--clear-after N), late
+// responses (--delay-every N --delay-ms D), rejected cancels ('J' 'W': --reject-first-cancel N = the first cancel of every Nth ref,
+// --reject-all-cancels), and
+// an event's MD split around a snapshot (--split-md). On SIGINT/SIGTERM it prints the number of
+// orders still resting ("resting N") and exits.
 #include "../include/trading_proto.h"
 #include <arpa/inet.h>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
 #include <cstring>
 #include <ctime>
 #include <map>
@@ -32,7 +38,13 @@ static sockaddr_in md_dst;
 static uint8_t epoch = 1;
 static uint32_t md_seq = 1, next_ref = 1, match_id = 1;
 static uint32_t drop_every = 0, md_dgrams = 0, clear_after = 0, n_in = 0;
-static bool fill_ioc = false;
+static bool fill_ioc = false, split_md = false;
+static uint32_t delay_every = 0, delay_ms = 0, reject_first = 0, n_orders = 0;
+static bool reject_all = false;
+static std::map<uint32_t, bool> rejected_once;
+static volatile sig_atomic_t g_quit = 0;
+struct Delayed { uint64_t due; std::tuple<uint32_t, uint16_t> sess; std::vector<tp::Msg> msgs; };
+static std::vector<Delayed> delayed;
 static std::map<uint32_t, Order> book;   // ref -> resting order
 static std::map<std::tuple<uint32_t, uint16_t>, Sess> sessions;
 static uint32_t band_base = tp::kDefaultBandBase;
@@ -94,8 +106,14 @@ int main(int argc, char** argv) {
     else if (a == "--clear-after") clear_after = uint32_t(val());
     else if (a == "--band-base") band_base = uint32_t(val());
     else if (a == "--fill-ioc") fill_ioc = true;
+    else if (a == "--split-md") split_md = true;
+    else if (a == "--delay-every") delay_every = uint32_t(val());
+    else if (a == "--delay-ms") delay_ms = uint32_t(val());
+    else if (a == "--reject-first-cancel") reject_first = uint32_t(val());
+    else if (a == "--reject-all-cancels") reject_all = true;
     else {
-      fprintf(stderr, "usage: oec-stub [--port 9000] [--md-port 9100] [--drop-md N] [--clear-after N] [--fill-ioc]\n");
+      fprintf(stderr, "usage: oec-stub [--port 9000] [--md-port 9100] [--drop-md N] [--clear-after N] [--fill-ioc]\n"
+                      "                [--delay-every N --delay-ms D] [--reject-first-cancel N] [--reject-all-cancels] [--split-md]\n");
       return 2;
     }
   }
@@ -109,12 +127,37 @@ int main(int argc, char** argv) {
   md_dst = a;
   md_dst.sin_port = htons(md_port);
   fprintf(stderr, "oec-stub: OE 127.0.0.1:%u, MD -> 127.0.0.1:%u (no matching)\n", port, md_port);
+  signal(SIGINT, [](int) { g_quit = 1; });
+  signal(SIGTERM, [](int) { g_quit = 1; });
+  auto send_sess = [&](const std::tuple<uint32_t, uint16_t>& k, const std::vector<tp::Msg>& msgs) {
+    auto& se = sessions[k];
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = htonl(std::get<0>(k));
+    to.sin_port = htons(std::get<1>(k));
+    send_dgram(oe_fd, to, tp::kMagicOE, se.next, 0, msgs);  // seq assigned at send time
+    se.next += uint32_t(msgs.size());
+  };
   uint64_t last_md = now_ns();
   for (;;) {
+    if (g_quit) {
+      printf("resting %zu\n", book.size());
+      fflush(stdout);
+      return 0;
+    }
     pollfd p{oe_fd, POLLIN, 0};
     int pr = poll(&p, 1, 1);
     uint64_t t = now_ns();
+    for (size_t i = 0; i < delayed.size();) {
+      if (delayed[i].due <= t) {
+        send_sess(delayed[i].sess, delayed[i].msgs);
+        delayed.erase(delayed.begin() + long(i));
+      } else {
+        ++i;
+      }
+    }
     if (pr <= 0) {
+      if (pr < 0 && errno == EINTR) continue;
       if (t - last_md >= 1000000) {  // 1 ms idle: snapshot heartbeat, one 'Q' per symbol
         std::vector<tp::Msg> s;
         for (uint16_t y = 0; y < tp::kNumSymbols; y++) s.push_back(top_of(y, t));
@@ -158,9 +201,20 @@ int main(int argc, char** argv) {
         if (e.qty == 0 || e.qty > tp::kMaxQty) { rej(tp::kRejQty); continue; }
         if (e.price < band_base || e.price > band_base + tp::kBandTicks - 1) { rej(tp::kRejPrice); continue; }
         uint32_t ref = next_ref++;
+        bool delay = delay_every && ++n_orders % delay_every == 0;
         tp::Msg ac{};
         ac.accepted = {tp::kAccepted, e.side, e.tif, 0, e.symbol, e.user, e.token, e.price, e.qty, ref, t};
-        out[key].push_back(ac);
+        if (delay) {
+          delayed.push_back({t + uint64_t(delay_ms) * 1000000ull, key, {ac}});
+          if (e.tif == tp::kIoc) {  // its final 'C' travels with the delayed 'A'
+            tp::Msg c{};
+            c.canceled = {tp::kCanceled, tp::kCxlIoc, {0, 0}, e.symbol, e.user, e.token, 0, e.qty, ref, t};
+            delayed.back().msgs.push_back(c);
+            continue;
+          }
+        } else {
+          out[key].push_back(ac);
+        }
         if (e.tif == tp::kIoc) {
           if (fill_ioc) {  // canned full fill, no counterparty
             tp::Msg ex{};
@@ -190,10 +244,15 @@ int main(int argc, char** argv) {
         if (x.symbol >= tp::kNumSymbols) { rej(tp::kRejSymbol); continue; }
         auto it = book.find(x.order_ref);
         if (it == book.end() || it->second.sym != x.symbol) { rej(tp::kRejUnknownRef); continue; }
+        if (reject_all || (reject_first && x.order_ref % reject_first == 0 && !rejected_once[x.order_ref])) {
+          rejected_once[x.order_ref] = true;
+          rej(tp::kRejNotOwner);
+          continue;
+        }
         if (it->second.user != x.user) { rej(tp::kRejNotOwner); continue; }
         tp::Msg c{};
         c.canceled = {tp::kCanceled, tp::kCxlUser, {0, 0}, x.symbol, x.user, x.token, 0, it->second.qty, x.order_ref, t};
-        out[it->second.sess].push_back(c);
+        out[key].push_back(c);  // rev 3: a 'C' 'U' goes to the session that sent the 'X'
         tp::Msg mx{};
         mx.md_cancel.type = tp::kMdCancel;
         mx.md_cancel.side = it->second.side;
@@ -208,17 +267,20 @@ int main(int argc, char** argv) {
         rej(tp::kRejType);
       }
     }
-    for (auto& kv : out) {
-      auto& se = sessions[kv.first];
-      sockaddr_in to{};
-      to.sin_family = AF_INET;
-      to.sin_addr.s_addr = htonl(std::get<0>(kv.first));
-      to.sin_port = htons(std::get<1>(kv.first));
-      send_dgram(oe_fd, to, tp::kMagicOE, se.next, 0, kv.second);
-      se.next += uint32_t(kv.second.size());
-    }
+    for (auto& kv : out) send_sess(kv.first, kv.second);
     (void)ss;
-    publish(md);
+    if (split_md && !md.empty()) {
+      // Each event is L3 then 'Q': send the L3 part, a snapshot (current tops), then the 'Q's.
+      std::vector<tp::Msg> l3, q;
+      for (auto& x : md) (x.type == tp::kMdTop ? q : l3).push_back(x);
+      publish(l3);
+      std::vector<tp::Msg> snap;
+      for (uint16_t y = 0; y < tp::kNumSymbols; y++) snap.push_back(top_of(y, t));
+      send_dgram(md_fd, md_dst, tp::kMagicMD, md_seq, tp::kFlagSnapshot, snap);
+      publish(q);
+    } else {
+      publish(md);
+    }
     if (!md.empty()) last_md = t;
     if (clear_after && n_in >= clear_after) {  // CLEAR: kill everything, new epoch
       std::vector<tp::Msg> kx;

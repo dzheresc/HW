@@ -34,10 +34,11 @@ struct Common {
 enum : uint16_t {
   kHdrIn = 1, kHdrOut = 2,                          // kind 0x05
   kEvMidMove = 1, kEvEnter = 2, kEvCancelOff = 3,   // kind 0x10 (flow schedule)
-  kEvReplace = 4, kEvCleanup = 5, kEvReplay = 6,
+  kEvReplace = 4, kEvCleanup = 5, kEvReplay = 6, kEvLateAck = 7,
   kStStart = 1, kStStop = 2,                        // kind 0x20
   kErrTimeout = 1, kErrSocket = 2, kErrMdGap = 3,   // kind 0x30
   kErrMalformed = 4, kErrMdReset = 5, kErrBookCheck = 6, kErrUnmatched = 7, kErrOeGap = 8,
+  kErrCancelRej = 9, kErrCleanup = 10, kErrNotMd = 11,
   kStatFlow = 1, kStatMd = 2,                       // kind 0x40
 };
 
@@ -107,7 +108,8 @@ std::string fmt_log(const tp::LogRecord& r);  // one line (without file prefix)
 std::string reason_str(uint8_t type, uint8_t reason);
 
 // ---- helpers ---------------------------------------------------------------------------------
-bool parse_u32(const std::string& s, uint32_t& v);
+bool parse_u32(const std::string& s, uint32_t& v);  // decimal, or 0x hex; no trailing junk
+bool parse_u64(const std::string& s, uint64_t& v);
 bool parse_price(const std::string& s, uint32_t& ticks);  // "1234" ticks, or "12.34" = 12.34 / g_tick
 std::string px_str(uint32_t ticks);                       // "1234(12.34)"
 bool set_tick(const std::string& s);                      // --tick
@@ -145,6 +147,8 @@ struct OrderState {
   uint8_t side = 0, tif = 0;
   uint32_t price = 0, qty = 0, leaves = 0, ref = 0, filled = 0;
   bool acked = false, done = false, cancel_sent = false;
+  bool zombie = false;   // flow: no 'A' within --timeout; stays tracked, canceled if the 'A' comes late
+  uint8_t cancel_rejects = 0;  // 'J' (not 'R') answers to our cancels; flow stops retrying at 3
   uint64_t sent_ns = 0, ack_ns = 0;
 };
 struct Tracker {

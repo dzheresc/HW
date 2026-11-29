@@ -22,7 +22,7 @@ struct FlowCfg {
 };
 
 struct Counters {
-  uint64_t sent_o = 0, sent_x = 0, dgrams = 0, timeouts = 0, mid_moves = 0;
+  uint64_t sent_o = 0, sent_x = 0, dgrams = 0, timeouts = 0, mid_moves = 0, late_acks = 0, stuck = 0;
 };
 
 class Flow {
@@ -103,6 +103,13 @@ bool Flow::cancel(uint32_t tok, uint16_t ev) {
 void Flow::handle(const tp::Msg& m) {
   uint32_t tok = t_.apply(m, now_ns());
   if (!tok) g_log.event(tp::kLogError, kErrUnmatched, m.type, 0, 0);
+  if (tok && m.type == tp::kAccepted) {
+    auto& o = t_.orders[tok];
+    if (o.zombie && !o.done && !o.cancel_sent) {
+      k_.late_acks++;
+      cancel(tok, kEvLateAck);
+    }
+  }
   if (f_.verbose || (m.type == tp::kRejected && !c_.quiet))
     printf("<- %s%s\n", fmt_msg(Dir::Response, m).c_str(), tok ? "" : "  (unmatched)");
 }
@@ -125,10 +132,12 @@ void Flow::check_timeouts() {
   for (auto& kv : t_.orders) {
     auto& o = kv.second;
     if (o.done || now - o.sent_ns < tmo) continue;
-    if (!o.acked) {
+    if (!o.acked && !o.zombie) {
+      // No 'A' yet: stop counting it on its level (it is refilled), but keep tracking it. If the
+      // 'A' arrives late, handle() cancels it at once, so nothing rests untracked.
       k_.timeouts++;
       g_log.event(tp::kLogError, kErrTimeout, kv.first, 0, 0);
-      o.done = true;  // give up on it; its level is refilled
+      o.zombie = true;
     }
   }
   for (auto it = t_.cancels.begin(); it != t_.cancels.end();) {
@@ -162,7 +171,8 @@ bool Flow::step() {
   // 1) cancel an order that fell off the ladder
   for (auto& kv : t_.orders) {
     auto& o = kv.second;
-    if (o.sym == sym && o.acked && !o.done && !o.cancel_sent && !on_ladder(o)) return cancel(kv.first, kEvCancelOff);
+    if (o.sym == sym && o.acked && !o.done && !o.cancel_sent && o.cancel_rejects < 3 && !on_ladder(o))
+      return cancel(kv.first, kEvCancelOff);
   }
   // 2) fill an empty ladder level (best levels first, alternating sides)
   for (uint32_t i = 0; i < f_.depth; i++)
@@ -171,7 +181,7 @@ bool Flow::step() {
       bool occ = false;
       for (auto& kv : t_.orders) {
         auto& o = kv.second;
-        if (o.sym == sym && o.side == side && o.price == px && !o.done && !o.cancel_sent) {
+        if (o.sym == sym && o.side == side && o.price == px && !o.done && !o.cancel_sent && !o.zombie) {
           occ = true;
           break;
         }
@@ -185,7 +195,9 @@ bool Flow::step() {
   if (U(rng_) < f_.replace_frac) {
     std::vector<uint32_t> live;
     for (auto& kv : t_.orders)
-      if (kv.second.sym == sym && kv.second.acked && !kv.second.done && !kv.second.cancel_sent) live.push_back(kv.first);
+      if (kv.second.sym == sym && kv.second.acked && !kv.second.done && !kv.second.cancel_sent &&
+          kv.second.cancel_rejects < 3)
+        live.push_back(kv.first);
     if (!live.empty()) return cancel(live[std::uniform_int_distribution<size_t>(0, live.size() - 1)(rng_)], kEvReplace);
   }
   return true;
@@ -200,33 +212,65 @@ void Flow::stats(bool final) {
   std::string mids;
   for (auto& kv : mid_) mids += " " + std::to_string(kv.first) + ":" + std::to_string(kv.second);
   printf("%s%7.2fs sent O %llu X %llu (%.0f msg/s) | A %llu E %llu C %llu J %llu fill %llu | open %zu | timeouts %llu "
-         "| mid%s\n",
+         "late-A %llu | mid%s\n",
          final ? "final " : "", el, (unsigned long long)k_.sent_o, (unsigned long long)k_.sent_x,
          el > 0 ? (k_.sent_o + k_.sent_x) / el : 0.0, (unsigned long long)t_.n_a, (unsigned long long)t_.n_e,
          (unsigned long long)t_.n_c, (unsigned long long)t_.n_j, (unsigned long long)t_.fill_qty, t_.open_count(),
-         (unsigned long long)k_.timeouts, mids.c_str());
+         (unsigned long long)k_.timeouts, (unsigned long long)k_.late_acks, mids.c_str());
   fflush(stdout);
 }
 
 int Flow::do_cleanup() {
-  // Cancel every resting order (paced at the flow rate), then wait for the 'C's.
-  std::vector<uint32_t> live;
-  for (auto& kv : t_.orders)
-    if (kv.second.acked && !kv.second.done && !kv.second.cancel_sent) live.push_back(kv.first);
-  g_log.event(tp::kLogDecision, kEvCleanup, uint32_t(live.size()), 0, 0);
-  if (!c_.quiet) printf("cleanup: canceling %zu resting orders\n", live.size());
+  // Cancel every resting order, paced at the flow rate, and keep going until nothing is open:
+  // orders that get their 'A' during cleanup (late or zombie) are canceled as soon as they are
+  // acked. Bounded by max(2 s, 2 x --timeout) after the last progress.
   const uint64_t gap = uint64_t(1e9 / f_.rate);
-  uint64_t next = mono_ns();
-  for (auto tok : live) {
-    if (t_.orders[tok].done) continue;
-    if (!cancel(tok, kEvCleanup)) return 1;
-    next += gap;
-    drain_until(next);
+  const uint64_t bound = std::max<uint64_t>(2000000000ull, 2ull * uint64_t(c_.timeout_ms) * 1000000ull);
+  size_t first = 0;
+  for (auto& kv : t_.orders) first += !kv.second.done;
+  g_log.event(tp::kLogDecision, kEvCleanup, uint32_t(first), 0, 0);
+  if (!c_.quiet) printf("cleanup: %zu open orders\n", first);
+  uint64_t next = mono_ns(), last_progress = mono_ns();
+  size_t last_open = first;
+  for (;;) {
+    bool sent = false;
+    for (auto& kv : t_.orders) {
+      auto& o = kv.second;
+      if (o.acked && !o.done && !o.cancel_sent && o.cancel_rejects < 3) {
+        if (!cancel(kv.first, kEvCleanup)) return 1;
+        sent = true;
+        next += gap;
+        drain_until(next);
+        break;  // the map may change while draining; rescan
+      }
+    }
+    if (!sent) drain_until(mono_ns() + 10000000ull);
+    size_t open = 0;
+    for (auto& kv : t_.orders) open += !kv.second.done;
+    if (open == 0) break;
+    if (open < last_open || sent) last_open = open, last_progress = mono_ns();
+    if (mono_ns() - last_progress >= bound) break;
   }
-  // Wait for outstanding cancels / acks.
-  uint64_t dl = mono_ns() + uint64_t(c_.timeout_ms) * 1000000ull;
-  while (!t_.cancels.empty() && mono_ns() < dl) drain_until(std::min<uint64_t>(dl, mono_ns() + 10000000ull));
-  drain_until(mono_ns() + uint64_t(c_.wait_ms) * 1000000ull);
+  drain_until(mono_ns() + uint64_t(c_.wait_ms) * 1000000ull);  // late fills / duplicates
+  size_t unacked = 0, pending = 0, stuck = 0, other = 0;
+  for (auto& kv : t_.orders) {
+    auto& o = kv.second;
+    if (o.done) continue;
+    if (!o.acked) unacked++;
+    else if (o.cancel_sent) pending++;
+    else if (o.cancel_rejects >= 3) stuck++;
+    else other++;
+  }
+  size_t left = unacked + pending + stuck + other;
+  k_.stuck = stuck;
+  if (left) {
+    uint32_t w[4] = {uint32_t(unacked), uint32_t(pending), uint32_t(stuck), uint32_t(other)};
+    g_log.event(tp::kLogError, kErrCleanup, uint32_t(left), 0, 0, w, 4);
+    fprintf(stderr, "oec flow: cleanup incomplete: %zu orders may still rest (%zu never acked, %zu cancel without "
+                    "answer, %zu cancel rejected 3x, %zu other)\n", left, unacked, pending, stuck, other);
+    return 1;
+  }
+  if (!c_.quiet) printf("cleanup: done, nothing open\n");
   return 0;
 }
 
@@ -260,11 +304,12 @@ int Flow::run() {
   }
   bool interrupted = g_stop;
   g_stop = 0;  // let cleanup run after Ctrl-C
-  if (f_.cleanup) do_cleanup();
-  check_timeouts();
+  int crc = f_.cleanup ? do_cleanup() : 0;
   stats(true);
+  if (k_.late_acks) printf("flow: %llu late 'A's (after --timeout) were canceled on arrival\n",
+                           (unsigned long long)k_.late_acks);
   g_log.event(tp::kLogState, kStStop, uint32_t(t_.open_count()), interrupted, 0);
-  return k_.timeouts ? 1 : 0;
+  return crc || (f_.cleanup && t_.open_count()) ? 1 : 0;
 }
 
 // --replay file.csv: t_us,O,side,sym,qty,price[,tif[,user[,token]]]  |  t_us,X,sym,REF
@@ -293,19 +338,20 @@ int Flow::run_replay() {
     if (v.empty() || v[0].empty() || v[0][0] == '#' || v[0] == "t_us") continue;
     Ev e{};
     e.line = ln;
-    uint32_t tus;
-    bool ok = v.size() >= 4 && parse_u32(v[0], tus);
+    uint64_t tus;
+    bool ok = v.size() >= 4 && parse_u64(v[0], tus) && tus < (1ull << 44);
     if (ok && v[1] == "O") {
       e.user = c_.user;
       ok = v.size() >= 6 && v.size() <= 9 && parse_side(v[2], e.side) && parse_u32(v[3], e.sym) && parse_u32(v[4], e.qty) &&
            parse_price(v[5], e.px) && (v.size() < 7 || parse_tif(v[6], e.tif)) &&
            (v.size() < 8 || v[7].empty() || parse_u32(v[7], e.user)) && (v.size() < 9 || v[8].empty() || parse_u32(v[8], e.tok));
+      ok = ok && e.sym <= 0xffff && e.user <= 0xffff;
       if (!e.tok) e.tok = next_token();
       line_tok[ln] = e.tok;
     } else if (ok && v[1] == "X") {
       e.is_x = true;
       e.user = c_.user;
-      ok = v.size() == 4 && parse_u32(v[2], e.sym);
+      ok = v.size() == 4 && parse_u32(v[2], e.sym) && e.sym <= 0xffff;
       if (ok && v[3][0] == '#') {
         uint32_t n;
         ok = parse_u32(v[3].substr(1), n) && line_tok.count(int(n));
@@ -365,11 +411,11 @@ int Flow::run_replay() {
   drain_until(mono_ns() + uint64_t(c_.timeout_ms) * 1000000ull);
   bool interrupted = g_stop;
   g_stop = 0;
-  if (f_.cleanup) do_cleanup();
+  int crc = f_.cleanup ? do_cleanup() : 0;
   stats(true);
   if (skipped) printf("replay: %d cancels skipped\n", skipped);
   g_log.event(tp::kLogState, kStStop, uint32_t(t_.open_count()), interrupted, uint32_t(skipped));
-  return skipped || k_.timeouts ? 1 : 0;
+  return skipped || k_.timeouts || crc ? 1 : 0;
 }
 
 }  // namespace

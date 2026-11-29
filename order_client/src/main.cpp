@@ -53,8 +53,14 @@ int main(int argc, char** argv) {
   if (o.u32("--port", v)) c.port = uint16_t(v);
   if (o.u32("--md-port", v)) c.md_port = uint16_t(v);
   o.str("--bind", c.bind_ip);
-  if (o.u32("--src-port", v)) c.src_port = int(v);
-  if (o.u32("--user", v)) c.user = uint16_t(v);
+  if (o.u32("--src-port", v)) {
+    if (v == 0 || v > 0xffff) return fprintf(stderr, "oec: --src-port %u out of range\n", v), 2;
+    c.src_port = int(v);
+  }
+  if (o.u32("--user", v)) {
+    if (v > 0xffff) return fprintf(stderr, "oec: --user %u out of range\n", v), 2;
+    c.user = uint16_t(v);
+  }
   o.str("--log", c.log_path);
   c.no_log = o.flag("--no-log");
   if (o.u32("--wait", v)) c.wait_ms = int(v);
