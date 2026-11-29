@@ -411,7 +411,9 @@ kind 0x30 codes 0x0110..0x0117 transport drops (ku5p_exchange/README.md table); 
 and `oec`'s own table) also use kind 0x30 code 0x0118 MD seq gap, 0x0119 duplicate OE response
 datagram dropped, 0x011A OE response seq gap and 0x011F OE response seq restart ("Received OE
 responses"); the trader's shell also uses kind 0x30 codes 0x011B bad FCS, 0x011C IP fragment, 0x011D
-RX buffer full and 0x011E kill-gate drop. The software
+RX buffer full and 0x011E kill-gate drop. Kind 0x30 code 0x0130 "test fault injected" is **exsim test only** (its
+test scenarios: `peer_ip`/`peer_port` = the destination, `aux` = 1 OE response dropped, 2 delayed, 3 MD
+dropped); no FPGA emits it. The software
 components keep their own tables but mirror the FPGA they stand in for: `exsim` uses the exchange's
 codes (core and shell), `trsim` the trader's; `order_client` has its own table in its README. Replay is only exact when there is
 no log sequence gap; replay tools must refuse or warn on gaps.

@@ -244,7 +244,7 @@ int main(int argc, char** argv) {
         epoch++;
         ex_epochs++;
       }
-      if (r.kind == tp::kLogError && r.code == 0x0120) ex_fault[r.aux]++;  // exsim fault injection (scenarios)
+      if (r.kind == tp::kLogError && r.code == 0x0130) ex_fault[r.aux]++;  // exsim fault injection (scenarios)
       if (r.kind == tp::kLogState && r.code == 2) ex_band_set++;            // engine: band base applied
       if (r.kind == tp::kLogState && r.code == 3) ex_halts++;               // engine: halt changed
       if (r.kind == tp::kLogError && r.code == 1) ex_band_ignored++;        // engine: band write ignored

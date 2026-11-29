@@ -93,7 +93,7 @@ instead of by exsim, and the expect files apply unchanged.
 
 Fault injection is a test-only exsim feature: `--drop-oe-every N`, `--delay-oe-us US` and `--drop-md-every
 N[:LANE]`, applied to responses to `--fault-port` (the trader). Every injected fault is logged as
-0x30/0x0120, and `simcheck` counts it under `fault.*`, not as a violation.
+0x30/0x0130, and `simcheck` counts it under `fault.*`, not as a violation.
 
 Expect file syntax: one line each, `#` for comments.
 

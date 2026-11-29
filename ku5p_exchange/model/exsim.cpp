@@ -165,7 +165,7 @@ struct ExSim {
     for (auto& s : sessions) if (s.tag == t) return &s;
     return nullptr;
   }
-  // Fault injection (test scenarios only; every injected fault is logged as 0x30/0x0120, aux = 1 OE drop,
+  // Fault injection (test scenarios only; every injected fault is logged as 0x30/0x0130, aux = 1 OE drop,
   // 2 OE delay, 3 MD drop, peer = the destination): OE response datagrams to --fault-port can be dropped every Nth
   // or delayed; MD datagrams to one lane (or all) can be dropped every Nth.
   uint16_t fault_port = tp::kTraderSrcPort;
