@@ -56,10 +56,15 @@ On oldgamer, as root (passwordless sudo). The ssh launch must not hold the chann
     # per session
     R=~/tsim_runs/$(date +%F-%H%M); ssh oldgamer "mkdir -p $R"
     ssh oldgamer "sudo ~/exlog/exlog --stats > $R/stats-before.txt"            # counters, read-only
-    ssh oldgamer "cd $R || exit 1; sudo nohup ~/exlog/exlog -o ex.log --follow > exlog.out 2>&1 < /dev/null &"; date
+    ssh oldgamer "cd $R || exit 1; sudo nohup ~/exlog/exlog -o ex.log --follow > exlog.out 2>&1 < /dev/null & echo \$! > exlog.pid"; date
 
 - `exlog` refuses anything that isn't ku5p_exchange (ID KUPC, VERSION 0x0010xxxx, MAGIC EXCH). Only one drainer may run per card (lock file `/run/lock/fpgalog-<bdf>.lock`).
-- At the end, stop it with `sudo pkill -INT -x exlog`. It prints the record count, log_seq gaps and LOG_DROPS to `exlog.out`, and exits 1 if anything was lost. Then run `exlog --stats > stats-after.txt`.
+- At the end, stop exactly that process by its recorded PID. Never use `pkill`/`killall`, which could hit another session's drainer:
+
+      ssh oldgamer "sudo kill -INT \$(cat $R/exlog.pid)"
+
+  The PID is that of the root `sudo` wrapper, hence `sudo kill`; sudo passes the SIGINT on to exlog. This works because exlog installs its own SIGINT/SIGTERM handlers: a job started with `&` from a non-interactive shell otherwise ignores SIGINT. That was checked on oldgamer on 2026-11-29 with a stand-in that installs handlers; a plain `sleep` really does ignore it. exlog then prints the record count, log_seq gaps and LOG_DROPS to `exlog.out`, and exits 1 if anything was lost. Then run `sudo ~/exlog/exlog --stats > $R/stats-after.txt`.
+- The PID file lives in the session directory `$R`, not in `~`, so two sessions can't overwrite each other's.
 - Don't use `--clear` during a session: its gap is explained, but it throws away the queued records.
 
 ## 4. First live session (zlab)
