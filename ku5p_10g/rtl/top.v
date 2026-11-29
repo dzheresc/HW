@@ -210,7 +210,7 @@ module top #(
                              user_lnk_up, neg_width, 2'b00, cur_speed, 2'b00, ltssm};
 
   // user_clk is 250 MHz here: reset SCK half period 8 -> 15.6 MHz (as on the K7)
-  spi_regs #(.ID(32'h4B555043), .VERSION(32'h000A0001), .FEAT(FEAT), .HALF_RESET(8'd8)) regs (
+  spi_regs #(.ID(32'h4B555043), .VERSION(32'h000A0002), .FEAT(FEAT), .HALF_RESET(8'd8)) regs (
     .clk(user_clk), .rst(por),
     .req(r_req), .we(r_we), .addr(r_addr), .wdata(r_wdata), .ack(bus_ack), .rdata(spi_rdata),
     .link_status(link_status),
@@ -281,7 +281,20 @@ module top #(
   //   +0x00 status [0] block lock  [1] high BER  [2] rx_status (lock and no high BER)
   //   +0x04 RX PCS clock Hz   +0x08 idle words/s   +0x0C local fault/s   +0x10 remote fault/s
   //   +0x14 bad blocks/s      +0x18 frame starts/s
-  // Rates update once a second.
+  // Rates update once a second (window timed from the QSFP 100 MHz oscillator).
+  //
+  // 0xD00 + 0x40*n, port n = lane n (MAC + ARP/ping/UDP-7 responder, see link_port.v/echo_core.v):
+  //   +0x00 RX_GOOD  +0x04 RX_BAD_FCS  +0x08 RX_BAD_FRAME  +0x0C RX_FIFO_OVERFLOW
+  //   +0x10 ARP_REPLIES  +0x14 PING_REPLIES  +0x18 UDP_REPLIES  +0x1C TX_FRAMES   (RO, running counts)
+  //   +0x20 IP (RW)  +0x24 MAC[47:32] (RW, low 16 bits)  +0x28 MAC[31:0] (RW)
+  // Defaults: lane 0 192.168.1.110 (LAN switch), lane 1 10.20.0.2 (K7 SFP A), lane 2 10.30.0.1
+  // (zlab ens6), lane 3 10.40.0.1 (Proxmox host); MAC 02:4B:55:00:0<n+1>:01.
+  localparam [79:0] ADDR0 = {48'h02_4B_55_00_01_01, 8'd192, 8'd168, 8'd1, 8'd110};
+  localparam [79:0] ADDR1 = {48'h02_4B_55_00_02_01, 8'd10, 8'd20, 8'd0, 8'd2};
+  localparam [79:0] ADDR2 = {48'h02_4B_55_00_03_01, 8'd10, 8'd30, 8'd0, 8'd1};
+  localparam [79:0] ADDR3 = {48'h02_4B_55_00_04_01, 8'd10, 8'd40, 8'd0, 8'd1};
+  reg  [4*80-1:0] addr_cfg = {ADDR3, ADDR2, ADDR1, ADDR0};
+  wire [4*256-1:0] port_st;
   reg  [31:0] qctrl = {5'd0, 1'b0, 1'b0, 1'b0, 5'b11000, 3'd0, 4'd0, 4'd0, 4'd0, 1'b0};
   wire [31:0] q_stat, q_txhz;
   wire [127:0] q_lane;
@@ -293,6 +306,7 @@ module top #(
     .rx_p(qsfp_rx_p), .rx_n(qsfp_rx_n), .tx_p(qsfp_tx_p), .tx_n(qsfp_tx_n),
     .gt_reset(qctrl[0]), .lane_reset(qctrl[7:4]), .rx_pol(qctrl[11:8]), .tx_pol(qctrl[15:12]),
     .loopback(qctrl[18:16]), .tx_diff(qctrl[23:19]),
+    .addr_cfg(addr_cfg), .port_st(port_st),
     .stat(q_stat), .lane_stat(q_lane), .lane_rates(q_rates), .tx_hz(q_txhz), .freerun_o(q_freerun)
   );
   assign qsfp_lpmode   = qctrl[24];
@@ -304,6 +318,9 @@ module top #(
     mod_s2 <= mod_s1;
   end
   wire q_sel = r_addr[11:8] == 4'hC;
+  wire p_sel = r_addr[11:8] == 4'hD;
+  wire [1:0] p_n = r_addr[7:6];
+  wire [3:0] p_w = r_addr[5:2];
   always @(posedge user_clk) begin
     if (r_req && r_we && q_sel && r_addr[7:2] == 6'd0) qctrl <= r_wdata;
     q_rdata <= 32'd0;
@@ -320,6 +337,19 @@ module top #(
           q_rdata <= q_rates[32 * (6 * (r_addr[7:5] - 3'd1) + r_addr[4:2] - 3'd1) +: 32];
       end
     end
+    if (r_req && r_we && p_sel) case (p_w)
+      4'h8: addr_cfg[80*p_n +: 32]      <= r_wdata;
+      4'h9: addr_cfg[80*p_n + 64 +: 16] <= r_wdata[15:0];
+      4'hA: addr_cfg[80*p_n + 32 +: 32] <= r_wdata;
+      default: ;
+    endcase
+    if (r_req && p_sel) case (p_w)
+      4'h8: q_rdata <= addr_cfg[80*p_n +: 32];
+      4'h9: q_rdata <= {16'd0, addr_cfg[80*p_n + 64 +: 16]};
+      4'hA: q_rdata <= addr_cfg[80*p_n + 32 +: 32];
+      default: q_rdata <= p_w[3] ? 32'd0 : port_st[256*p_n + 32*p_w[2:0] +: 32];
+    endcase
+    if (por) addr_cfg <= {ADDR3, ADDR2, ADDR1, ADDR0};
     if (por) qctrl <= {5'd0, 1'b0, 1'b0, 1'b0, 5'b11000, 3'd0, 4'd0, 4'd0, 4'd0, 1'b0};
   end
 

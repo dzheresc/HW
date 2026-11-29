@@ -6,8 +6,8 @@
 //
 // Lane n = QSFP Tx/Rx(n+1) = GTY X0Y(12+n) = breakout end n+1 (schematic: Rx1 -> MGT227_RX0 ... ).
 //
-// The transmitters send XGMII idles. When a lane receives local fault (no lock on our side's
-// signal at the partner), the partner is still shown a valid link because idles are valid blocks.
+// Each lane carries a 10G MAC + reply-only responder (link_port/echo_core from k7_link): ARP for
+// its IP, ping, UDP echo on port 7. MAC and IP per lane come from registers (`addr_cfg`).
 //
 // Everything that leaves this module for the register block is in the `clk` domain
 // (PCIe user_clk, 250 MHz): `stat` (quasi-static, 2-flop synchronized) and the per-second
@@ -29,6 +29,8 @@ module qsfp10g #(
     input  wire [3:0]   tx_pol,
     input  wire [2:0]   loopback,     // GTY LOOPBACK, all lanes (0 normal, 2 near-end PMA, 4 far-end PMA)
     input  wire [4:0]   tx_diff,      // TXDIFFCTRL, all lanes
+    input  wire [4*80-1:0] addr_cfg,  // per lane {MAC[47:0], IP[31:0]}, clk domain, quasi-static
+    output reg  [4*256-1:0] port_st = 0,  // per lane MAC counters (link_port order), clk domain
     // status, clk domain
     output wire [31:0]  stat,         // see below
     output wire [127:0] lane_stat,    // 4 x 32 bit
@@ -65,6 +67,8 @@ module qsfp10g #(
     wire [3:0] txclk, rxclk;
     wire [3:0] block_lock, high_ber, rx_status;
     wire [3:0] ev_idle, ev_lf, ev_rf, ev_bad, ev_sof, ev_dv;
+    wire [4*256-1:0] st_raw;
+    wire [3:0]       st_tgl;
 
     localparam [63:0] IDLE_D = 64'h0707070707070707;
     localparam [7:0]  IDLE_C = 8'hFF;
@@ -157,10 +161,24 @@ module qsfp10g #(
         rst_sync u_txrst (.clk(txclk[g]), .arst(~tx_done[g]), .rst(tx_rst));
         rst_sync u_rxrst (.clk(rxclk[g]), .arst(~rx_done[g]), .rst(rx_rst));
 
-        wire [63:0] xgmii_rxd;
-        wire [7:0]  xgmii_rxc;
+        wire [63:0] xgmii_rxd, xgmii_txd;
+        wire [7:0]  xgmii_rxc, xgmii_txc;
         wire        bad_block;
         assign txheader = {4'd0, phy_tx_hdr};
+
+        // MAC + responder. MAC/IP: quasi-static register values, 2-flop synchronized into the
+        // lane's TX clock (a change can garble at most the frame in flight).
+        (* ASYNC_REG = "TRUE" *) reg [79:0] cfg_s1 = 80'd0, cfg_s2 = 80'd0;
+        always @(posedge txclk[g]) begin
+            cfg_s1 <= addr_cfg[80*g +: 80];
+            cfg_s2 <= cfg_s1;
+        end
+        link_port #(.SNAP_BITS(16)) u_port (
+            .tx_clk(txclk[g]), .tx_rst(tx_rst), .rx_clk(rxclk[g]), .rx_rst(rx_rst),
+            .local_mac(cfg_s2[79:32]), .local_ip(cfg_s2[31:0]),
+            .xgmii_txd(xgmii_txd), .xgmii_txc(xgmii_txc), .xgmii_rxd(xgmii_rxd), .xgmii_rxc(xgmii_rxc),
+            .st(st_raw[256*g +: 256]), .st_tgl(st_tgl[g]), .act()
+        );
 
         eth_phy_10g #(
             .DATA_WIDTH(64), .HDR_WIDTH(2), .BIT_REVERSE(1), .SCRAMBLER_DISABLE(0), .PRBS31_ENABLE(0),
@@ -168,7 +186,7 @@ module qsfp10g #(
             .BITSLIP_HIGH_CYCLES(1), .BITSLIP_LOW_CYCLES(8), .COUNT_125US(125000/6.4)
         ) u_phy (
             .rx_clk(rxclk[g]), .rx_rst(rx_rst), .tx_clk(txclk[g]), .tx_rst(tx_rst),
-            .xgmii_txd(IDLE_D), .xgmii_txc(IDLE_C),
+            .xgmii_txd(xgmii_txd), .xgmii_txc(xgmii_txc),
             .xgmii_rxd(xgmii_rxd), .xgmii_rxc(xgmii_rxc),
             .serdes_tx_data(txdata), .serdes_tx_hdr(phy_tx_hdr),
             .serdes_rx_data(rxdata), .serdes_rx_hdr(rxheader[1:0]),
@@ -193,12 +211,30 @@ module qsfp10g #(
         assign ev_bad[g]  = e_bad;  assign ev_sof[g] = e_sof; assign ev_dv[g] = e_dv;
     end endgenerate
 
+    // ---------------- MAC counter snapshots into clk ----------------
+    // link_port holds each snapshot for 2^16 TX cycles (0.4 ms) after flipping st_tgl.
+    generate for (g = 0; g < 4; g = g + 1) begin : pst
+        (* ASYNC_REG = "TRUE" *) reg [2:0] t = 3'd0;
+        always @(posedge clk) begin
+            t <= {t[1:0], st_tgl[g]};
+            if (t[2] != t[1]) port_st[256*g +: 256] <= st_raw[256*g +: 256];
+        end
+    end endgenerate
+
     // ---------------- per-second rates (clk domain) ----------------
-    reg [31:0] sec_cnt = 0;
-    reg        sec_tick = 0;
+    // The 1 s window is timed from the QSFP 100 MHz oscillator (freerun), not from clk: on
+    // oldgamer the PCIe reference (and so user_clk) runs about 2 % fast.
+    reg [26:0] sec_cnt = 0;
+    reg        sec_t = 1'b0;
+    always @(posedge freerun) begin
+        sec_cnt <= (sec_cnt == 27'd99_999_999) ? 27'd0 : sec_cnt + 1'b1;
+        if (sec_cnt == 27'd99_999_999) sec_t <= ~sec_t;
+    end
+    (* ASYNC_REG = "TRUE" *) reg [2:0] sec_s = 3'd0;
+    reg sec_tick = 1'b0;
     always @(posedge clk) begin
-        sec_tick <= (sec_cnt == CLK_HZ - 1);
-        sec_cnt  <= (sec_cnt == CLK_HZ - 1) ? 32'd0 : sec_cnt + 1'b1;
+        sec_s    <= {sec_s[1:0], sec_t};
+        sec_tick <= sec_s[2] ^ sec_s[1];
     end
     rate_meter m_tx (.cclk(txclk[0]), .ev(1'b1), .sclk(clk), .tick(sec_tick), .rate(tx_hz));
     generate for (g = 0; g < 4; g = g + 1) begin : rm

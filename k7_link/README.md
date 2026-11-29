@@ -1,11 +1,13 @@
 # k7_link: test both 10G links (xc7k325t board)
 
 Both SFP+ cages run 10GBASE-R (license-free PCS from `k7_cap`) with a verilog-ethernet 10G MAC
-and a small line-rate responder. The card only ever **replies**; it never starts traffic.
+and a small line-rate responder. Port B only ever **replies**. Port A also sends a **heartbeat**:
+a broadcast ARP request "who has 10.20.0.2, tell 10.20.0.1" once a second (since VER 0x00050001),
+so the link to the KU5P (which also only replies) always carries frames in both directions.
 
 | port | cage | connected to | IP | MAC |
 |---|---|---|---|---|
-| A | SFP A (GTX X0Y7) | KU5P x8 card, QSFP breakout lane 1 (`ku5p_10g`, 10.20.0.2 planned) | 10.20.0.1 | 02:4B:37:00:00:6E |
+| A | SFP A (GTX X0Y7) | KU5P x8 card, QSFP breakout end 2 (`ku5p_10g`, 10.20.0.2) | 10.20.0.1 | 02:4B:37:00:00:6E |
 | B | SFP B (GTX X0Y6) | zlab ConnectX-3 Pro port B (`ens6d1`), direct DAC | 10.10.0.1 | 02:4B:37:00:01:01 |
 
 Answered: ARP requests for the port's IP, ping (unicast, up to a 9000-byte MTU), UDP to port 7
@@ -13,7 +15,13 @@ Answered: ARP requests for the port's IP, ping (unicast, up to a 9000-byte MTU),
 ICMP/UDP checksums (the FCS is). No gateway, no ARP requests: replies go to the MAC that asked.
 
 Kept from k7_cap: PCIe Gen2 x4 (10ee:7022), BAR0 flash programmer and REBOOT, JTAG-to-AXI.
-Dropped: packet capture / DMA. VERSION is 0x00050000; `k7cap` does not work on this bitstream.
+Dropped: packet capture / DMA. VERSION is 0x00050001 (0x00050000 before the heartbeat); `k7cap`
+does not work on this bitstream. `k7link` accepts any 0x0005xxxx.
+
+Heartbeat: `link_port` parameters `HB_PERIOD` (tx_clk cycles, 0 = off) and `HB_TPA` (target IP).
+The 42-byte request (padded to 60 by the MAC) is sent only between reply frames. `top.v` sets
+156 250 000 (1 s) and 10.20.0.2 on port A; port B has it off. The ARP replies that come back are
+counted in "rx good" and otherwise dropped; TX frames = replies + heartbeats.
 
 LEDs: 0 heartbeat, 1 PCIe link, 2 A link, 3 A activity, 4 B link, 5 B activity. "Link" = block
 lock, low BER, and no local/remote faults in the last second.
@@ -24,7 +32,8 @@ BAR0 (read-only): port A at 0x200, port B at 0x240: +00 rx good, +04 bad FCS, +0
 
 ## Build and simulate (Vivado 2024.2)
 
-    sh sim/run_sim.sh                                                       # prints PASS
+    sh sim/run_sim.sh      # xsim, plain and with the heartbeat (+define+HB); prints PASS twice
+                           # (on the Linux build VM, in Docker: see the comment in run_sim.sh)
     C:\Xilinx\Vivado\2024.2\bin\vivado.bat -mode batch -source build.tcl    # build/top.bit, build/top.bin
 
 `ip/*.xci` came from k7_cap (2017.4) and were upgraded once with `upgrade_ip.tcl`. Rerun it if Vivado reports a read-only `generate_synth_checkpoint`
@@ -60,8 +69,9 @@ Volatile (JTAG, flash untouched; a `fpgaflash -b k7 reboot` or power cycle retur
     C:\Xilinx\Vivado\2024.2\bin\vivado.bat -mode batch -source C:\develop\k7_link\program.tcl
     ssh shed 'echo 1 | sudo tee /sys/bus/pci/rescan'
 
-To flash instead: `sudo ~/ku5p_pcie/bin/fpgaflash -b k7 write ~/k7_link/top.bin`, then `... -b k7 reboot`.
-Back to capture: write `~/k7_cap/top_reboot.bin` the same way.
+To flash instead: `sudo ~/ku5p_pcie/bin/fpgaflash -b k7 write ~/k7_link_hb/top.bin`, then `... -b k7 reboot`.
+Back to capture: write `~/k7_cap/build2024/top.bin` (k7_cap 0x00040001, the 2024.2 build that was in
+flash until 2026-11-29) the same way.
 
 
 Vivado 2024.2 rebuild, 2026-11-27 (agentic VM, `timed_build.sh`, one NUMA node, nothing loaded or flashed): upgrade_ip 32 s (IP rev 22 -> 23), build 23 min 40 s. WNS +0.371 ns, WHS +0.032 ns, 12.6k LUTs, 0 critical warnings.
@@ -73,3 +83,10 @@ build 22 min 12 s, WNS +0.389 ns, WHS +0.030 ns, 12.6k LUTs, 0 critical warnings
   156 250 349 Hz, 156.25 M idles/s. No frames to answer yet.
 - Before the KU5P had a 10G image, SFP A showed block lock with 0 idles/s and RX clock -730 ppm: a false
   lock on an unconfigured GTY TX. `k7link` still printed LINK UP, so check idles/s and clock, not only "LINK UP".
+
+Port A heartbeat, 2026-11-29 (VER 0x00050001): sim PASS both ways (44 heartbeats intact between 2050
+replies, no loss). Built on the VM (node 0) in 22 min 3 s: WNS +0.492 ns, WHS +0.039 ns, 0 critical
+warnings, 12.7k LUTs (6.2 %), 15.8k FFs (3.9 %), 24.5 BRAM (5.5 %), 20 of 32 BUFGCTRL, 4 of 10 MMCM.
+Loaded by JTAG, then **written to flash** (verify OK; reboot 2.5 s). The K7 boots k7_link now.
+- SFP A: one heartbeat a second, each answered by the KU5P (KU5P end 2 ARP replies = K7 A rx good = K7 A tx).
+- SFP B: unchanged, zlab pings 10.10.0.1 3/3 at 0.06 ms.

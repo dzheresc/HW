@@ -1,5 +1,6 @@
-// k7_link: 10G link test. Both SFP+ cages answer ARP, ping and UDP echo (port 7) and
-// transmit nothing else. PCIe Gen2 x4 endpoint (10ee:7022) with the BAR0 flash programmer
+// k7_link: 10G link test. Both SFP+ cages answer ARP, ping and UDP echo (port 7). Port A also
+// sends a heartbeat ARP request for 10.20.0.2 once a second; port B transmits nothing else.
+// PCIe Gen2 x4 endpoint (10ee:7022) with the BAR0 flash programmer
 // and the REBOOT register from k7_cap (no capture, no DMA), per-port counters at 0x200/0x240.
 //
 // GTX: PCIe lanes 0..3 on X0Y3..X0Y0 (quad 115); SFP A/B on X0Y7/X0Y6 (quad 116, QPLL).
@@ -222,7 +223,8 @@ module top (
   wire [255:0] st_a, st_b;
   wire         st_tgl_a, st_tgl_b, act_a, act_b;
 
-  link_port #(.LOCAL_MAC(MAC_A), .LOCAL_IP(IP_A)) port_a (
+  // port A also sends a 1/s ARP request for the KU5P end (10.20.0.2), so that link always carries frames
+  link_port #(.LOCAL_MAC(MAC_A), .LOCAL_IP(IP_A), .HB_PERIOD(156_250_000), .HB_TPA({8'd10, 8'd20, 8'd0, 8'd2})) port_a (
     .tx_clk(tx_pcs_clk), .tx_rst(tx_pcs_rst), .rx_clk(rx_pcs_clk_a), .rx_rst(rx_pcs_rst_a),
     .xgmii_txd(xgmii_txd_a), .xgmii_txc(xgmii_txc_a), .xgmii_rxd(xgmii_rxd_a), .xgmii_rxc(xgmii_rxc_a),
     .st(st_a), .st_tgl(st_tgl_a), .act(act_a));

@@ -2,16 +2,17 @@
 
 `ku5p_pcie` (PCIe endpoint 10ee:9021, ID "KUPC", BAR0 4 KB, config-flash SPI master, REBOOT register,
 so `fpgaflash -b ku5p` keeps working and the card can always be re-flashed over PCIe) plus four
-independent 10GBASE-R PCS lanes on the QSFP28 cage. License-free: GT wizard + open-source PCS.
+independent 10GBASE-R ports on the QSFP28 cage, each with a 10G MAC and an ARP / ping / UDP-echo
+responder (as in k7_link). License-free: GT wizard + open-source PCS and MAC (verilog-ethernet).
 
 ## Lab cabling (2026-11-28)
 
-| lane | breakout end | GTY | goes to |
-|---|---|---|---|
-| 0 | 1 | X0Y12 | LAN switch |
-| 1 | 2 | X0Y13 | K7 card SFP A |
-| 2 | 3 | X0Y14 | zlab ConnectX-3 port A (`ens6`) |
-| 3 | 4 | X0Y15 | elsewhere, down |
+| lane | breakout end | GTY | goes to | KU5P IP (default) | MAC | partner |
+|---|---|---|---|---|---|---|
+| 0 | 1 | X0Y12 | LAN switch | 192.168.1.110/23 LAN | 02:4B:55:00:01:01 | LAN hosts |
+| 1 | 2 | X0Y13 | K7 card SFP A (k7_link) | 10.20.0.2 | 02:4B:55:00:02:01 | K7 10.20.0.1 |
+| 2 | 3 | X0Y14 | zlab ConnectX-3 port A (`ens6`) | 10.30.0.1 | 02:4B:55:00:03:01 | zlab 10.30.0.2 (runtime only) |
+| 3 | 4 | X0Y15 | Proxmox main host (`vmbr1`, MTU 1500) | 10.40.0.1 | 02:4B:55:00:04:01 | Proxmox 10.40.0.2 |
 
 ## Board facts (vendor package `XCKU5P-FFVB676`, schematic sheet 11, `Demo/ibert_25gx4`)
 - QSFP28 on GTY quad 227. Connector Rx1..4 / Tx1..4 go to MGT227 channel 0..3, P to P.
@@ -30,16 +31,23 @@ independent 10GBASE-R PCS lanes on the QSFP28 cage. License-free: GT wizard + op
   There is one wizard per lane, as in Corundum's `eth_xcvr_phy_10g_gty_quad_wrapper`:
   `gty10g_full` has the COMMON (QPLL0) plus lane 0, and `gty10g_ch` (lanes 1-3) takes QPLL0 from it.
   Each lane has its own reset controller and RX user clock.
-- `rtl/qsfp10g.v`: the 4 lanes and `eth_phy_10g` (verilog-ethernet, `BIT_REVERSE=1` as in Corundum
-  for the GTY gearbox). TX sends XGMII idles. It counts RX events per second and syncs the status
-  into the PCIe clock.
-  The wizards' free-running clock is the QSFP refclk via BUFG_GT (100 MHz).
-- `rtl/top.v`: ku5p_pcie top plus the QSFP block. VERSION 0x000A0001, FEAT bit 3 = QSFP 4x10G.
+- `rtl/qsfp10g.v`: the 4 lanes, each `eth_phy_10g` (verilog-ethernet, `BIT_REVERSE=1` as in Corundum
+  for the GTY gearbox) plus a `link_port`. It counts RX PCS events per second and syncs the status
+  into the PCIe clock. The wizards' free-running clock is the QSFP refclk via BUFG_GT (100 MHz);
+  the 1 s measuring window is timed from it too, so the Hz readings are right even though
+  oldgamer's PCIe reference clock is ~2 % fast.
+- `rtl/link_port.v`, `rtl/echo_core.v`: from k7_link (`eth_mac_10g_fifo` + reply-only responder,
+  line rate, jumbo frames), with MAC and IP as run-time inputs instead of parameters. Answered: ARP
+  requests for the port's IP, unicast ping, UDP to port 7. The port never starts traffic.
+- `rtl/top.v`: ku5p_pcie top plus the QSFP block. VERSION 0x000A0002, FEAT bit 3 = QSFP 4x10G.
   LEDs: LED6 = QPLL0 lock, LED7 = any lane with block lock.
+- `clock_groups.tcl`: the asynchronous clock groups, sourced after `synth_design` (the GT user
+  clocks don't exist while the XDC is read during synthesis, so groups set there come out empty).
 - `host/qsfp10g.cpp`: `status [-w N]`, `reset [lane mask]`, `rxpol`, `txpol`, `loopback`, `diff`,
-  `lpmode`, `modreset`, `raw`.
+  `lpmode`, `modreset`, `ip LANE A.B.C.D`, `mac LANE XX:..`, `raw`.
+- `sim/`: the k7_link testbench against this `link_port` (`sh sim/run_sim.sh`, xsim in Docker; PASS).
 
-## Registers (BAR0, 0xC00..0xCFC; the rest as in ku5p_pcie)
+## Registers (BAR0, 0xC00..0xDFC; the rest as in ku5p_pcie)
 | offset | | |
 |---|---|---|
 | 0xC00 QCTRL | RW | [0] reset all lanes, [7:4] RX datapath reset per lane, [11:8] RX polarity, [15:12] TX polarity, [18:16] GTY LOOPBACK, [23:19] TXDIFFCTRL (reset 24), [24] LPMode, [25] hold ResetL low, [26] ModSelL high |
@@ -47,10 +55,17 @@ independent 10GBASE-R PCS lanes on the QSFP28 cage. License-free: GT wizard + op
 | 0xC08 TXHZ | RO | TX PCS clock in Hz (expect 156250000) |
 | 0xC0C QID | RO | 0x51534650 "QSFP" |
 | 0xC20 + 0x20*n | RO | lane n: +0 [0] block lock [1] high BER [2] rx_status; +4 RX clock Hz; +8 idle words/s; +0xC local fault/s; +0x10 remote fault/s; +0x14 bad blocks/s; +0x18 frame starts/s |
+| 0xD00 + 0x40*n | RO | port n counters: +00 rx good, +04 bad FCS, +08 bad frames, +0C RX FIFO overflow, +10 ARP replies, +14 ping replies, +18 UDP replies, +1C TX frames |
+| 0xD20 + 0x40*n | RW | port n IP; +0x24 MAC[47:32], +0x28 MAC[31:0]. Volatile: back to the defaults above on reboot |
 
 ## Build and load
+All builds (bitstream and host tool) run on the build machine; oldgamer only hosts the card and runs the
+tests. Copy `build/top.bin` and `host/qsfp10g` to oldgamer `~/ku5p_10g/`.
+
     vivado -mode batch -source gen_ip.tcl     # once
     vivado -mode batch -source build.tcl      # build/top.bit, build/top.bin
+    # host tool (no gcc on the build VM: use Docker), static binary
+    docker run --rm -u $(id -u):$(id -g) -v $PWD/host:/w -w /w node:22-bookworm g++ -O2 -Wall -static -o qsfp10g qsfp10g.cpp
     # on oldgamer (the KU5P has no JTAG cable: flash only)
     sudo ~/ku5p_pcie/bin/fpgaflash -b ku5p write top.bin && sudo ~/ku5p_pcie/bin/fpgaflash -b ku5p reboot
     sudo ./qsfp10g status -w 5
@@ -59,7 +74,7 @@ To go back to the previous image, write the flash backup the same way. The 2026-
 `oldgamer:~/ku5p_flash_backup_ku5pddr_2026-11-28.bin` (ku5p_ddr VER 0x00030000, sha256 1e6907fe...).
 If an image ever breaks PCIe, recovery needs a JTAG cable on the KU5P (J4, 14-pin 1.8 V).
 
-## Status (2026-11-28)
+## Status: first image, PCS only (2026-11-28, VER 0x000A0001)
 Built with Vivado 2024.2 on the agentic VM (node 0) in 18 min: WNS +0.694 ns, WHS +0.010 ns, 0 critical warnings.
 Uses 9.1k LUTs, 22 BUFG_GT, 12 GTY channels (8 PCIe + 4 QSFP) and 3 COMMONs, no MMCM.
 Flashed at 0x0 (sha256 bdcc289f...), booted with `fpgaflash -b ku5p reboot`. PCIe came back at Gen3 x8 in 0.5 s.
@@ -79,6 +94,20 @@ against PCIe user_clk, assumed to be 250 MHz, but on oldgamer it runs at about 2
 line correctly against its own oscillator. The rates are therefore scaled by 0.98. Next revision: time
 the per-second window from the QSFP 100 MHz oscillator instead.
 
-Next steps: a 10G MAC on each lane (ARP/ping/UDP echo as in k7_link; 10.20.0.2 on lane 1 toward the
-K7's 10.20.0.1), the QSFP I2C (module EEPROM), and a multiboot layout (golden image at 0x0,
-test images at 8 MB) so a bad image can never take PCIe away.
+## Status: MAC + responder on all 4 ports (2026-11-28/29, VER 0x000A0002, in flash)
+Built on the agentic VM: WNS +0.513 ns, WHS +0.012 ns, 0 critical warnings. 18.9k LUTs (8.7 %),
+28.3k FFs (6.5 %), 60.5 BRAM36 (12.6 %), 12 of 16 GTY, 22 BUFG_GT. Flash sha256 edeca720...
+TX clock now reads 156.250001 MHz.
+
+| end | partner | test | result |
+|---|---|---|---|
+| 1 | LAN switch | ping 192.168.1.110 from oldgamer | 3/3, 49 µs |
+| 2 | K7 SFP A | k7_link 0x00050001 sends an ARP request for 10.20.0.2 every second | every one answered (621/621 ARP replies after ~10 min) |
+| 3 | zlab `ens6` (10.30.0.2/24 added by hand) | ping 10.30.0.1 | 5/5, 63 µs; 1472-byte DF pings 3/3 |
+| 4 | Proxmox `vmbr1` (10.40.0.2/24) | ping 10.40.0.1 | 26/26 |
+
+The bad-frame / bad-FCS counts that appear on a port come from its link going up or down (the
+partner rebooting or being reprogrammed). They do not grow while the link is up.
+
+Next steps: the QSFP I2C (module EEPROM), and a multiboot layout (golden image at 0x0, test
+images at 8 MB) so a bad image can never take PCIe away.
