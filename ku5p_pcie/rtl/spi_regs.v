@@ -16,9 +16,14 @@
 //   0x014 SCRATCH  RW
 //   0x018 LINK     RO  PCIe status (see top.v)
 //   0x01C CSREL    WO  any write releases CS (when idle)
-//   0x020 FEAT     RO  FEAT parameter: [0] second flash present, [1] reboot register
+//   0x020 FEAT     RO  FEAT parameter: [0] second flash present, [1] reboot register,
+//                      [2] MultiBoot: UPDT/GOLD reboot targets and BOOTSTS (ku5p_pcie)
+//   0x030 BOOTSTS  RO  configuration BOOTSTS register, read once after start-up (FEAT[2])
+//   0x034 BOOTINFO RO  [31] BOOTSTS read done, [30] nothing read, [15:8] nonzero words, [7:0] cycle
 //   0x0FC REBOOT   RW  reads 0x52425431 ("RBT1"); write 0x424F4F54 ("BOOT") to reload the
-//                      FPGA from flash (IPROG). Same address on the K7 designs.
+//                      FPGA from flash (IPROG, start address 0). Same address on the K7 designs.
+//                      With FEAT[2]: 0x55504454 ("UPDT") starts the update slot, 0x474F4C44
+//                      ("GOLD") the golden image (addresses: fpga_reboot parameters in top.v).
 //   0x400..0x7FC TXBUF RW  bytes to send, byte i at word i/4 bits [8*(i%4)+:8]
 //   0x800..0xBFC RXBUF RO  bytes received, same layout
 // SPI mode 0, MSB first, MOSI on D0, MISO on D1, D2/D3 (WP#/HOLD#) held high.
@@ -43,6 +48,8 @@ module spi_regs #(
   input  wire [31:0] dbg0,        // 0x024 debug (see top.v)
   input  wire [31:0] dbg1,        // 0x028
   input  wire [31:0] dbg2,        // 0x02C
+  input  wire [31:0] bootsts,     // 0x030
+  input  wire [31:0] bootinfo,    // 0x034
 
   output reg         spi_sck,
   output reg         spi_cs_n,
@@ -50,7 +57,8 @@ module spi_regs #(
   output reg         spi_sel,     // CTRL[8]: which flash CS to drive
   input  wire        spi_miso,
   output wire        busy_o,
-  output reg         reboot_go = 1'b0   // one-cycle pulse on a valid REBOOT write
+  output reg         reboot_go = 1'b0,  // one-cycle pulse on a valid REBOOT write
+  output reg  [1:0]  reboot_sel = 2'd0  // with reboot_go: 0 BOOT, 1 UPDT, 2 GOLD
 );
   reg [7:0]  half;
   reg [31:0] scratch;
@@ -78,7 +86,9 @@ module spi_regs #(
   // register reads / writes
   always @(posedge clk) begin
     ack <= req;
-    reboot_go <= req && we && addr[11:2] == 10'h03F && wdata == 32'h424F4F54;
+    reboot_go  <= req && we && addr[11:2] == 10'h03F &&
+                  (wdata == 32'h424F4F54 || (FEAT[2] && (wdata == 32'h55504454 || wdata == 32'h474F4C44)));
+    reboot_sel <= (wdata == 32'h55504454) ? 2'd1 : (wdata == 32'h474F4C44) ? 2'd2 : 2'd0;
     if (req && we && addr[11:10] == 2'b01) txmem[addr[9:2]] <= wdata;
     if (req) begin
       case (addr[11:10])
@@ -93,6 +103,8 @@ module spi_regs #(
           8'h09: rdata <= dbg0;
           8'h0A: rdata <= dbg1;
           8'h0B: rdata <= dbg2;
+          8'h0C: rdata <= FEAT[2] ? bootsts  : 32'd0;
+          8'h0D: rdata <= FEAT[2] ? bootinfo : 32'd0;
           8'h3F: rdata <= 32'h52425431;   // REBOOT signature
           default: rdata <= 32'd0;
         endcase

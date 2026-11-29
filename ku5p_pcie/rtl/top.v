@@ -33,10 +33,14 @@ module top #(
 );
   localparam NDW = DATA_W / 32;
 `ifdef DUAL_QSPI
-  localparam [31:0] FEAT = 32'h3;   // [0] second flash, [1] reboot
+  localparam [31:0] FEAT = 32'h7;   // [0] second flash, [1] reboot, [2] MultiBoot
 `else
-  localparam [31:0] FEAT = 32'h2;   // [1] reboot
+  localparam [31:0] FEAT = 32'h6;   // [1] reboot, [2] MultiBoot (UPDT/GOLD targets, BOOTSTS)
 `endif
+  // MultiBoot flash layout (README, MultiBoot): WBSTAR words for REBOOT "UPDT" / "GOLD",
+  // encoded as Vivado writes BITSTREAM.CONFIG.NEXT_CONFIG_ADDR for SPI (checked in sim/mbparse).
+  localparam [31:0] WBSTAR_UPDATE = 32'h0080_0000;   // update slot at 0x800000
+  localparam [31:0] WBSTAR_GOLDEN = 32'h0000_0000;   // golden at 0 (golden-first layout)
 
   // ---------------- clocks / resets ----------------
   wire refclk_gt, refclk_div2;
@@ -191,13 +195,16 @@ module top #(
                              user_lnk_up, neg_width, 2'b00, cur_speed, 2'b00, ltssm};
 
   // user_clk is 250 MHz here: reset SCK half period 8 -> 15.6 MHz (as on the K7)
-  spi_regs #(.ID(32'h4B555043), .VERSION(32'h00020001), .FEAT(FEAT), .HALF_RESET(8'd8)) regs (
+  wire [1:0]  reboot_sel;
+  wire [31:0] bootsts, bootinfo;
+  spi_regs #(.ID(32'h4B555043), .VERSION(32'h00020002), .FEAT(FEAT), .HALF_RESET(8'd8)) regs (
     .clk(user_clk), .rst(por),
     .req(r_req), .we(r_we), .addr(r_addr), .wdata(r_wdata), .ack(bus_ack), .rdata(bus_rdata),
     .link_status(link_status),
     .dbg0(dbg0), .dbg1(pio_dw0), .dbg2(pio_dw2),
     .spi_sck(spi_sck), .spi_cs_n(spi_cs_n), .spi_mosi(spi_mosi), .spi_miso(spi_miso),
-    .spi_sel(spi_sel), .busy_o(spi_busy), .reboot_go(reboot_go)
+    .spi_sel(spi_sel), .busy_o(spi_busy), .reboot_go(reboot_go), .reboot_sel(reboot_sel),
+    .bootsts(bootsts), .bootinfo(bootinfo)
   );
 
   // ---------------- primary flash via STARTUPE3 ----------------
@@ -222,7 +229,9 @@ module top #(
   // ---------------- reboot from flash (IPROG via ICAPE3, clocked by CFGMCLK ~50 MHz) ----------------
   wire icap_clk;
   BUFG cfgmclk_bufg (.I(cfgmclk), .O(icap_clk));
-  fpga_reboot #(.FAMILY("USP")) reboot (.clk(user_clk), .go(reboot_go), .icap_clk(icap_clk), .busy());
+  fpga_reboot #(.FAMILY("USP"), .WBSTAR_UPDATE(WBSTAR_UPDATE), .WBSTAR_GOLDEN(WBSTAR_GOLDEN)) reboot (
+    .clk(user_clk), .go(reboot_go), .sel(reboot_sel), .icap_clk(icap_clk), .busy(),
+    .bootsts(bootsts), .bootsts_info(bootinfo));
 
   reg miso0_q;
   always @(posedge user_clk) miso0_q <= sdi[1];
