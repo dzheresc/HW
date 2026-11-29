@@ -260,7 +260,8 @@ cumulative executed qty reaches its qty. `'X'` is for cancels; in v1 there is no
 ### Sessions
 - A session is keyed by **(lane, source IPv4, source UDP port)**. Clients must use a **fixed source
   port** (`order_client`: 9000 + user id for users 1..99, `--src-port` to override; `k7_trader`: 9200),
-  so repeated CLI runs reuse one session; 9100 is never used as a source port (it is the MD port); the exchange keeps that plus the
+  so repeated CLI runs reuse one session; 9100 is never used as a source port (it is the MD port),
+  and two `oec` processes for the same user need different `--src-port`s; the exchange keeps that plus the
   source MAC. The table has **16 entries**; an entry is created by the first valid OE datagram
   (including `count = 0`) from a new key. Entries are only removed by `CLEAR`. If the table is full,
   datagrams from a new key are dropped and logged (kind 0x30). Every resting order stores its
@@ -295,7 +296,9 @@ restart.
   input message carry the same `ts`: the engine's clock latched when it **starts** processing that
   input message (the C++ model takes it as a call argument; HLS-vs-model comparisons mask `ts` and
   check instead that all outputs of one input share one value).
-
+- Log `aux` latency (counted cycles of the component's core clock): from the RX first beat of the
+  datagram that carried the input message to the TX first beat of the datagram that carries the
+  first output it caused (exchange: first OE response; trader: the order). 0 when not applicable.
 - **Trader specifics:** a received datagram's messages are released to the core only after its
   frame FCS is checked (hold until frame end; a 1-message `'Q'` datagram costs ~2 beats). Tick-to-trade
   = from the cycle the first beat of the MD frame leaves the RX MAC (after the clock-domain crossing)
@@ -305,9 +308,6 @@ restart.
 Accept only UDP to 9100 with `magic` = MD and `version` = 2; drop anything else with a log record.
 Track `epoch` (a change: all tops unknown, expect `seq` 1) and `seq` (gap: tops unknown, log 0x30).
 `SNAPSHOT` datagrams don't advance `seq`; their `'Q'`s refresh the tops.
-- Log `aux` latency (cycles of the component's 156.25 MHz clock): from the RX first beat of the
-  datagram that carried the input message to the TX first beat of the datagram that carries the
-  first output it caused (exchange: first OE response; trader: the order). 0 when not applicable.
 
 ## PCIe register space (both FPGAs)
 The existing BAR0 map of ku5p_pcie / ku5p_10g (KU5P) and k7_link (K7) stays **unchanged**: VERSION,

@@ -4,4 +4,4 @@ Exchange on the KU5P card: order ingestion, order books, matching engine, market
 
 Status: spec only (phase 1). Nothing to build yet.
 
-`include/trading_proto.h` is the canonical protocol header (copies in `k7_trader/include` and `order_client/include`) (sha256 prefix `2e9ef06ecd955cbc`); change all three copies together.
+`include/trading_proto.h` is the canonical protocol header (copies in `k7_trader/include` and `order_client/include`) (sha256 prefix `17bc4acf34d6d9b4`); change all three copies together.
