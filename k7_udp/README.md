@@ -25,8 +25,9 @@ destination 192.168.0.215 (oldgamer), UDP port 5000 -> 5000.
 - `rtl/verilog-ethernet/` adds the MAC/IP/UDP/ARP/AXIS files. Local patch: `axis_fifo.v` and
   `axis_async_fifo.v` replace `$clog2(KEEP_WIDTH)` in a replication with a constant
   expression (Vivado 2017.4 rejects `$clog2` there).
-- `sim/run_sim.sh` xsim testbench: two `udp_counter`s back to back (ARP request + reply,
-  consecutive counters). Prints PASS.
+- `sim/run_sim.sh` Vivado 2024.2 xsim testbench: two `udp_counter`s back to back (ARP request + reply,
+  consecutive counters). Prints PASS. Linux only; the build VM has no gcc, so run it with the Docker
+  recipe in the script header (`VIVADO_BIN` overrides the tool path).
 - `host/k7flash.cpp` adds `reg OFFSET [VALUE]` and `udp [KEY VALUE ...]`.
 - `host/udprecv.cpp` receiver: `./udprecv [PORT] [COUNT]` prints each counter with the interval
   and flags GAP / REPEAT / RESET; summary on Ctrl-C (`g++ -O2 -std=c++17 -o udprecv udprecv.cpp`).
