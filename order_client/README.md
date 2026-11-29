@@ -57,7 +57,7 @@ Common options: `--host IP` (10.30.0.1), `--port N` (9000), `--md-port N` (9100)
   - **Late fills:** responses to orders entered by an earlier run show as `(unmatched)`.
 - **Response order:** OE responses carry a per-session seq, compared modulo 2^32. Within the same epoch:
   - **1..1024 behind:** a duplicate or replay; dropped and logged (0x30 code 13).
-  - **Further behind:** the exchange restarted its numbering; logged (code 14), resynced, processed.
+  - **Further behind, or any datagram starting at seq 1:** the exchange restarted its numbering; logged (code 14), resynced, processed.
   - **Ahead:** a gap; logged (code 8), processed.
 
   An epoch change resets the expectation.
@@ -150,7 +150,7 @@ Event codes:
 
 ## Status
 
-- `test/regress.sh`: 18 cases against `oec-stub` (fault injection), all pass; 10 runs in a row clean on node 0.
+- `test/regress.sh`: 19 cases against `oec-stub` (fault injection), all pass; 10 runs in a row clean on node 0.
 - `test/e2e-exsim.sh EXSIM [OUT] [SECONDS]`: end to end against `exsim` (ku5p_exchange/model, tx-model e3bc3e6) on localhost ports 29000/29100. All 22 checks pass (2026-11-29, node 0):
   - every command: DAY rest, IOC full fill (no `'C'`), IOC partial (`'E'` then `'C'` `'I'`), rejects P/S/Q/H/W/R, cancel `'C'` `'U'`, halt/resume, batch, replay, and CLEAR (`'C'` `'K'` to the live session, MD epoch change);
   - flow for 60 s at 1000 msg/s on 4 symbols, with an IOC taker (user 3, 20/s): 30168 O and 29716 X at 994 msg/s, 1047 fills, 0 timeouts, nothing open after cleanup, exsim `live 0` and `drops 0`. The 3 `'J'` `'R'` were cancels racing a full fill;

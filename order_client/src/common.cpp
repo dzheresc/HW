@@ -233,10 +233,11 @@ int OeSession::recv(std::vector<tp::Msg>& out, int64_t timeout_ns) {
   // The first datagram of a run only syncs (the session may have existed before this process).
   // Behind the expected seq by 1..1024 (same epoch) = duplicate or replay: dropped (logged, not
   // applied). Further behind = the exchange restarted its numbering: logged, resynced, processed.
-  // Ahead = gap: logged, then processed. Compared modulo 2^32.
+  // Ahead = gap: logged, then processed. Compared modulo 2^32. A datagram starting at seq 1 is
+  // always a restart (a fresh numbering), even when fewer than 1024 messages had been numbered.
   constexpr uint32_t kDupWindow = 1024;
   int32_t ahead = int32_t(h.seq - rx_next_);
-  if (rx_next_ && h.epoch == rx_epoch_ && ahead < 0 && uint32_t(-int64_t(ahead)) <= kDupWindow) {
+  if (rx_next_ && h.epoch == rx_epoch_ && ahead < 0 && h.seq != 1 && uint32_t(-int64_t(ahead)) <= kDupWindow) {
     rx_dups++;
     uint32_t w[4];
     memcpy(w, &h, sizeof h);
@@ -250,8 +251,8 @@ int OeSession::recv(std::vector<tp::Msg>& out, int64_t timeout_ns) {
     uint32_t w[4];
     memcpy(w, &h, sizeof h);
     g_log.event(tp::kLogError, kErrOeRestart, rx_next_, h.count, h.seq, w, 4);
-    fprintf(stderr, "oec: OE response seq restart: expected %u, got %u (more than %u behind): resynced\n", rx_next_,
-            h.seq, kDupWindow);
+    fprintf(stderr, "oec: OE response seq restart: expected %u, got %u (%s): resynced\n", rx_next_, h.seq,
+            h.seq == 1 ? "numbering restarted at 1" : "more than 1024 behind");
   } else if (rx_next_ && h.epoch == rx_epoch_ && ahead > 0) {
     uint32_t w[3] = {rx_next_, h.seq, h.epoch};
     rx_gaps++, rx_lost += uint32_t(ahead);
