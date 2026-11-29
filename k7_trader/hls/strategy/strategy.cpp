@@ -123,7 +123,9 @@ static void evaluate(int s, ap_uint<64> now, ap_uint<64> now_ms, ap_uint<32> aux
   }
 }
 
-// every 'E' moves position and realised edge (fv: the order's, or the current one for an unmatched 'E')
+// every 'E' moves position and realised edge (fv: the order's, or the current one for an unmatched 'E').
+// The sums are 64-bit two's complement and wrap (architecture.md "Position and edge"): d * q is 34 x 34 bits,
+// truncated to 64, as the model's explicitly wrapping arithmetic. Only a stray 'E' with a huge qty gets there.
 static void fill(int s, bool sell, ap_uint<32> fv, msg_t m, hls::stream<log_word>& lg) {
 #pragma HLS INLINE
   ap_uint<32> q = fld<16, 4>(m), px = fld<12, 4>(m);
