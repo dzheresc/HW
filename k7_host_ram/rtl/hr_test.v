@@ -17,7 +17,7 @@ module hr_test #(parameter TMO_BITS = 25) (
   wire core_idle, fatal; wire [31:0] c_rd, c_wr, c_ref, c_bad, c_un; wire crst = rst | hold;
   reg [22:0] mask; always @(posedge clk) mask <= (23'd1 << span) - 23'd1;
   // walk -> line: bijective on 2^span
-  function [22:0] ln(input [22:0] w, input [22:0] m, input r, input [22:0] b); reg [22:0] x; begin x = w & m; ln = b + (r ? (x ^ (x >> 5)) : x); end endfunction
+  function [22:0] ln(input [22:0] w, input [22:0] m, input r, input [22:0] b); ln = b + (r ? ((w & m) ^ ((w & m) >> 5)) : (w & m)); endfunction
   wire [22:0] step = rnd ? 23'h1E3779 : 23'd1;             // odd
   function [63:0] pat(input [22:0] l, input [3:0] k, input [31:0] s); pat = {s ^ {l,9'h0}, l, k, 5'h15}; endfunction
 
@@ -73,7 +73,7 @@ module hr_test #(parameter TMO_BITS = 25) (
     if (c_v) begin if (c_ne) begin errs <= errs+1; if (!hasbad) begin hasbad <= 1; fbad <= c_ln; end end if (c_l) begin got <= got+1; if (c_e) rderr <= rderr+1; end end
     tv <= rv && kk==0; nowq <= now; if (rv && kk==0) begin tsq <= ts[tg]; tg <= tg+1; end
     lv <= tv; lat <= nowq - tsq;
-    if (lv) begin lsum <= lsum + lat; if (lat<lmin) lmin <= lat; if (lat>lmax) lmax <= lat; end
+    if (lv) begin lsum <= lsum + {16'd0, lat}; if (lat<lmin) lmin <= lat; if (lat>lmax) lmax <= lat; end
     if (rst) begin hold<=1; busy<=0; go<=0; npages<=0; cv<=0; dv<=0; now<=0; init<=0; init2<=0; win<=16; end
     else if (hold) begin busy<=0; cv<=0; dv<=0; end
   end
