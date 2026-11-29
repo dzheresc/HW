@@ -1,0 +1,264 @@
+// tb_strategy.cpp - randomized C-sim / co-sim testbench for the strategy core.
+// Every event (a parameter beat or an input word) goes to the DUT and to tr::Strategy (model_adapter.h).
+// Compared after every event: orders (with aux/auxv) and log records word by word, the evaluation beats (count
+// per decision code), and the status outputs (pos, realised edges, timeout/late/unmatched counters).
+// now_ms comes from a TB counter built like the shell's (incremented at each 1 ms boundary), and is asserted
+// equal to floor(now_ns / 1e6). Exits nonzero on the first mismatch.
+// A small exchange in the TB answers the core's own orders ('A', partial 'E's, 'C', 'J') after random
+// delays, sometimes too late (ack timeout) or never, and sends stray responses.
+// Environment: ST_N (events, default 300000), ST_SEED (default 1), ST_NOW0 (start time ns, default 0),
+// ST_QLAT=1 (latency mode: every 'Q' fires, each order is canceled right away; for co-sim cycle counts).
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+#include "../st_types.h"
+#include "model_adapter.h"
+
+using namespace st;
+
+struct Resp { long due; msg_t m; };
+
+struct Tb {
+  std::mt19937_64 rng;
+  bool qlat;
+  uint32_t fv[NSYM], edge[NSYM];
+  uint64_t now, rx;
+  long ev = 0;
+  std::vector<Resp> pend;  // exchange responses waiting for their event index
+  uint64_t ack_ns = 1000000;          // tracked from P_ACK writes
+  std::vector<uint64_t> probes;       // exact times to land on: sent + ack (the timeout boundary) and +1
+  explicit Tb(uint64_t seed, uint64_t now0, bool ql) : rng(seed), qlat(ql), now(now0), rx(1000) {
+    for (int s = 0; s < NSYM; s++) { fv[s] = 100000 + 1000 * s; edge[s] = 2; }
+  }
+  uint32_t r(uint32_t n) { return n ? (uint32_t)(rng() % n) : 0; }
+  bool p(double x) { return std::uniform_real_distribution<double>(0, 1)(rng) < x; }
+
+  prm_word prm(unsigned id, unsigned sym, uint32_t v) {
+    prm_word w = 0; w(7, 0) = id; w(15, 8) = sym; w(47, 16) = v;
+    if (id == P_FV && sym < (unsigned)NSYM) fv[sym] = v;
+    if (id == P_EDGE && sym < (unsigned)NSYM) edge[sym] = v;
+    if (id == P_ACK) ack_ns = (uint64_t)v * 1000;
+    return w;
+  }
+  prm_word rand_prm() {
+    unsigned sym = p(0.02) ? NSYM + r(250) : r(NSYM);
+    switch (r(12)) {
+      case 0: return prm(P_FV, sym, p(0.01) ? (p(0.5) ? 0 : 0xFFFFFFFFu - r(3)) : 90000 + r(20000));
+      case 1: return prm(P_EDGE, sym, p(0.01) ? 0xFFFFFFF0u + r(16) : r(5));
+      case 2: return prm(P_CLIP, sym, p(0.04) ? (p(0.25) ? 0 : MAXQTY + r(3000)) : 1 + r(300));
+      case 3: return prm(P_MAXPOS, sym, p(0.05) ? (p(0.5) ? 0 : 0x80000000u + r(10)) : r(2000));
+      case 4: case 5: return prm(P_ENABLE, sym, p(0.95) ? 1 + r(3) : 0);
+      case 6: return prm(P_KILL, 0, p(0.1) ? 1 + r(5) : 0);  // mostly off: kill dominates otherwise
+      case 7: return prm(P_USER, 0, p(0.1) ? 0x10000 + r(1000) : 100 + r(10));
+      case 8: return prm(P_RATE, 0, p(0.05) ? 0 : 1 + r(6));
+      case 9: { static const uint32_t a[] = {0, 50, 200, 1000, 5000, 20000}; return prm(P_ACK, 0, a[r(6)]); }
+      case 10: return prm(p(0.5) ? 0 : 6 + r(9), sym, r(1000));                // bad id
+      default: return prm(20 + r(200), sym, r(1000));                           // bad id
+    }
+  }
+  in_word word(msg_t m, uint16_t flags) {
+    in_word w = 0;
+    w(255, 0) = m; w(319, 256) = rx; w(351, 320) = 0x0A140002; w(367, 352) = 9100; w(383, 368) = ev & 0xFFFF;
+    w(399, 384) = flags;
+    return w;
+  }
+  msg_t q_msg(unsigned sym) {
+    msg_t q = 0;
+    unsigned s = sym % NSYM;
+    int64_t a = (int64_t)fv[s] - edge[s] + (int64_t)r(14) - 3, b = (int64_t)fv[s] + edge[s] - (int64_t)r(14) + 3;
+    if (qlat) { a = (int64_t)fv[s] - edge[s] - 1; b = 0; }
+    bool av = qlat || p(0.9), bv = !qlat && p(0.9);
+    unsigned flags = (bv ? 1 : 0) | (av ? 2 : 0);
+    setf<0, 1>(q, 'Q'); setf<1, 1>(q, flags); setf<4, 2>(q, sym);
+    if (bv) { setf<8, 4>(q, (uint32_t)b); setf<12, 4>(q, p(0.03) ? 0 : 1 + r(3000)); }
+    if (av) { setf<16, 4>(q, (uint32_t)a); setf<20, 4>(q, p(0.03) && !qlat ? 0 : 1 + r(3000)); }
+    setf<24, 8>(q, now);
+    return q;
+  }
+  // MD datagram (1..4 messages, or a 4-'Q' snapshot)
+  std::vector<in_word> md_dgram() {
+    std::vector<in_word> v;
+    bool snap = !qlat && p(0.1);
+    int n = snap ? NSYM : 1 + (p(0.7) ? 0 : r(4));
+    uint16_t f0 = IN_MD | (snap ? IN_SNAP : 0);
+    if (!qlat && p(0.02)) f0 |= IN_GAP;
+    if (!qlat && p(0.01)) f0 |= IN_EPOCH;
+    for (int i = 0; i < n; i++) {
+      msg_t m;
+      if (snap) m = q_msg(i);
+      else if (!qlat && p(0.3)) { m = 0; setf<0, 1>(m, "AEX"[r(3)]); setf<4, 2>(m, r(NSYM)); setf<8, 4>(m, r(100000)); }
+      else m = q_msg(p(0.01) && !qlat ? NSYM + r(10) : r(NSYM));
+      uint16_t f = (i == 0 ? (f0 | IN_FIRST) : (f0 & (IN_MD | IN_SNAP))) | (i == n - 1 ? IN_LAST : 0);
+      f |= (uint16_t)((ev / 1000) & 0xFF) << 8;  // epoch byte (the core ignores it)
+      v.push_back(word(m, f));
+    }
+    return v;
+  }
+  // The exchange's answers to an order the core sent.
+  void answer(const ord_word& ow) {
+    msg_t o = ow(255, 0);
+    unsigned side = fld<1, 1>(o), sym = fld<4, 2>(o), user = fld<6, 2>(o);
+    uint32_t tok = fld<8, 4>(o), px = fld<12, 4>(o), qty = fld<16, 4>(o);
+    auto mk = [&](unsigned type) {
+      msg_t m = 0; setf<0, 1>(m, type); setf<1, 1>(m, side); setf<4, 2>(m, sym); setf<6, 2>(m, user);
+      setf<8, 4>(m, tok); return m;
+    };
+    long t = ev + 1 + (qlat ? 0 : r(p(0.1) ? 400 : 20));
+    if (qlat) { msg_t c = mk('C'); setf<1, 1>(c, 'I'); setf<16, 4>(c, qty); pend.push_back({ev + 1, c}); return; }
+    if (ack_ns && p(0.2)) { probes.push_back(now + ack_ns); probes.push_back(now + ack_ns + 1); }
+    if (p(0.05)) return;  // never answered: the ack timeout handles it
+    if (p(0.1)) { msg_t j = mk('J'); setf<1, 1>(j, 'R'); setf<2, 1>(j, 'O'); pend.push_back({t, j}); return; }
+    msg_t a = mk('A'); setf<12, 4>(a, px); setf<16, 4>(a, qty); setf<20, 4>(a, r(1 << 20));
+    pend.push_back({t, a});
+    uint32_t left = qty;
+    int nf = r(4);
+    for (int i = 0; i < nf && left; i++) {
+      uint32_t q = i == nf - 1 && p(0.5) ? left : 1 + r(left);
+      left -= q;
+      msg_t e = mk('E'); setf<2, 1>(e, 'R'); setf<12, 4>(e, px); setf<16, 4>(e, q); setf<28, 4>(e, left);
+      t += 1 + r(5);
+      pend.push_back({t, e});
+    }
+    if (left) { msg_t c = mk('C'); setf<1, 1>(c, 'I'); setf<16, 4>(c, left); t += 1 + r(3); pend.push_back({t, c}); }
+    if (p(0.03)) { msg_t d = mk('C'); setf<16, 4>(d, 1); pend.push_back({t + 2, d}); }  // duplicate final: unmatched
+  }
+};
+
+static std::string hex(const ap_uint<512>& v, int bytes) {
+  std::string s;
+  char b[4];
+  for (int i = bytes - 1; i >= 0; i--) { snprintf(b, sizeof b, "%02x", (unsigned)v(8 * i + 7, 8 * i)); s += b; }
+  return s;
+}
+
+template <int W>
+static bool cmp(const char* what, long n, const std::vector<ap_uint<W>>& dut, const std::vector<ap_uint<W>>& ref) {
+  if (dut.size() == ref.size()) {
+    bool ok = true;
+    for (size_t i = 0; i < dut.size(); i++) ok = ok && dut[i] == ref[i];
+    if (ok) return true;
+  }
+  printf("MISMATCH at event %ld on %s: dut %zu words, ref %zu words\n", n, what, dut.size(), ref.size());
+  for (size_t i = 0; i < dut.size() || i < ref.size(); i++) {
+    ap_uint<512> d = i < dut.size() ? ap_uint<512>(dut[i]) : ap_uint<512>(0);
+    ap_uint<512> r = i < ref.size() ? ap_uint<512>(ref[i]) : ap_uint<512>(0);
+    printf("  [%zu] dut %s%s\n       ref %s\n", i, i < dut.size() ? "" : "(none) ", hex(d, W / 8).c_str(),
+           hex(r, W / 8).c_str());
+  }
+  return false;
+}
+
+int main() {
+  long N = getenv("ST_N") ? atol(getenv("ST_N")) : 300000;
+  uint64_t seed = getenv("ST_SEED") ? strtoull(getenv("ST_SEED"), 0, 0) : 1;
+  uint64_t now0 = getenv("ST_NOW0") ? strtoull(getenv("ST_NOW0"), 0, 0) : 0;
+  bool qlat = getenv("ST_QLAT") && atoi(getenv("ST_QLAT"));
+  Tb tb(seed, now0, qlat);
+  static Golden gold;
+  hls::stream<in_word> in;
+  hls::stream<prm_word> prm;
+  hls::stream<ord_word> ordq;
+  hls::stream<log_word> lg;
+  hls::stream<ev_word> evq;
+  ap_uint<128> pos_o; ap_uint<256> eb_o, es_o; ap_uint<32> n_to, n_late, n_unm;
+  uint64_t ms = tb.now / 1000000, ms_next = (ms + 1) * 1000000;  // the shell's now_ms counter
+  std::map<std::string, long> st;
+  std::deque<in_word> mdq;
+
+  // setup: every symbol enabled and tradable
+  std::vector<prm_word> setup;
+  for (int s = 0; s < NSYM; s++) {
+    setup.push_back(tb.prm(P_FV, s, tb.fv[s])); setup.push_back(tb.prm(P_EDGE, s, tb.edge[s]));
+    setup.push_back(tb.prm(P_CLIP, s, 100)); setup.push_back(tb.prm(P_MAXPOS, s, qlat ? 0x7FFFFFFF : 500));
+    setup.push_back(tb.prm(P_ENABLE, s, 1));
+  }
+  setup.push_back(tb.prm(P_RATE, 0, qlat ? 0xFFFFFFFFu : 3));
+  if (qlat) setup.push_back(tb.prm(P_ACK, 0, 0));
+
+  for (long n = 0; n < N; n++) {
+    tb.ev = n;
+    uint64_t step = qlat ? 640 : (tb.p(0.01) ? tb.r(30000000) : 50 + tb.r(40000));
+    for (size_t i = 0; i < tb.probes.size(); i++)  // land exactly on a timeout boundary when one is crossed
+      if (tb.probes[i] > tb.now && tb.probes[i] <= tb.now + step) { step = tb.probes[i] - tb.now; break; }
+    tb.now += step;
+    for (size_t i = 0; i < tb.probes.size();)
+      if (tb.probes[i] <= tb.now) tb.probes.erase(tb.probes.begin() + i); else i++;
+    tb.rx += 4 + tb.r(1000);
+    bool is_prm = false;
+    prm_word pw = 0;
+    in_word iw = 0;
+    if (n < (long)setup.size()) { is_prm = true; pw = setup[n]; }
+    else {
+      // due exchange responses first, then queued MD, then a new event
+      size_t due = tb.pend.size();
+      for (size_t i = 0; i < tb.pend.size(); i++)
+        if (tb.pend[i].due <= n) { due = i; break; }
+      if (due < tb.pend.size()) {
+        iw = tb.word(tb.pend[due].m, IN_FIRST | IN_LAST);
+        tb.pend.erase(tb.pend.begin() + due);
+      } else if (!mdq.empty()) {
+        iw = mdq.front(); mdq.pop_front();
+      } else if (!qlat && tb.p(0.06)) {
+        is_prm = true; pw = tb.rand_prm();
+      } else if (!qlat && tb.p(0.01)) {  // stray OE response (unknown token or symbol)
+        msg_t m = 0; setf<0, 1>(m, "AECJZE"[tb.r(6)]); setf<4, 2>(m, tb.r(NSYM + 2)); setf<8, 4>(m, tb.r(1u << 31));
+        setf<1, 1>(m, "BSBSx"[tb.r(5)]); setf<12, 4>(m, 90000 + tb.r(20000)); setf<16, 4>(m, 1 + tb.r(50));  // stray fill
+        iw = tb.word(m, IN_FIRST | IN_LAST);
+      } else {
+        auto v = tb.md_dgram();
+        iw = v[0];
+        for (size_t i = 1; i < v.size(); i++) mdq.push_back(v[i]);
+      }
+    }
+
+    while (tb.now >= ms_next) { ms++; ms_next += 1000000; }
+    if (ms != tb.now / 1000000) { printf("now_ms %llu != floor(now_ns / 1e6) at event %ld\nTEST FAILED\n", (unsigned long long)ms, n); return 1; }
+    if (is_prm) prm.write(pw); else in.write(iw);
+    strategy(in, prm, ordq, lg, evq, tb.now, ms, &pos_o, &eb_o, &es_o, &n_to, &n_late, &n_unm
+#ifdef ST_CTRL_HS
+             , is_prm
+#endif
+    );
+    std::vector<ord_word> dor; std::vector<log_word> dlg;
+    uint32_t dev[9] = {};
+    while (!ordq.empty()) dor.push_back(ordq.read());
+    while (!lg.empty()) dlg.push_back(lg.read());
+    while (!evq.empty()) { unsigned c = evq.read(); dev[c < 9 ? c : 0]++; }
+
+    RefOut ro;
+    if (is_prm) gold.param(pw, tb.now, ro); else gold.word(iw, tb.now, ro);
+    bool ok = cmp<289>("orders", n, dor, ro.orders) & cmp<512>("log", n, dlg, ro.log);
+    for (int c = 0; c < 9; c++)
+      if (dev[c] != ro.ev_count[c]) { printf("MISMATCH at event %ld: ev code %d x%u, model x%u\n", n, c, dev[c], ro.ev_count[c]); ok = false; }
+    const tr::Strategy& M = gold.model();
+    for (int k = 0; k < NSYM; k++) {
+      if ((uint32_t)pos_o(32 * k + 31, 32 * k) != (uint32_t)(int32_t)M.position(k) ||
+          (int64_t)(uint64_t)eb_o(64 * k + 63, 64 * k) != M.edge_buy(k) ||
+          (int64_t)(uint64_t)es_o(64 * k + 63, 64 * k) != M.edge_sell(k)) {
+        printf("MISMATCH at event %ld: pos/edge of symbol %d\n", n, k); ok = false;
+      }
+    }
+    if ((uint32_t)n_to != M.stats().timeouts || (uint32_t)n_late != M.stats().late || (uint32_t)n_unm != M.stats().unmatched) {
+      printf("MISMATCH at event %ld: counters %u/%u/%u, model %u/%u/%u\n", n, (unsigned)n_to, (unsigned)n_late,
+             (unsigned)n_unm, M.stats().timeouts, M.stats().late, M.stats().unmatched);
+      ok = false;
+    }
+    if (!ok) {
+      printf("event %ld (%s): %s\nTEST FAILED\n", n, is_prm ? "param" : "input",
+             is_prm ? hex(ap_uint<512>(pw), 6).c_str() : hex(ap_uint<512>(iw), 50).c_str());
+      return 1;
+    }
+    for (auto& o : ro.orders) { tb.answer(o); st["orders"]++; }
+    for (auto& x : ro.log) st["log " + std::to_string((unsigned)x(79, 72)) + "/" + std::to_string((unsigned)x(111, 96))]++;
+    for (int c = 1; c < 9; c++) st["ev " + std::to_string(c)] += ro.ev_count[c];
+  }
+  printf("%ld events, seed %llu, now0 %llu%s\n", N, (unsigned long long)seed, (unsigned long long)now0,
+         qlat ? ", latency mode" : "");
+  for (auto& kv : st) printf("  %-12s %ld\n", kv.first.c_str(), kv.second);
+  printf("reference: tr::Strategy (k7_trader/model), bit-exact\nTEST PASSED\n");
+  return 0;
+}

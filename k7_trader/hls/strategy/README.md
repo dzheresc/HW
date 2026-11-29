@@ -1,6 +1,13 @@
 # strategy (HLS): design note
 
-Status: design note, before implementation.
+Status (2026-11-29): v0 implemented against the final model (main, PR #30) and R3's final shell
+interface (tx-k7-shell 58ed5f2).
+- C-sim and co-sim are bit-exact against `tr::Strategy`.
+- `'Q'` in → order out takes about 7 cycles.
+- csynth meets 6.2 ns (est.).
+
+The design note below predates the interface decisions. The "v0 as built" section at the end is
+authoritative.
 
 This is the k7_trader fair-value strategy core, in Vitis HLS 2024.2 C++ and free-running
 (`ap_ctrl_none`).
@@ -100,3 +107,92 @@ leaves it out; it can come back as ap_none outputs if R3's shell wants the regis
   model's records. Orders + aux and log words are compared bit for bit.
 - Mutation checks and a `run.sh regress` (seeds + co-sim), and the TB reports the cycles from `'Q'`
   to order in co-sim.
+
+## v0 as built
+
+Files:
+- `st_types.h`: stream words and codes.
+- `strategy.cpp`: the core.
+- `tb/tb_strategy.cpp`: random events, comparison, the TB exchange.
+- `tb/model_adapter.h`: `tr::Strategy` producing the core's exact words.
+- `tb/golden_model.cpp`: compiles the model's `strategy.cpp` under another name.
+- `hls_config.cfg`, `hls_config_cosim.cfg`, `run.sh` (`./run.sh regress`).
+
+Interface, as R3's shell expects it (`k7_trader/README.md` "Strategy core interface"):
+
+| port | HLS | content |
+|---|---|---|
+| `in` | axis 400 | msg, tag `{rx_ts_cycles, peer_ip, peer_port, dgram_id}`, flags |
+| `prm` | axis 48 | `[7:0]` id, `[15:8]` sym, `[47:16]` raw value (the core clamps). The shell's FIFO is 8 deep. A parameter write goes before a waiting input |
+| `orders` | axis 289 | `'O'` message, `[287:256]` aux, `[288]` auxv (1 when a market input fired it) |
+| `log` | axis 512 | record with ts, component and log_seq left 0 |
+| `ev` | **ap_fifo** 4 | one beat per evaluation. The shell's `ev_v` is `ev_write` and `ev_code` is `ev_din`; tie `ev_full_n` high |
+| `now_ns`, `now_ms` | ap_none 64 | levels, latched once per event. `now_ms` is the shell's exact counter, so no divider is needed |
+| `pos_o` / `eb_o` / `es_o` | ap_none 128 / 256 / 256 | position (s32 per symbol) and realised edge of buys / sells (s64 per symbol) |
+| `n_timeouts` / `n_late` / `n_unmatched` | ap_none 32 | the model's `Stats::timeouts` / `late` / `unmatched` (an unmatched `'E'`, 0x30/5, is not counted in `n_unmatched`) |
+
+Rules follow the model on main:
+- now_ns and now_ms are latched per event.
+- The strict timeout is checked before the input is applied.
+- Every `'E'` moves the position. An unmatched `'E'` uses its own side and the current fv; a side
+  other than B/S moves nothing.
+- 0x10 records are deduplicated: written when the order fires or the reason changes for that
+  symbol. Every evaluation gives an `ev` beat.
+- Log fields: side in `peer_port` bits 15:8, byte 11 reserved.
+
+Assumptions:
+- `now_ns` never goes backwards, which is true for a free-running counter.
+- The shell drops duplicate or replayed OE response datagrams (per-session seq not ahead of the
+  last one seen) before the core sees them. So a duplicate cannot double-count fills, and the core
+  does not check this.
+
+Co-sim:
+- It needs `ap_ctrl_hs` (Vitis rejects co-sim of `ap_ctrl_none` with scalar ports).
+- It also needs a different event selection. The real core waits until `prm` or `in` has data
+  and takes `prm` first. The co-sim stream feeder never presents data to a core that polls
+  `empty()` before reading: it hung at transaction 0. So the co-sim build (`-DST_CTRL_HS`) gets a
+  `cosim_prm` argument that says which stream holds the call's event, and reads it blocking.
+- Everything after that choice is the same code. C-sim runs the real polling version.
+
+### Results (2026-11-29, agentic VM node 1, xc7k325t-ffg676-2, 6.2 ns)
+
+| step | result |
+|---|---|
+| `./run.sh regress` (429 s) | PASS |
+| C-sim, ST_N=300000, seeds 1, 2, 3 | bit-exact on orders + aux/auxv and the log words, plus ev counts per code, pos/edge outputs and the 3 counters after every event; now_ms checked equal to floor(now_ns/1e6) |
+| C-sim, seed 7, now starting at 2^60 | PASS |
+| Co-sim, ST_N=3000 (mixed) | PASS |
+| Co-sim, ST_QLAT=1 (every `'Q'` fires, each order canceled right away) | PASS. Per-transaction latency: **11 cycles per firing `'Q'` event**, 5 per `'C'` response, about 9-12 per parameter write (24 for a global write, which evaluates 4 symbols) |
+| C-synth | slack +0.03 ns (est., clock uncertainty 12 %), Fmax est. 184 MHz; 16.4k LUT (8 %), 19.1k FF (4 %), 4 DSP (the realised-edge multiply), 0 BRAM |
+
+Coverage, seed 1:
+- every decision code, deduplicated and counted;
+- every log code (0x20/1-4, 0x30/1-5);
+- about 4.5k orders, with responses: `'A'`, partial `'E'`s, `'C'`, `'J'`;
+- 5 % of orders never answered, so the timeout fires, and late answers arrive after it;
+- stray responses, including unmatched fills with B / S / other sides;
+- bad parameters and the clamp edges;
+- timeouts landing exactly on the `now - sent = ack` boundary and 1 ns after it.
+
+Mutation checks (each must fail; all six do):
+- rate `>=` → `>`;
+- timeout `>` → `>=`;
+- edge `<=` → `<`;
+- dedup off for one code;
+- unmatched-fill side check removed;
+- late fill using the current fv instead of the order's.
+
+**Latency.** The order beat is written about **7 cycles after the input is read** (≈ 43 ns). That
+comes from the HLS schedule of the `'Q'` path: input read → timeout compares → decode → 3 rule
+stages → order write. The rest of the 11-cycle event is the deduplicated 0x10 record and the
+status outputs, written after the order. The rule takes 3 stages, as R3 found it needs.
+
+**Throughput.** One event at a time:
+- 11 cycles per firing `'Q'`;
+- about 5 for ignored L3 messages and responses.
+
+A `'Q'`-only datagram therefore runs below one message per 4 beats while it fires. The shell's
+input FIFO absorbs this; pipelining across events is a v1 item if needed.
+
+**Resources** are higher than the note's estimate (3-5k LUT). The causes are the 4 unrolled
+evaluations of a global write and the 512-bit log record muxes. It is still 8 % of the K7.
