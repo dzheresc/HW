@@ -223,11 +223,22 @@ print('side,symbol,qty,price,tif')
 for i in range(30): print('B,%d,1,%d,IOC' % (i % 4, 10000 + i))" > dup.csv
 out=$(oec batch dup.csv --quiet 2>&1); rc=$?
 stop_stub > /dev/null
-nd=$(sed -n 's/.*duplicate responses dropped \([0-9]*\)$/\1/p' <<< "$out")
+nd=$(sed -n 's/.*duplicate responses dropped \([0-9]*\),.*/\1/p' <<< "$out")
 logged=$("$OEC" log-dump cl.log 2>/dev/null | grep -c 'oe-duplicate-dropped')
 if [ $rc = 0 ] && grep -q 'responses: A 30 E 0 C 30 J 0, filled qty 0, unmatched 0, timeouts 0' <<< "$out" && [ "${nd:-0}" -ge 9 ] && [ "$logged" -ge "$nd" ]; then
   pass "duplicate response datagrams dropped ($nd) and logged; each order answered once"
 else fail "duplicates" "rc $rc, dropped ${nd:-?}, logged $logged: $(grep -E 'responses|batch' <<< "$out")"; fi
+
+# 15. Response numbering restart (more than 1024 behind, same epoch): logged, resynced, processed.
+#     The stub starts the session at seq 5000 and restarts at 1 with the 10th response datagram.
+start_stub --seq-start 5000 --seq-restart-at 10
+out=$(oec batch dup.csv --quiet 2>&1); rc=$?
+stop_stub > /dev/null
+nr=$(sed -n 's/.*seq restarts \([0-9]*\)$/\1/p' <<< "$out")
+if [ $rc = 0 ] && grep -q 'responses: A 30 E 0 C 30 J 0, filled qty 0, unmatched 0, timeouts 0' <<< "$out" && [ "$nr" = 1 ] \
+   && grep -q 'duplicate responses dropped 0' <<< "$out" && "$OEC" log-dump cl.log 2>/dev/null | grep -q 'oe-seq-restart'; then
+  pass "seq 1 after seq 5000: restart logged, resynced, all 30 orders answered"
+else fail "seq restart" "rc $rc, restarts ${nr:-?}: $(grep -E 'responses|batch|restart' <<< "$out" | head -3)"; fi
 
 echo "$fails failed"
 exit $fails

@@ -7,7 +7,8 @@
 // --reject-all-cancels), and
 // an event's MD split around a snapshot (--split-md), and silence (--no-respond: orders are
 // processed but no OE response is sent), duplicates (--dup-every N: every Nth OE response datagram
-// is sent twice). On SIGINT/SIGTERM it prints the orders still resting
+// is sent twice), a numbering restart in the same epoch (--seq-start S --seq-restart-at N: sessions
+// start at seq S and the Nth response datagram restarts at 1). On SIGINT/SIGTERM it prints the orders still resting
 // ("resting N") and the kernel's drop count on its OE socket ("rx_dropped N"), and exits.
 #include "../include/trading_proto.h"
 #include <arpa/inet.h>
@@ -34,7 +35,7 @@ static uint64_t now_ns() {
 }
 
 struct Order { uint16_t sym, user; uint8_t side; uint32_t px, qty; std::tuple<uint32_t, uint16_t> sess; uint32_t token; };
-struct Sess { uint32_t next = 1; };
+struct Sess { uint32_t next = 0; };  // 0 = new session: starts at --seq-start
 
 static int oe_fd, md_fd;
 static sockaddr_in md_dst;
@@ -44,7 +45,8 @@ static uint32_t drop_every = 0, md_dgrams = 0, clear_after = 0, n_in = 0;
 static bool fill_ioc = false, split_md = false;
 static uint32_t delay_every = 0, delay_ms = 0, reject_first = 0, n_orders = 0;
 static bool reject_all = false, no_respond = false;
-static uint32_t rx_drops = 0, dup_every = 0, n_resp_dgrams = 0;
+static uint32_t n_restart_count = 0;
+static uint32_t rx_drops = 0, dup_every = 0, n_resp_dgrams = 0, seq_start = 1, seq_restart_at = 0;
 static std::map<uint32_t, bool> rejected_once;
 static volatile sig_atomic_t g_quit = 0;
 struct Delayed { uint64_t due; std::tuple<uint32_t, uint16_t> sess; std::vector<tp::Msg> msgs; };
@@ -117,9 +119,11 @@ int main(int argc, char** argv) {
     else if (a == "--reject-all-cancels") reject_all = true;
     else if (a == "--no-respond") no_respond = true;
     else if (a == "--dup-every") dup_every = uint32_t(val());
+    else if (a == "--seq-start") seq_start = uint32_t(val());
+    else if (a == "--seq-restart-at") seq_restart_at = uint32_t(val());
     else {
       fprintf(stderr, "usage: oec-stub [--port 9000] [--md-port 9100] [--drop-md N] [--clear-after N] [--fill-ioc]\n"
-                      "                [--delay-every N --delay-ms D] [--reject-first-cancel N] [--reject-all-cancels] [--no-respond] [--dup-every N] [--split-md]\n");
+                      "                [--delay-every N --delay-ms D] [--reject-first-cancel N] [--reject-all-cancels] [--no-respond] [--dup-every N] [--seq-start S] [--seq-restart-at N] [--split-md]\n");
       return 2;
     }
   }
@@ -146,6 +150,8 @@ int main(int argc, char** argv) {
     to.sin_family = AF_INET;
     to.sin_addr.s_addr = htonl(std::get<0>(k));
     to.sin_port = htons(std::get<1>(k));
+    if (se.next == 0) se.next = seq_start;
+    if (seq_restart_at && ++n_restart_count == seq_restart_at) se.next = 1;  // numbering restarts (same epoch)
     send_dgram(oe_fd, to, tp::kMagicOE, se.next, 0, msgs);  // seq assigned at send time
     if (dup_every && ++n_resp_dgrams % dup_every == 0)
       send_dgram(oe_fd, to, tp::kMagicOE, se.next, 0, msgs);  // injected duplicate (same seq)

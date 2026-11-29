@@ -40,7 +40,7 @@ enum : uint16_t {
   kStStart = 1, kStStop = 2,                        // kind 0x20
   kErrTimeout = 1, kErrSocket = 2, kErrMdGap = 3,   // kind 0x30
   kErrMalformed = 4, kErrMdReset = 5, kErrBookCheck = 6, kErrUnmatched = 7, kErrOeGap = 8,
-  kErrCancelRej = 9, kErrCleanup = 10, kErrNotMd = 11, kErrSockDrop = 12, kErrOeDup = 13,
+  kErrCancelRej = 9, kErrCleanup = 10, kErrNotMd = 11, kErrSockDrop = 12, kErrOeDup = 13, kErrOeRestart = 14,
   kStatFlow = 1, kStatMd = 2,                       // kind 0x40
 };
 
@@ -94,7 +94,7 @@ class OeSession {
   uint32_t rx_next_ = 0;   // expected seq of the next response message (0 = unknown)
   uint8_t rx_epoch_ = 0;
  public:
-  uint64_t rx_gaps = 0, rx_lost = 0, rx_dups = 0;
+  uint64_t rx_gaps = 0, rx_lost = 0, rx_dups = 0, rx_restarts = 0;
   uint32_t sock_drops = 0;  // kernel drops on our receive socket (responses lost before oec saw them)
 };
 
