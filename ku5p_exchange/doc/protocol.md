@@ -279,7 +279,9 @@ restart.
 
 ### Datagram validation and overload
 - Accepted only if: IPv4 with IHL = 5, not fragmented, UDP to 9000 (OE), `magic` = OE,
-  `version` = 2, `count` ≤ 40 and UDP length = `16 + 32 × count`. Otherwise the datagram is dropped
+  `version` = 2, `count` ≤ 40 and UDP payload = `16 + 32 × count` bytes (UDP length field
+  = `8 + 16 + 32 × count`; the frame may be longer because of Ethernet padding to 60 bytes, which is
+  ignored). The same rule applies to every received datagram (exchange, trader, `oec`). Otherwise the datagram is dropped
   with a log record (kind 0x30) and a counter; no `'J'`. Received UDP checksums are ignored. A valid
   datagram with an unknown message type gets `'J'` `'T'` for that message only.
 - The UDP payload starts at frame byte 42 (2 mod 8): the front end realigns it so that each 32-byte
