@@ -139,6 +139,9 @@ static void test_rejects() {
   h.X(0, r3, 4, 0x99);                                check_reject(h, 'W', 'X');
   CHECK_EQ(h.out.oe[0].msg.rejected.token, 0x99u);
   h.X(2, r3, 4);                                      check_reject(h, 'R', 'X');  // R before W
+  for (uint16_t u : {0, 99, 100, 109, 65535}) {          // any other user id is not the owner
+    h.X(0, r3, u);                                    check_reject(h, 'W', 'X');
+  }
   h.O(tp::kBuy, 0, 1200, 5);                          // fills r3 completely
   h.X(0, r3, 3);                                      check_reject(h, 'R', 'X');  // gone after a full fill
   // unknown types
@@ -151,7 +154,7 @@ static void test_rejects() {
   CHECK_EQ(h.out.oe[0].msg.rejected.token, 0x55u);
   m.type = 'A';                                       // an exchange->client type sent to the exchange
   h.raw(m);                                           check_reject(h, 'T', 'A');
-  CHECK_EQ(h.me.stats().rejects, 28u);
+  CHECK_EQ(h.me.stats().rejects, 33u);
 }
 
 static void test_refs_and_slots() {

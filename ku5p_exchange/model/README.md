@@ -65,39 +65,11 @@ me.log_opts = {false, false};                // only the engine's state/error ev
 2. A band base whose band would pass 2^32-1 (`base > 2^32 - 4096`) is ignored like a band write on a
    non-empty book (kind 0x30).
 
-## Log event codes (proposal for the ku5p_exchange README)
+## Log event codes
 
-Every engine record has component 1, `port` = the input's lane, the call's `ts`, and the input
-message (OE message or CTRL container) in `msg`, except where noted. The 0x20 and 0x30 engine
-events are the HLS core's table (ku5p_exchange/hls/match_engine/README.md), field for field.
-
-Message copies (0x01 OE in, 0x02 OE out, 0x03 MD out) have code 0, peer = the session's (IPv4, UDP
-port), and the message in `msg`. 0x05 headers: code 1 in, 2 out, with the header in `msg[0..15]`.
-On the FPGA the RTL logger makes the copies and the 0x10 decisions are not emitted. Set
-`log_opts = {false, false}` to get the same set from the model.
-
-| kind | code | name | peer_ip | peer_port | aux | msg |
-|---|---|---|---|---|---|---|
-| 0x20 | 1 | CLEAR done | 1 (next match id) | 0 | orders canceled | input |
-| 0x20 | 2 | band base set | base | symbol | 0 | input |
-| 0x20 | 3 | halt changed | 1 halted / 0 resumed | symbol | 0 | input |
-| 0x20 | 4 | book full (first `'F'` since a slot was last free) | 0 | symbol | capacity | input |
-| 0x30 | 1 | band change ignored (orders resting, symbol ≥ NSYM, or band past 2^32-1) | base | symbol | 0 | input |
-| 0x30 | 2 | unknown CTRL type, or halt for symbol ≥ NSYM | type | symbol | 0 | input |
-| 0x30 | 16..20 | transport: bad magic / version / length / count, unknown port | peer | peer port | the bad value | first 32 bytes of the datagram |
-| 0x30 | 21 | session table full | peer | peer port | sessions | first 32 bytes |
-| 0x30 | 22 | engine input FIFO full (RTL) | peer | peer port | - | - |
-| 0x30 | 23 | socket error (exsim) | peer | peer port | errno | the header |
-| 0x10 | 1 | reject | 0 | 0 | reason char | input |
-| 0x10 | 2 | accept | order ref | 0 | slot | input |
-| 0x10 | 3 | match | aggressor ref | 0 | match id | the MD `'E'` |
-| 0x10 | 4 | rest | order ref | 0 | slot | the MD `'A'` |
-| 0x10 | 5 | IOC remainder canceled | order ref | 0 | canceled qty | input |
-| 0x10 | 6 | user cancel | order ref | 0 | canceled qty | input |
-| 0x40 | 1 | stats (exsim) | rx messages | sessions | drops | u32 words: orders, fills, cancels, rejects, live, next MD seq, rx datagrams, tx datagrams |
-
-Transport codes start at 16 so that they don't collide with the engine's 0x30 codes in one
-component log.
+The authoritative table of event codes and the stats record layout is in
+[`../README.md`](../README.md#log-event-codes-authoritative). The engine's 0x20/0x30 events match the
+HLS core field for field. The 0x10 decisions and the message copies can be switched off with `log_opts`.
 
 ## Invariant checker (`fuzz`)
 
@@ -122,7 +94,16 @@ the OE responses, and the MD replica hold the same orders in the same priority o
 
 Results (e3bc3e6): 6 seeds of 10M messages each (4 with 16384 slots, 2 with 64), all PASS, about 12 s per 10M
 on one core. The unit tests and fuzz were mutation-tested with 20 engine mutations: 19 were caught.
-The 20th special-cased a user id that no test sends.
+The 20th skipped the owner check for user 99, an id no test sent. `test_rejects` now sends 'X'
+with non-owner user ids 0, 99, 100, 109 and 65535.
+
+Known gaps:
+
+- `fuzz` uses users 1..8, so per-id special cases are left to the unit tests.
+- The generation wrap (2^18 allocations of one slot) is only exercised by the unit test, with a
+  1-slot engine.
+- An out-of-band price on a halted symbol is rare in `fuzz` ('H' before 'P' is caught by the unit
+  tests).
 
 ## exsim
 
