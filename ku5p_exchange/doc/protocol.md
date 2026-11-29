@@ -14,7 +14,9 @@ and a PR that changes one copy must change all three.
   `qty = 0` is invalid. Symbols are `u16` ids `0..NSYM-1` (v1: `NSYM = 4`).
 - Reserved bytes are sent as 0 and ignored on receive.
 - Timestamps are `u64` nanoseconds since the sending FPGA's last reset or `CLEAR` (from its own
-  counter; the two FPGAs are not synchronised).
+  counter; the two FPGAs are not synchronised). `order_client` and `exsim` use `CLOCK_REALTIME` ns.
+- IPv4 addresses in log records and registers are the numeric value stored little-endian
+  (10.30.0.1 = `0x0A1E0001`).
 
 ## Network map (lab, see HW/ku5p_10g/README.md)
 
@@ -220,7 +222,7 @@ goes to the host over PCIe; `order_client` writes the same records to a file.
 |---|---|---|
 | 0 | 8 | ts (ns, the component's protocol clock) |
 | 8 | 1 | component: 1 exchange (ku5p_exchange), 2 trader (k7_trader), 3 client (order_client) |
-| 9 | 1 | kind: 0x01 OE in, 0x02 OE out, 0x03 MD out, 0x04 MD in, 0x05 datagram header (in or out, see code), 0x10 decision, 0x20 state change, 0x30 error / drop, 0x40 stats snapshot |
+| 9 | 1 | kind: 0x01 OE in, 0x02 OE out, 0x03 MD out, 0x04 MD in, 0x05 datagram header (code 1 = in, 2 = out; the 16-byte header is in `msg[0..15]`, bytes 16..31 zero), 0x10 decision, 0x20 state change, 0x30 error / drop, 0x40 stats snapshot |
 | 10 | 1 | port / lane (FPGA port number; client: 0) |
 | 11 | 1 | reserved |
 | 12 | 2 | event code (kind-specific, table in each component's README; 0 for message copies) |
