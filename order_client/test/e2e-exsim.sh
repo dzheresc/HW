@@ -30,7 +30,7 @@ trap '{ echo quit >&3; } 2>/dev/null; sleep 0.3; kill $EXPID 2>/dev/null; kill $
 sleep 0.3
 "$OEC" --md-port $MP --log md.log md --check --quiet --duration $((FLOW_S + 25)) > md.out 2>&1 &
 MDPID=$!
-sleep 0.3
+for i in $(seq 1 100); do grep -q '^md: listening' md.out && break; sleep 0.05; done
 
 echo "== single orders"
 o=$(oec buy 0 10@10100 2>&1); r=$?

@@ -53,9 +53,10 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
   uint32_t from_ip = from.empty() ? 0 : parse_ip(from);
   int fd = open_md_socket(c);
   if (fd < 0) return 1;
-  if (!c.quiet && !top)
-    printf("md: listening on %s:%u%s\n", c.bind_ip.empty() ? "0.0.0.0" : c.bind_ip.c_str(), c.md_port,
-           check ? " (L3 check on)" : "");
+  // Ready line on stderr, also with --quiet / --top: scripts wait for it before sending (the socket
+  // is bound at this point, so nothing sent afterwards is missed).
+  fprintf(stderr, "md: listening on %s:%u%s\n", c.bind_ip.empty() ? "0.0.0.0" : c.bind_ip.c_str(), c.md_port,
+          check ? " (L3 check on)" : "");
   g_log.event(tp::kLogState, kStStart, c.md_port, 0, 0);
 
   uint64_t dgrams = 0, msgs = 0, hbs = 0, gaps = 0, missing = 0, resets = 0, bad = 0, mismatches = 0, backwards = 0;

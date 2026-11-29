@@ -231,12 +231,32 @@ int OeSession::recv(std::vector<tp::Msg>& out, int64_t timeout_ns) {
   rx_dgrams++;
   // Per-session response numbering: seq = number of the first message; restarts at 1 per epoch.
   // The first datagram of a run only syncs (the session may have existed before this process).
-  if (rx_next_ && h.epoch == rx_epoch_ && h.seq != rx_next_) {
+  // Behind the expected seq by 1..1024 (same epoch) = duplicate or replay: dropped (logged, not
+  // applied). Further behind = the exchange restarted its numbering: logged, resynced, processed.
+  // Ahead = gap: logged, then processed. Compared modulo 2^32.
+  constexpr uint32_t kDupWindow = 1024;
+  int32_t ahead = int32_t(h.seq - rx_next_);
+  if (rx_next_ && h.epoch == rx_epoch_ && ahead < 0 && uint32_t(-int64_t(ahead)) <= kDupWindow) {
+    rx_dups++;
+    uint32_t w[4];
+    memcpy(w, &h, sizeof h);
+    g_log.event(tp::kLogError, kErrOeDup, rx_next_, h.count, h.seq, w, 4);
+    if (!g_stop) fprintf(stderr, "oec: duplicate OE response datagram dropped: seq %u count %u, expected %u\n", h.seq,
+                         h.count, rx_next_);
+    return 0;
+  }
+  if (rx_next_ && h.epoch == rx_epoch_ && ahead < 0) {
+    rx_restarts++;
+    uint32_t w[4];
+    memcpy(w, &h, sizeof h);
+    g_log.event(tp::kLogError, kErrOeRestart, rx_next_, h.count, h.seq, w, 4);
+    fprintf(stderr, "oec: OE response seq restart: expected %u, got %u (more than %u behind): resynced\n", rx_next_,
+            h.seq, kDupWindow);
+  } else if (rx_next_ && h.epoch == rx_epoch_ && ahead > 0) {
     uint32_t w[3] = {rx_next_, h.seq, h.epoch};
-    if (h.seq > rx_next_) rx_gaps++, rx_lost += h.seq - rx_next_;
-    g_log.event(tp::kLogError, kErrOeGap, rx_next_, h.seq > rx_next_ ? 0 : 1, h.seq - rx_next_, w, 3);
-    fprintf(stderr, "oec: OE response seq %s: expected %u, got %u\n", h.seq > rx_next_ ? "gap" : "went back",
-            rx_next_, h.seq);
+    rx_gaps++, rx_lost += uint32_t(ahead);
+    g_log.event(tp::kLogError, kErrOeGap, rx_next_, 0, uint32_t(ahead), w, 3);
+    fprintf(stderr, "oec: OE response seq gap: expected %u, got %u (%u lost)\n", rx_next_, h.seq, uint32_t(ahead));
   } else if (rx_next_ && h.epoch != rx_epoch_ && !g_stop) {
     fprintf(stderr, "oec: exchange epoch %u -> %u (CLEAR): session restarted\n", rx_epoch_, h.epoch);
   }
@@ -519,7 +539,8 @@ std::string fmt_log(const tp::LogRecord& r) {
                : r.code == kErrBookCheck ? "book-check" : r.code == kErrUnmatched ? "unmatched-response"
                : r.code == kErrOeGap ? "oe-seq-gap" : r.code == kErrCancelRej ? "cancel-rejected"
                : r.code == kErrCleanup ? "cleanup-incomplete" : r.code == kErrNotMd ? "not-md"
-               : r.code == kErrSockDrop ? "socket-drop" : "";
+               : r.code == kErrSockDrop ? "socket-drop" : r.code == kErrOeDup ? "oe-duplicate-dropped"
+               : r.code == kErrOeRestart ? "oe-seq-restart" : "";
         else if (r.kind == tp::kLogStats) name = r.code == kStatFlow ? "flow" : r.code == kStatMd ? "md" : "";
       }
       uint32_t w[8];
