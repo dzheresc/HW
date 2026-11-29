@@ -21,13 +21,15 @@ other VERSION; never `kill -9` it mid-test: the FPGA could still write to freed 
 The read window defaults to 16: each 128 B read can return as two completions, and the endpoint's completion buffer is
 believed to hold about 36 headers (PG054, not confirmed). Raise it only with that checked.
 
-## Build (Vivado 2024.2) and load
-`ip/*.xci` are still the 2017.4 copies from k7_cap, and this folder has no `upgrade_ip.tcl` yet. Upgrade them to 2024.2
-first: k7_cap's `upgrade_ip.tcl` works with its IP list cut to `pcie_x4 jtag_axi_m`. The results below came from a 2017.4 build on oldgamer.
-
-    vivado -mode batch -source build.tcl
+## Build (Vivado 2024.2, agentic VM) and load
+    ./timed_build.sh k7_host_ram 2024.2 <numa node> upgrade_ip build   # from HW/; upgrade_ip once per checkout
+`upgrade_ip.tcl` (from k7_cap's) upgrades the 2017.4 `.xci` files: pcie_7x 3.3 (rev 7 -> 23), jtag_axi 1.2 (rev 5 -> 21).
+The 2026-11-25 results below came from a 2017.4 build on oldgamer; the 2024.2 rebuild result follows them.
     g++ -O2 -std=c++17 -o hrtool host/hrtool.cpp
 Loading replaces the running image (volatile). `sudo ~/ku5p_pcie/bin/fpgaflash -b k7 reboot` returns to the flash image.
 
 Results (2026-11-25): sim/run.sh 41 of 41 pass; 6.40 B/cycle each way in the core simulation (1.6 GB/s at 250 MHz before
 link overhead). Build: WNS +0.218 ns, WHS +0.036 ns, 5.2k LUTs, 9 BRAM. No hardware result yet.
+
+Vivado 2024.2 rebuild (2026-11-29, agentic VM, NUMA node 1): build.tcl 7 min 13 s (IP upgrade 23 s), WNS +0.284 ns,
+WHS +0.036 ns, 4973 LUTs, 9 BRAM tiles, 0 critical warnings. Not loaded on hardware.

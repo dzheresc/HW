@@ -1,5 +1,5 @@
 # Non-project build: vivado -mode batch -source build.tcl
-# Vivado 2017.4. ip/ is copied from k7_cap.
+# Vivado 2024.2 (run upgrade_ip.tcl once first if the .xci are still 2017.4). ip/ is copied from k7_cap.
 set d [file normalize [file dirname [info script]]]
 cd $d
 file mkdir build
