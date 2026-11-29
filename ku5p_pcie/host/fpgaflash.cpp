@@ -14,10 +14,13 @@
 //   fpgaflash ... bootsts                         (MultiBoot: BOOTSTS of the last configuration)
 //   fpgaflash list                                (supported boards present)
 //
-// KU5P MultiBoot layout (README, MultiBoot): golden slot 0x000000-0x7FFFFF, update slot
-// 0x800000-0xFFFFFF. `-s golden|update` names a slot for read/verify/erase/write instead of an
-// OFFSET. On the KU5P, any erase/write that touches the golden slot (address 0 included, also
-// for a plain single-image layout) is refused unless --golden is given: the card has no JTAG.
+// KU5P MultiBoot layout (ku5p_10g README, MultiBoot): golden slot 0x000000-0x67FFFF, update slot
+// 0x680000-0xFFFFFF (kUpdate below; must equal ku5p_10g/rtl/mb_layout.vh, which ku5p_10g's build
+// checks; at run time it is compared with the design's MBADDR register). `-s golden|update` names a
+// slot for read/verify/erase/write instead of an OFFSET. On the KU5P, any erase/write that touches the
+// golden slot (address 0 included, also for a plain single-image layout) is refused unless --golden
+// is given: the card has no JTAG. `reboot -s update` first reads the slot back and refuses unless it
+// starts with a configuration image (sync word, KU5P IDCODE).
 // Before a KU5P write the image is checked: a .bin (not .bit), a sync word, the xcku5p IDCODE,
 // that it fits its slot, and for the update slot that it does not jump on (no IPROG).
 // --dry-run: for write/erase, print the ranges and checks and exit without touching a device.
@@ -373,7 +376,9 @@ void eraseRange(Flash& f, uint32_t off, uint32_t len) {
 }
 
 // ---------------- KU5P MultiBoot layout and image checks ----------------
-constexpr uint32_t kKuFlash = 16u << 20, kGolden = 0x000000, kUpdate = 0x800000, kSlot = 0x800000;
+constexpr uint32_t kUpdate = 0x680000;   // the boundary: one line to change (with mb_layout.vh)
+constexpr uint32_t kKuFlash = 16u << 20, kGolden = 0x000000;
+constexpr uint32_t kGoldenSlot = kUpdate - kGolden, kUpdateSlot = kKuFlash - kUpdate;
 constexpr uint32_t kKuIdcode = 0x04A62093;   // xcku5p (from the bitstream IDCODE packet)
 
 struct ImageInfo {
@@ -424,14 +429,20 @@ std::vector<std::string> checkImage(const std::vector<uint8_t>& d, uint32_t off,
   }
   uint32_t end = off + uint32_t(d.size());
   if (uint64_t(off) + d.size() > kKuFlash) e.push_back("image runs past the end of the 16 MB flash");
-  if (slot == 'g' && end > kGolden + kSlot) e.push_back("image does not fit the golden slot (8 MB)");
-  if (slot == 'u' && end > kUpdate + kSlot) e.push_back("image does not fit the update slot (8 MB)");
+  if (slot == 'g' && end > kGolden + kGoldenSlot) {
+    std::snprintf(m, sizeof m, "image does not fit the golden slot (%u bytes)", kGoldenSlot);
+    e.push_back(m);
+  }
+  if (slot == 'u' && end > kUpdate + kUpdateSlot) {
+    std::snprintf(m, sizeof m, "image does not fit the update slot (%u bytes)", kUpdateSlot);
+    e.push_back(m);
+  }
   if (off >= kUpdate && r.iprog) {
     std::snprintf(m, sizeof m, "update-slot image jumps on (IPROG, WBSTAR %08x): it must not", r.wbstar);
     e.push_back(m);
   }
   // golden slot: golden-first (no jump), or an auto-jump header that targets the update slot
-  if (off < kGolden + kSlot && r.iprog && r.wbstar != kUpdate) {
+  if (off < kUpdate && r.iprog && r.wbstar != kUpdate) {
     std::snprintf(m, sizeof m, "golden image jumps to %08x, not the update slot %08x", r.wbstar, kUpdate);
     e.push_back(m);
   }
@@ -441,7 +452,7 @@ std::vector<std::string> checkImage(const std::vector<uint8_t>& d, uint32_t off,
 void printPlan(const char* what, uint32_t off, uint32_t len, uint32_t es) {
   uint32_t a0 = off / es * es, a1 = (off + len + es - 1) / es * es;
   std::printf("%s 0x%06x..0x%06x (%u bytes), erases sectors 0x%06x..0x%06x%s\n", what, off, off + len - 1, len, a0,
-              a1 - 1, a0 < kGolden + kSlot ? "  [golden slot]" : "  [update slot]");
+              a1 - 1, a0 < kUpdate ? "  [golden slot]" : "  [update slot]");
 }
 
 const char* partName(const uint8_t* id) {
@@ -508,11 +519,14 @@ int run(int argc, char** argv) {
   auto kuRange = [&](bool isWrite, size_t fileLen, uint32_t& off, uint32_t& len) {
     if (slot) off = slot == 'g' ? kGolden : kUpdate;
     if (isWrite) len = uint32_t(fileLen);
-    else if (slot) len = kSlot;
+    else if (slot) len = slot == 'g' ? kGoldenSlot : kUpdateSlot;
     if (len == 0) die("empty range");
-    if (off < kGolden + kSlot && !golden)
-      die("range 0x" + [&] { char b[16]; std::snprintf(b, sizeof b, "%06x", off); return std::string(b); }() +
-          " touches the golden slot (0x000000-0x7FFFFF): add --golden if you mean it (no JTAG on this card)");
+    if (off < kUpdate && !golden) {
+      char b[160];
+      std::snprintf(b, sizeof b, "range 0x%06x touches the golden slot (0x000000-0x%06x): add --golden if you mean it"
+                    " (no JTAG on this card)", off, kUpdate - 1);
+      die(b);
+    }
   };
   bool ku = boardName == "ku5p";
   if (dry) {  // offline: plan only, no device access (assumes the KU5P layout and 64 KB sectors)
@@ -537,7 +551,7 @@ int run(int argc, char** argv) {
                     r.idcode, r.iprog ? "yes" : "no", r.wbstar);
       else
         std::printf("image: %zu bytes, no sync word\n", data.size());
-      if (r.iprog && r.wbstar == kUpdate && off < kGolden + kSlot)
+      if (r.iprog && r.wbstar == kUpdate && off < kUpdate)
         std::printf("note: auto-jump golden (IPROG to the update slot at power-on)\n");
       for (auto& x : e) std::printf("CHECK FAIL: %s\n", x.c_str());
       printPlan("would write", off, uint32_t(data.size()), 64 * 1024);
@@ -575,6 +589,28 @@ int run(int argc, char** argv) {
     if (slot) {
       if (!(feat & 4)) die("this design has no MultiBoot reboot targets (FEAT[2])");
       magic = slot == 'u' ? 0x55504454 : 0x474F4C44;  // "UPDT" / "GOLD"
+    }
+    if (slot == 'u') {
+      uint32_t mba = bar.rd(0x038);
+      if (mba != kUpdate) {
+        char b[128];
+        std::snprintf(b, sizeof b, "design's update slot (MBADDR %08x) != fpgaflash's (%08x): not rebooting", mba, kUpdate);
+        die(b);
+      }
+      // the slot must hold a configuration image: read its start back over SPI
+      Spi spi(bar, dev.board->magic);
+      bar.wr(R_CSREL, 1);
+      Flash fl(spi);
+      std::vector<uint8_t> head(64 * 1024);
+      fl.read(kUpdate, head.data(), head.size());
+      ImageInfo r = scanImage(head);
+      if (!r.sync || r.idcode != kKuIdcode) {
+        char b[160];
+        std::snprintf(b, sizeof b, "update slot at 0x%06x has %s: not rebooting into it", kUpdate,
+                      !r.sync ? "no sync word in its first 64 KB" : "a non-KU5P IDCODE");
+        die(b);
+      }
+      std::printf("update slot: sync at 0x%06x, IDCODE %08x\n", kUpdate + r.syncAt, r.idcode);
     }
     std::printf("rebooting %s (%s) from flash%s...\n", dev.bdf.c_str(), dev.board->name,
                 slot == 'u' ? " (update slot)" : slot == 'g' ? " (golden)" : "");
@@ -651,7 +687,7 @@ int run(int argc, char** argv) {
     if (i >= argc) die("read FILE [OFFSET [LEN]]");
     std::string path = argv[i++];
     uint32_t off = slot ? (slot == 'g' ? kGolden : kUpdate) : i < argc ? num(argv[i++]) : 0;
-    uint32_t len = slot ? kSlot : i < argc ? num(argv[i++]) : f.size() - off;
+    uint32_t len = slot ? (slot == 'g' ? kGoldenSlot : kUpdateSlot) : i < argc ? num(argv[i++]) : f.size() - off;
     std::vector<uint8_t> buf(len);
     auto t0 = std::chrono::steady_clock::now();
     for (size_t p = 0; p < len; p += 256 * 1024) {

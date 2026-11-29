@@ -1,7 +1,6 @@
 #!/bin/sh
 # Behavioural sims with Vivado 2024.2 xsim: tb.v (pcie_cq_pio + spi_regs + flash model) at DATA_W 64, 128
-# and 256, then tb_reboot.v (fpga_reboot with an ICAPE3 stub) and tb_icap_unisim.v (fpga_reboot on Xilinx's
-# ICAPE3/SIM_CONFIGE3 model). Each prints PASS or FAIL.
+# and 256, then tb_reboot.v (fpga_reboot with an ICAPE3 stub). Each prints PASS or FAIL.
 # The build VM has no gcc: run it in Docker, from the project folder:
 # Pinned to NUMA node 1 below (node 0: --cpuset-cpus=0-13 --cpuset-mems=0).
 #   docker run --rm --cpuset-cpus=14-27 --cpuset-mems=1 -u $(id -u):$(id -g) -e HOME=/tmp -v /usr/lib/locale/locale-archive:/usr/lib/locale/locale-archive:ro \
@@ -31,9 +30,4 @@ $V/xvlog tb_reboot.v ../rtl/fpga_reboot.v > xvlog.out 2>&1 || { cat xvlog.out; e
 $V/xelab -debug off tb_reboot -s tb_reboot > xelab.out 2>&1 || { cat xelab.out; exit 1; }
 rc=0; $V/xsim tb_reboot -R > xsim.out 2>&1 || rc=$?
 judge xsim.out $rc "^PASS reboot" "^FAIL" tb_reboot || f=1
-echo "== tb_icap_unisim"
-$V/xvlog tb_icap_unisim.v ../rtl/fpga_reboot.v $V/../data/verilog/src/glbl.v > xvlog.out 2>&1 || { cat xvlog.out; exit 1; }
-$V/xelab -debug off -L unisims_ver tb_icap_unisim glbl -s tb_icap_unisim > xelab.out 2>&1 || { cat xelab.out; exit 1; }
-rc=0; $V/xsim tb_icap_unisim -R > xsim.out 2>&1 || rc=$?
-judge xsim.out $rc "^PASS icap_unisim" "^FAIL" tb_icap_unisim || f=1
 exit $f

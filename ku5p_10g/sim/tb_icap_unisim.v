@@ -1,9 +1,10 @@
 // fpga_reboot against Xilinx's own ICAPE3 simulation model (unisims_ver: ICAPE3 + SIM_CONFIGE3),
 // which models the configuration registers: checks that the start-up register read protocol works
 // on the real model (read IDCODE: must return the model's DEVICE_ID), shows what BOOTSTS reads as,
-// and that a "UPDT" reboot writes WBSTAR = 0x800000 into the model's WBSTAR register before IPROG.
+// and that a "UPDT" reboot writes WBSTAR = MB_UPDATE_ADDR into the model's WBSTAR register before IPROG.
 // Needs -L unisims_ver and glbl.
 `timescale 1ps/1ps
+`include "mb_layout.vh"
 module tb_icap_unisim;
   reg clk = 0, iclk = 0, go = 0;
   always #2000 clk = ~clk;      // 250 MHz
@@ -11,7 +12,7 @@ module tb_icap_unisim;
   wire [31:0] id_v, id_i, bs_v, bs_i;
   fpga_reboot #(.FAMILY("USP"), .RD_REG(5'h0C)) d_id (
     .clk(clk), .go(1'b0), .sel(2'd0), .icap_clk(iclk), .busy(), .bootsts(id_v), .bootsts_info(id_i));
-  fpga_reboot #(.FAMILY("USP"), .WBSTAR_UPDATE(32'h0080_0000)) d_bs (
+  fpga_reboot #(.FAMILY("USP"), .WBSTAR_UPDATE(`MB_UPDATE_ADDR)) d_bs (
     .clk(clk), .go(go), .sel(2'd1), .icap_clk(iclk), .busy(), .bootsts(bs_v), .bootsts_info(bs_i));
 
   // the model's WBSTAR register, as written by d_bs's IPROG sequence
@@ -30,7 +31,7 @@ module tb_icap_unisim;
     @(posedge clk) go <= 1; @(posedge clk) go <= 0;
     #5000000;
     $display("model WBSTAR after UPDT reboot: %08x", wb_seen);
-    if (wb_seen !== 32'h0080_0000) begin $display("FAIL: WBSTAR %08x, want 00800000", wb_seen); err = err + 1; end
+    if (wb_seen !== `MB_UPDATE_ADDR) begin $display("FAIL: WBSTAR %08x, want %08x", wb_seen, `MB_UPDATE_ADDR); err = err + 1; end
     if (!err) $display("PASS icap_unisim: register read on the Xilinx model, WBSTAR written");
     $finish;
   end

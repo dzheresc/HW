@@ -1,14 +1,36 @@
 # ku5p_10g non-project build (run gen_ip.tcl once first):
-#   vivado -mode batch -source build.tcl [-tclargs [dual] [noleds]]
+#   vivado -mode batch -source build.tcl [-tclargs [dual] [noleds] [mb=golden|update]]
 #   dual:   also drive the second flash of a dual QSPI pair (SPI_BUSWIDTH 8; not on this board)
 #   noleds: leave the six user LEDs undriven
+#   mb=...: MultiBoot image (README, MultiBoot; layout in rtl/mb_layout.vh), output in build_<mb>/:
+#           golden  slot 0 image, golden-first (no NEXT_CONFIG jump), VERSION 0x000A0004
+#           update  update-slot test image (same RTL), VERSION 0x000A0005, with the TIMER_CFG watchdog
+#           Both set CONFIGFALLBACK ENABLE. Gates (the build fails): the golden must end below the
+#           boundary, the update must fit 16 MB minus the boundary, and fpgaflash's kUpdate must equal
+#           MB_UPDATE_ADDR.
 # Outputs: build/top.bit, build/top.ltx, and the flash image(s) build/top*.bin
 # (write_cfgmem; with dual, build/top_primary.bin and build/top_secondary.bin).
 set d [file normalize [file dirname [info script]]]
 cd $d
-file mkdir build
 set dual [expr {[lsearch $argv dual] >= 0}]
 set leds [expr {[lsearch $argv noleds] < 0}]
+set mb ""
+foreach a $argv { if {[regexp {^mb=(golden|update)$} $a -> m]} { set mb $m } elseif {[string match mb=* $a]} { error "bad $a" } }
+set b [expr {$mb eq "" ? "build" : "build_$mb"}]
+file mkdir $b
+# MultiBoot layout: rtl/mb_layout.vh is the source; fpgaflash must agree (checked before the long build)
+set fh [open $d/rtl/mb_layout.vh]; set lay [read $fh]; close $fh
+if {![regexp {MB_UPDATE_ADDR\s+32'h([0-9A-Fa-f_]+)} $lay -> ua]} { error "MB_UPDATE_ADDR not found in mb_layout.vh" }
+set mb_update [expr {"0x[string map {_ {}} $ua]"}]
+set ff $d/../ku5p_pcie/host/fpgaflash.cpp
+if {$mb ne ""} {
+  if {![file exists $ff]} { error "MB GATE: $ff not found (needed to check the layout)" }
+  set fh [open $ff]; set src [read $fh]; close $fh
+  if {![regexp {kUpdate = (0x[0-9A-Fa-f]+)} $src -> fu] || $fu != $mb_update} {
+    error "MB GATE: fpgaflash kUpdate ([expr {[info exists fu] ? $fu : {?}}]) != mb_layout.vh MB_UPDATE_ADDR ($mb_update)"
+  }
+  puts "MB layout: update slot at [format 0x%06x $mb_update] (fpgaflash agrees)"
+}
 create_project -in_memory -part xcku5p-ffvb676-1-e
 read_ip [list $d/ip/pcie_ku/pcie_ku.xci $d/ip/jtag_axi_m/jtag_axi_m.xci $d/ip/gty10g_full/gty10g_full.xci $d/ip/gty10g_ch/gty10g_ch.xci]
 set part [get_property PART [lindex [get_ips pcie_ku] 0]]
@@ -21,7 +43,8 @@ if {$dual} { read_xdc $d/dual_qspi.xdc }
 set defs {}
 if {$dual} { lappend defs DUAL_QSPI }
 if {$leds} { lappend defs BOARD_LEDS }
-set sargs [list -top top -generic LANES=8 -generic DATA_W=256]
+if {$mb eq "update"} { lappend defs MB_UPDATE }
+set sargs [list -top top -generic LANES=8 -generic DATA_W=256 -include_dirs $d/rtl]
 foreach v $defs { lappend sargs -verilog_define $v }
 synth_design {*}$sargs
 source $d/clock_groups.tcl
@@ -29,11 +52,11 @@ opt_design
 place_design
 phys_opt_design
 route_design
-report_timing_summary -file build/timing.rpt
-report_utilization -file build/util.rpt
-report_clocks -file build/clocks.rpt
-report_drc -file build/drc.rpt
-set fp [open build/pins.txt w]
+report_timing_summary -file $b/timing.rpt
+report_utilization -file $b/util.rpt
+report_clocks -file $b/clocks.rpt
+report_drc -file $b/drc.rpt
+set fp [open $b/pins.txt w]
 foreach p [lsort [get_ports]] { puts $fp "$p [get_property PACKAGE_PIN $p]" }
 close $fp
 if {$dual} {
@@ -41,13 +64,32 @@ if {$dual} {
 } else {
   set_property BITSTREAM.CONFIG.SPI_BUSWIDTH 4 [current_design]
 }
-write_bitstream -force build/top.bit
-write_debug_probes -force build/top.ltx
+if {$mb ne ""} {
+  set_property BITSTREAM.CONFIG.CONFIGFALLBACK ENABLE [current_design]
+  if {$mb eq "update"} {
+    # Watchdog for the update load (TIMER register, armed from this image's own header; README, MultiBoot:
+    # about 2x the measured load time; the count units are still to be confirmed in UG570)
+    set_property BITSTREAM.CONFIG.TIMER_CFG 0x00030000 [current_design]
+  }
+}
+write_bitstream -force $b/top.bit
+write_debug_probes -force $b/top.ltx
 # Flash image(s) for fpgaflash (board flash: MT25QU128, 16 MB).
 if {$dual} {
-  write_cfgmem -force -format bin -size 32 -interface SPIx8 -loadbit "up 0x0 build/top.bit" build/top.bin
+  write_cfgmem -force -format bin -size 32 -interface SPIx8 -loadbit "up 0x0 $b/top.bit" $b/top.bin
 } else {
-  write_cfgmem -force -format bin -size 16 -interface SPIx4 -loadbit "up 0x0 build/top.bit" build/top.bin
+  write_cfgmem -force -format bin -size 16 -interface SPIx4 -loadbit "up 0x0 $b/top.bit" $b/top.bin
+}
+# MultiBoot size gates (bytes of the single-slot .bin)
+if {$mb ne ""} {
+  set sz [file size $b/top.bin]
+  if {$mb eq "golden" && $sz >= $mb_update} {
+    error "MB GATE: golden is $sz bytes, ends at [format 0x%06x $sz] >= boundary [format 0x%06x $mb_update]"
+  }
+  if {$mb eq "update" && $sz > 16*1024*1024 - $mb_update} {
+    error "MB GATE: update is $sz bytes > slot [expr {16*1024*1024 - $mb_update}] bytes"
+  }
+  puts "MB GATE OK: $mb $sz bytes ([format 0x%06x $sz]), boundary [format 0x%06x $mb_update]"
 }
 set wns [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]
-puts "BUILD DONE  part $part  dual $dual  WNS $wns"
+puts "BUILD DONE  part $part  dual $dual  mb $mb  WNS $wns"

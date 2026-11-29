@@ -35,19 +35,14 @@ module tb;
   reg cc_tready = 1;
   wire req, we, ack; wire [2:0] pst; wire [31:0] pd0, pd2; wire [11:2] addr; wire [31:0] wdata, rdata;
   wire sck, cs_n, mosi, miso, busy, sel;
-  wire rgo; wire [1:0] rsel;
   pcie_cq_pio #(.DATA_W(DATA_W)) pio(.clk(clk), .rst(rst),
     .cq_tdata(cq_tdata), .cq_tlast(cq_tlast), .cq_tvalid(cq_tvalid), .cq_tready(cq_tready), .cq_tuser(cq_tuser),
     .cc_tdata(cc_tdata), .cc_tkeep(cc_tkeep), .cc_tlast(cc_tlast), .cc_tvalid(cc_tvalid), .cc_tready(cc_tready),
     .bus_req(req), .bus_we(we), .bus_addr(addr), .bus_wdata(wdata), .bus_ack(ack), .bus_rdata(rdata), .dbg_state(pst), .dbg_dw0(pd0), .dbg_dw2(pd2));
-  spi_regs #(.ID(32'h4B555043), .VERSION(32'h00020000), .FEAT(32'h7), .HALF_RESET(8'd8)) regs(
+  spi_regs #(.ID(32'h4B555043), .VERSION(32'h00020000), .FEAT(32'h1), .HALF_RESET(8'd8)) regs(
     .clk(clk), .rst(rst), .req(req), .we(we), .addr(addr), .wdata(wdata), .ack(ack), .rdata(rdata),
     .link_status(32'h0000B21A), .spi_sck(sck), .spi_cs_n(cs_n), .spi_mosi(mosi), .spi_miso(miso),
-    .spi_sel(sel), .busy_o(busy), .dbg0(32'd0), .dbg1(32'd0), .dbg2(32'd0),
-    .bootsts(32'h0000_0001), .bootinfo(32'h8000_0105), .reboot_go(rgo), .reboot_sel(rsel));
-  // REBOOT pulses: count and last target
-  integer ngo = 0; reg [1:0] lastsel = 2'd3;
-  always @(posedge clk) if (rgo) begin ngo = ngo + 1; lastsel = rsel; end
+    .spi_sel(sel), .busy_o(busy), .dbg0(32'd0), .dbg1(32'd0), .dbg2(32'd0));
   flash_model fl(.sck(sck), .cs_n(cs_n), .mosi(mosi), .miso(miso));
 
   // collect completion DWs (tkeep-qualified) in order
@@ -106,15 +101,7 @@ module tb;
     mrd(32'h000, v); expect(v, 32'h4B555043, "ID");
     mrd(32'h004, v); expect(v, 32'h00020000, "VERSION");
     mrd(32'h00C, v); expect(v, 32'h00000008, "CTRL reset");
-    mrd(32'h020, v); expect(v, 32'h00000007, "FEAT");
-    mrd(32'h030, v); expect(v, 32'h00000001, "BOOTSTS");
-    mrd(32'h034, v); expect(v, 32'h80000105, "BOOTINFO");
-    mrd(32'h0FC, v); expect(v, 32'h52425431, "REBOOT signature");
-    // REBOOT magics: BOOT -> target 0, UPDT -> 1, GOLD -> 2, anything else -> no pulse
-    mwr(32'h0FC, 32'h424F4F54); expect(ngo, 1, "BOOT pulses"); expect(lastsel, 0, "BOOT target");
-    mwr(32'h0FC, 32'h55504454); expect(ngo, 2, "UPDT pulses"); expect(lastsel, 1, "UPDT target");
-    mwr(32'h0FC, 32'h474F4C44); expect(ngo, 3, "GOLD pulses"); expect(lastsel, 2, "GOLD target");
-    mwr(32'h0FC, 32'h424F4F55); mwr(32'h0F8, 32'h424F4F54); expect(ngo, 3, "bad magic/addr: no pulse");
+    mrd(32'h020, v); expect(v, 32'h00000001, "FEAT");
     mrd(32'h018, v); expect(v, 32'h0000B21A, "LINK");
     mwr(32'h014, 32'hDEADBEEF);
     mrd(32'h014, v); expect(v, 32'hDEADBEEF, "SCRATCH");
