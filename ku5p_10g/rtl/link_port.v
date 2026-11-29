@@ -16,10 +16,25 @@ module link_port #(
     // counters, snapshot (tx_clk); st_tgl flips with each snapshot, which then holds 0.4 ms
     output reg  [255:0] st = 256'd0,      // {tx, udp, icmp, arp, rx_ovf, rx_badframe, rx_badfcs, rx_good}
     output reg          st_tgl = 1'b0,
-    output reg          act = 1'b0        // flips about every 54 ms while frames move (LED)
+    output reg          act = 1'b0,       // flips about every 54 ms while frames move (LED)
+    // aux TX frames (e.g. lat_gen), sent between reply frames, never inside one; tie a_tvalid 0 if unused
+    input  wire [63:0] a_tdata,
+    input  wire [7:0]  a_tkeep,
+    input  wire        a_tvalid,
+    output wire        a_tready,
+    input  wire        a_tlast,
+    // MAC RX stream tap (tx_clk domain): r_beat = one accepted beat
+    output wire [63:0] r_tdata,
+    output wire [7:0]  r_tkeep,
+    output wire        r_beat,
+    output wire        r_tlast,
+    output wire        r_tuser
 );
     wire [63:0] rxd, txd;  wire [7:0] rxk, txk;
     wire rxv, rxr, rxl, rxu, txv, txr, txl, txu;
+    wire [63:0] etd;  wire [7:0] etk;  wire etv, etr, etl, etu;   // echo_core output
+    assign r_tdata = rxd;  assign r_tkeep = rxk;  assign r_beat = rxv & rxr;
+    assign r_tlast = rxl;  assign r_tuser = rxu;
     wire e_good, e_fcs, e_bad, e_ovf, e_tx, e_arp, e_icmp, e_udp;
 
     eth_mac_10g_fifo #(
@@ -45,9 +60,30 @@ module link_port #(
     echo_core u_echo (
         .clk(tx_clk), .rst(tx_rst), .local_mac(local_mac), .local_ip(local_ip),
         .s_tdata(rxd), .s_tkeep(rxk), .s_tvalid(rxv), .s_tready(rxr), .s_tlast(rxl), .s_tuser(rxu),
-        .m_tdata(txd), .m_tkeep(txk), .m_tvalid(txv), .m_tready(txr), .m_tlast(txl), .m_tuser(txu),
+        .m_tdata(etd), .m_tkeep(etk), .m_tvalid(etv), .m_tready(etr), .m_tlast(etl), .m_tuser(etu),
         .ev_arp(e_arp), .ev_icmp(e_icmp), .ev_udp(e_udp)
     );
+
+    // ---- TX mux: echo_core replies and aux frames, switched only between frames ----
+    reg  a_act = 1'b0, e_mid = 1'b0;
+    wire a_start = a_tvalid & ~a_act & ~e_mid;
+    wire sel_a   = a_act | a_start;
+    assign txd = sel_a ? a_tdata : etd;
+    assign txk = sel_a ? a_tkeep : etk;
+    assign txv = sel_a ? a_tvalid : etv;
+    assign txl = sel_a ? a_tlast : etl;
+    assign txu = sel_a ? 1'b0 : etu;
+    assign etr = ~sel_a & txr;
+    assign a_tready = sel_a & txr;
+    always @(posedge tx_clk) begin
+        if (tx_rst) begin
+            a_act <= 1'b0;  e_mid <= 1'b0;
+        end else begin
+            if (~sel_a & etv & txr) e_mid <= ~etl;
+            if (a_start) a_act <= 1'b1;
+            if (sel_a & a_tvalid & txr & a_tlast) a_act <= 1'b0;
+        end
+    end
 
     reg [255:0] c = 256'd0;
     reg [SNAP_BITS-1:0] snap_cnt = 0;

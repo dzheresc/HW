@@ -20,7 +20,9 @@ module tb_link;
         .local_mac(DMAC), .local_ip(DIP),
         .tx_clk(clk), .tx_rst(rst), .rx_clk(tclk), .rx_rst(rst),
         .xgmii_txd(d2h_d), .xgmii_txc(d2h_c), .xgmii_rxd(h2d_dx), .xgmii_rxc(h2d_c),
-        .st(st), .st_tgl(st_tgl), .act(act));
+        .st(st), .st_tgl(st_tgl), .act(act),
+        .a_tdata(64'd0), .a_tkeep(8'd0), .a_tvalid(1'b0), .a_tready(), .a_tlast(1'b0),
+        .r_tdata(), .r_tkeep(), .r_beat(), .r_tlast(), .r_tuser());
 
     reg [63:0] td = 0;  reg [7:0] tk = 0;  reg tv = 0, tl = 0;  wire tr;
     wire [63:0] rd;  wire [7:0] rk;  wire rv, rl, ru;
@@ -115,6 +117,11 @@ module tb_link;
             if (exp_q.size() == 0) begin errors++; $display("%t ERROR: unexpected frame, %0d bytes", $time, got.size()); end
             else begin
                 sent = exp_q.pop_front();
+                // ICMP checksum: 0x0000 and 0xFFFF are both ones'-complement zero (RFC 1624)
+                if (got.size() > 37 && got[13] == 8'h00 && got[23] == 8'd1 && sent.size() == got.size() &&
+                    got[36] == 8'hFF && got[37] == 8'hFF && sent[36] == 8'h00 && sent[37] == 8'h00) begin
+                    sent[36] = 8'hFF; sent[37] = 8'hFF;
+                end
                 if (sent != got) begin
                     errors++;
                     $display("%t ERROR: reply mismatch, len %0d expected %0d", $time, got.size(), sent.size());
