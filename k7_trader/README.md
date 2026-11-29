@@ -2,6 +2,201 @@
 
 Fair-value arbitrage market taker on the K7 card, event log over PCIe. Part of the trading sim; see `ku5p_exchange/doc/architecture.md` and `ku5p_exchange/doc/protocol.md`.
 
-Status: phase 2. `model/` holds the C++ reference model of the strategy (tr::Strategy, unit tests, randomized checker) and `trsim`, the trader as a UDP process; see `model/README.md`. No FPGA design yet.
+Status: phase 4, the RTL shell. The strategy core is still a stub (`rtl/tr_strat_stub.v`); the HLS
+`strategy` core replaces it with the same interface. Simulation PASS. Not loaded on hardware.
+
+Build 2026-11-29 of 5bc13b1 (Vivado 2024.2, agentic VM, node 1, 31 min): WNS +0.129 ns, WHS +0.036 ns,
+0 critical warnings, both bus-skew constraints met; 20.9k LUTs (10 %), 88 BRAM tiles (20 %). The first build missed by
+1.98 ns: the stub's one-cycle decision did not fit 6.2 ns, so the HLS core should give the rule
+about 3 pipeline stages.
+
+`model/` holds the C++ reference model of the strategy (tr::Strategy, unit tests, randomized
+checker) and `trsim`, the trader as a UDP process; see `model/README.md`. `hls/strategy/` is the
+HLS strategy core (bit-exact against the model); see its README.
 
 `include/trading_proto.h` is a byte-identical copy of the canonical `ku5p_exchange/include/trading_proto.h` (sha256 prefix `17bc4acf34d6d9b4`); change all three copies together.
+
+## Design
+
+Built on `k7_link`, VERSION 0x00110000 (ID "K7PC"): PCIe Gen2 x4 (10ee:7022), BAR0 flash
+programmer and REBOOT, JTAG-to-AXI, both 10GBASE-R cages, and the k7_link BAR0 map, all
+unchanged. Port B is the k7_link responder (10.10.0.1). Port A (10.20.0.1, KU5P lane 1) carries the trader
+and keeps k7_link's SFP A MAC, 02:4B:37:00:00:6E: the exchange's reset MD destination for
+lane 1 depends on it.
+
+```
+SFP A RX -> MAC (no frame FIFO) -> async FIFO (rx -> tx clock) -+-> tr_rx -> buffer -> core boundary -> strategy core
+                                                                +-> frame FIFO -> k7_link responder + ARP heartbeat --+
+SFP A TX <- MAC <- TX mux (orders first, whole frames) <- tr_tx <- kill gate <- orders <-----------------------------+
+```
+
+| file | |
+|---|---|
+| `rtl/trader_port.v` | SFP A: MAC, RX clock crossing, responder path, ARP heartbeat, TX mux, k7_link port counters |
+| `rtl/tr_shell.v` | everything around the core: boundary, kill gate, parameters, counters, BAR0 0xE00..0xFFC |
+| `rtl/tr_rx.v` | MD / OE-response front end: parse, validate, realign, split into messages, seq / epoch tracking |
+| `rtl/tr_tx.v` | OE back end: one `'O'` per datagram, Ethernet / IPv4 / UDP / header built at once |
+| `rtl/tr_log.v` | log: per-source FIFOs, arbiter, log seq, 4096-record async FIFO, PIO read side |
+| `rtl/tr_t2t.v` | tick-to-trade min / max / count / sum and 32-bin histogram |
+| `rtl/tr_strat_stub.v` | strategy core stub |
+| `rtl/tr_lfifo.v`, `rtl/tr_defs.vh` | small FIFO; log record builder and event codes |
+
+**Clock.** Everything protocol-side runs on the TX PCS clock: a BUFGCE-gated 161.13 MHz
+(32 of 33 edges, 156.25 M edges per second). Timing closes at 6.206 ns, so the HLS core targets
+6.2 ns. The protocol clock counts gated edges: `ns = cycles * 32 / 5`, truncated.
+
+**RX.** Accepted: UDP/IPv4 to our MAC and 10.20.0.1, IHL 5, IP total length = 20 + UDP length, not fragmented, to port 9100 with
+magic MD or to port 9200 with magic OE, version 2, count <= 40, UDP length field = 8 + 16 + 32 × count,
+the frame at least that long (Ethernet padding ignored), good FCS. Anything else to 9100/9200
+is dropped with one kind 0x30 record and counted; other frames only go to the responder. A
+datagram's messages are released to the core only after its FCS is checked. MD `seq`/`epoch`:
+an epoch change (or the first datagram) expects seq 1 and is logged as kind 0x20 code 0x0101. A
+`seq` other than the expected one is a gap (kind 0x30 code 0x0118). `SNAPSHOT` datagrams don't
+advance seq. The datagram's first message carries the gap / epoch flags; the core then treats
+all tops as unknown. OE responses: the header seq is the session's message count of its first
+message, and an epoch change (or the first response) expects 1. A datagram 1..1024 behind the
+expected seq is a duplicate or replay: dropped before the core sees it (0x30 code 0x0119), so a
+fill is never counted twice. Seq 1 while behind is a duplicate if its header ts48 equals that of
+the session's last seq-1 datagram. Otherwise it, or a datagram more than 1024 behind, means the exchange restarted on the same epoch value:
+logged (0x011F), the expected seq resyncs to it, and it is delivered. Ahead is a gap (0x011A),
+delivered.
+
+**TX.** Each order is one datagram: 10.20.0.1:9200 to the exchange MAC / IP (registers,
+default 02:4B:55:00:02:01 / 10.20.0.2) port 9000. IPv4 DF, TTL 64, header checksum set, UDP
+checksum 0. Header: magic OE, count 1, version 2, seq = datagram counter from 1, epoch 0,
+ts48 = ns when built. Frames are 90 bytes; an order waits at most for one responder frame in
+progress.
+
+**Tick-to-trade** is counted in cycles. It runs from the cycle the MD frame's first beat leaves
+the RX clock crossing to the cycle the order frame's first beat is handed to the TX MAC. MAC and
+PCS are not included (k7_echo measured those). In simulation, with the stub: 21 cycles (134 ns)
+for a 1-message `'Q'` datagram, 33 for a 4-message snapshot. Most of it is the hold until the FCS.
+
+## Strategy core interface
+
+All signals are on the core clock (TX PCS, gated 161.13 MHz), with valid/ready handshakes. An
+HLS core with `ap_ctrl_none` and `hls::stream`s fits this directly.
+
+| stream | width | content |
+|---|---|---|
+| in | 256 + 128 + 16 | `msg` (byte i = bits 8i+7..8i); `tag = {rx_ts_cycles[63:0], peer_ip[31:0], peer_port[15:0], dgram_id[15:0]}`; `flags`: [0] MD (else OE response), [1] first message of its datagram, [2] last, [3] seq gap before this datagram, [4] epoch change, [5] snapshot, [15:8] epoch. [3]/[4] are only set on the first message. |
+| orders out | 256 + 32 + 1 | `'O'` message (the core sets side, tif, symbol, user, token, price, qty); `aux` = `rx_ts_cycles[31:0]` of the `'Q'` that caused it; `auxv` = aux is meaningful (0 for an order fired by a parameter write) |
+| log out | 512 | log record without ts, component and log seq (the shell fills those in when it queues the record) |
+| eval | 1 + 4 | `ev_v` pulse per evaluation with `ev_code` = its decision code; the shell counts them for the stats record |
+| param writes in | 8 + 8 + 32 | `{id, sym, value}`, valid/ready, one per register write, from a FIFO 8 deep: id 1 fv, 2 edge, 3 clip, 4 max_pos, 5 enable (sym 0..3), 16 kill, 17 user, 18 rate, 19 ack_timeout_us (sym 0). The core keeps its own copy, starting from the reset values in the map below. |
+| params | levels | the shell's register copies of the same values (the stub reads these; the HLS core need not) |
+| time | 64 + 64 | `now_ns` = cycles × 32 / 5 and `now_ms` = floor(now_ns / 10^6) (an exact counter), levels; the core latches them per input |
+| status out | levels | `n_timeouts`, `n_late`, `n_unmatched` (u32 counters for the stats records); `pos_o[32s +: 32]` (s32) and `eb_o` / `es_o[64s +: 64]` (s64): position and realised edge per symbol, Σ (fv − px) × qty of buy fills / Σ (px − fv) × qty of sell fills. Read at 0xF80.. |
+
+The shell's kill switch is a hard gate after the core: with `KILL` = 1, orders are dropped,
+counted and logged (kind 0x30 code 0x011E). The core also sees `kill`, so it can log "suppressed:
+kill switch" itself.
+
+The stub implements the rule in `architecture.md` with `clip` and `max_pos`, keeps the position
+and realised edge from `'E'` responses, and treats tops as unknown after a gap or epoch change. It does not
+implement the rate limit, the one-outstanding-order limit or the ack timeout; the HLS core does,
+and follows the model there (e.g. a rate-limit decision carries the side, like fired and
+position limit). The stub
+handles one message at a time, with at least 5 cycles per message (3 of them pipeline for timing).
+
+## Logging
+
+Records follow `protocol.md` "Logging", with component 2 and port 0. Input message copies
+(0x04 MD in, 0x01 OE in) are taken when the core accepts the message. A datagram's header
+record (0x05 code 1) immediately precedes the record of its first message. Records of a kind
+disabled in LOG_CTRL are not generated and take no log seq (register writes always are). A shell
+record that finds its source queue full is counted in LOG_DROPS but takes no log seq, so it
+leaves no gap (the exception to "drops leave a gap"); a nonzero LOG_DROPS marks the drain as
+inexact. Order copies
+(0x02, `aux` = tick-to-trade cycles) are taken at the first TX beat, followed by the output
+header record (0x05 code 2).
+
+| kind | code | from | event | words |
+|---|---|---|---|---|
+| 0x10 | 1 fired, 2 edge not met, 3 position limit, 4 rate limit, 5 order outstanding, 6 kill switch, 7 disabled, 8 top unknown | core | evaluation of one symbol (every `'Q'`, every parameter write); logged only when it fires or the reason differs from the last one logged for that symbol | as architecture.md and the model: `peer_ip` = fv, `peer_port` = side << 8 \| symbol (fired, position limit, rate limit) or symbol, `aux` = qty, `msg` = the order (fired), 0 (top unknown) or the top used |
+| 0x20 | 0x0100 | shell | register write to 0xE00..0xFFC (always logged, whatever LOG_CTRL says; logged after it takes effect) | `peer_ip` = BAR0 offset, `aux` = value |
+| 0x20 | 0x0101 | shell | MD epoch change | `peer_ip` = old epoch, `aux` = new, `msg[0..15]` = header |
+| 0x20 | 3 | core | position change (OE `'E'`) | `peer_ip` = new position (s32), `peer_port` = symbol, `aux` = fill qty, `msg` = the `'E'` |
+| 0x30 | 0x0110 bad magic, 0x0111 bad version, 0x0112 bad length, 0x0113 count > 40 (as the exchange); 0x011B bad FCS, 0x011C IP fragment, 0x011D buffer full | shell | datagram to 9100 / 9200 dropped | `peer_ip` / `peer_port` = source, `aux` = UDP length field, `msg[0..15]` = header (as far as received) |
+| 0x30 | 0x0118 | shell | MD seq gap | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = messages lost |
+| 0x30 | 0x0119 | shell | OE response duplicate / replay (seq behind), dropped | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = expected |
+| 0x30 | 0x011A | shell | OE response seq gap (ahead), delivered | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = messages missing |
+| 0x30 | 0x011F | shell | OE response seq restart (more than 1024 behind), resynced and delivered | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = expected |
+| 0x30 | 0x0120 | shell | register write lost (write queue full) | `peer_ip` / `aux` = offset / value of a recent lost write (several losses in quick succession give one record), `msg` word 0 = a recent WR_LOST total (the register is exact) |
+| 0x30 | 0x011E | shell | order dropped by the kill gate | `aux` = `aux` of the order, `msg` = the order |
+| 0x40 | 1 | shell | stats every 100 ms (layout as trsim) | `peer_ip` = OE datagrams in, `peer_port` = RX drops, `aux` = order datagrams out; `msg` u32 0..7 = orders, fills, filled qty, rejects, MD gaps, epoch changes, timeouts (from the core), MD datagrams |
+| 0x40 | 2 | shell | right after code 1 | `peer_ip` = late responses, `aux` = unmatched (both from the core); `msg` u32 0..7 = evaluations per decision code 1..8 (all of them, logged or not) |
+
+## BAR0 registers (authoritative map, 0xE00..0xFFC)
+
+The rest of BAR0 is k7_link's map (0x000..0x0FC spi_regs, 0x400/0x800 buffers, port A 0x200,
+port B 0x240). Reads are answered by the shell's own registers, so a hung core never stalls a
+PIO read. Counters are snapshots taken every 26 µs; LOG_COUNT, LOG_DATA, LOG_SEQ and
+LOG_DROPS are live. RW registers read back the value the protocol side has **applied**, at most
+about 0.2 µs after it was applied, so a lost write never reads back as written. Values read back
+raw: the core clamps clip to 2^20 − 1 and max_pos to 2^31 − 1 in its own copy. Until a posted
+write has crossed the write queue and been applied, a read returns the previous value (about
+0.2 µs, more with a backlog): to verify a write, poll until it matches, or check WR_LOST.
+KILL engages at once and is never lost: KILL = 1 takes effect from the register's level within
+2 cycles, ahead of queued writes and even when the write queue is full. A release (KILL = 0)
+takes effect in order, only after every write queued before it has been applied, and its param
+beat reaches the core after theirs. If a KILL = 0 write is lost, the kill stays engaged. Every write in this range is logged as
+kind 0x20 code 0x0100, but only for RW / W registers: writes to RO or reserved offsets are
+ignored and not logged, nor are writes to the k7_link registers below 0xE00 (flash, REBOOT).
+LOG_DATA takes 32-bit reads only.
+
+| offset | name | access | |
+|---|---|---|---|
+| 0xE00 | LOG_COUNT | R | records queued (0..4096); reading it restarts a partial record at word 0 |
+| 0xE04 | LOG_DATA | R | next word of the head record; the record is popped when its 16th word is read; 0 if empty |
+| 0xE08 | LOG_DROPS | R | records dropped, cumulative since reset or LOG_CLEAR, live: FIFO full (their log seq is skipped), or a shell record that found its source queue full (no seq used) |
+| 0xE0C | LOG_CTRL | RW | [8:0] kind enables, reset 0x1FF: bit 0 = 0x01, 1 = 0x02, 2 = 0x03, 3 = 0x04, 4 = 0x05, 5 = 0x10, 6 = 0x20, 7 = 0x30, 8 = 0x40. Writing [31] = 1 (LOG_CLEAR, self-clearing) empties the FIFO and zeroes LOG_DROPS; log seq is not reset, and the LOG_CLEAR write record is the first record after the gap. |
+| 0xE10 | KILL | RW | [0] kill switch (reset 0) |
+| 0xE14 | USER | RW | [15:0] user id in orders (reset 100) |
+| 0xE18 | RATE | RW | max orders per fixed 1 ms window, for the core (reset 1; 0 blocks all) |
+| 0xE1C / 0xE20 | EX_MAC_LO / HI | RW | exchange MAC, low 32 bits / high 16 bits (reset 02:4B:55:00:02:01) |
+| 0xE24 | T2T_CTRL | W | [0] = 1 clears the tick-to-trade stats and histogram |
+| 0xE28 | MAGIC | R | 0x54524452 "TRDR" |
+| 0xE2C | STATUS | R | [0] SFP A link; [1] sticky: a register write was lost (see WR_LOST) |
+| 0xE30 | T2T_SUM_HI | R | high word of the 64-bit sum |
+| 0xE34 | LOG_SEQ | R | last log seq assigned (live, not a snapshot) |
+| 0xE38 | EX_IP | RW | exchange IPv4 (reset 0x0A140002) |
+| 0xE3C | ACK_TIMEOUT | RW | `ack_timeout_us` for the core (reset 1000): an outstanding order without a final response is cleared, logged 0x30 and its symbol disabled |
+| 0xE40 + 0x20 s | FV | RW | symbol s = 0..3: fair value (ticks) |
+| +0x04 | EDGE | RW | ticks |
+| +0x08 | CLIP | RW | max qty per order; 0 = symbol disabled |
+| +0x0C | MAX_POS | RW | position limit |
+| +0x10 | ENABLE | RW | [0] (reset 0) |
+| 0xEC0 | MD_DGRAMS | R | MD datagrams accepted |
+| 0xEC4 | MD_MSGS | R | |
+| 0xEC8 | OE_DGRAMS | R | OE response datagrams accepted |
+| 0xECC | OE_MSGS | R | |
+| 0xED0 | ORDERS | R | order datagrams sent |
+| 0xED4 | KILL_DROPS | R | orders dropped by the kill gate |
+| 0xED8 | RX_DROPS | R | datagrams to 9100/9200 dropped |
+| 0xEDC | SEQ_GAPS | R | |
+| 0xEE0 | EPOCH_CHANGES | R | |
+| 0xEE4 | FILLS | R | OE `'E'` received |
+| 0xEE8 | REJECTS | R | OE `'J'` received |
+| 0xEEC | FILLED_QTY | R | |
+| 0xFD0 | WR_LOST | R | register writes lost because the write queue (64 deep) was full; each loss also logs 0x30 code 0x0120 |
+| 0xEF0 / 0xEF4 / 0xEF8 / 0xEFC | T2T_MIN / MAX / COUNT / SUM_LO | R | cycles (min 0xFFFFFFFF while COUNT = 0) |
+| 0xF00 + 4 b | T2T_HIST | R | b = 0..31: orders with tick-to-trade in 4b..4b+3 cycles (31: >= 124) |
+| 0xF80 + 4 s | POS | R | symbol s: position (s32), from the core |
+| 0xF90 + 8 s | EDGE_BUY | R | lo, hi: realised edge of buys (s64) |
+| 0xFB0 + 8 s | EDGE_SELL | R | lo, hi: realised edge of sells (s64) |
+
+## Simulate, build
+
+    numactl --cpunodebind=1 --membind=1 sh sim/run_sim.sh          # PASS
+    ./timed_build.sh k7_trader 2024.2 1 upgrade_ip build           # from the HW root: build/top.bit, top.bin
+
+`sim/tb_trader.sv` runs trader_port + tr_shell against a peer MAC. It covers an ARP reply; `'Q'`
+-> order with every byte and the IP checksum checked; position from a fill; buy and sell;
+no-edge; an OE duplicate dropped; gap -> unknown top (a parameter write must not fire); snapshot refresh; bad FCS, bad
+version, bad length and fragment drops; epoch change; kill; the position limit; all counters,
+the tick-to-trade stats and histogram; and the log (seq without gaps, each header before its
+first message, all kinds present, PCIe writes logged, a stats record).
+
+Load (phase 5, volatile over JTAG; tell R3 first): as k7_link, `program.tcl` with
+`build/top.bit`.
