@@ -65,6 +65,9 @@ struct Target {
   std::string (*describe)(const tp::LogRecord&) = nullptr;
   // RW/WO registers in 0xE00..0xFFC (the BAR0 map); used by the fake BAR to log register writes.
   bool (*writable)(uint32_t off) = nullptr;
+  // Fake BAR only: the design's side effects of a register write (read-back of the applied value,
+  // refused writes, self-clearing bits...). `regs` is the fake register file, `old` the value before.
+  void (*fake_effects)(volatile uint32_t* regs, uint32_t off, uint32_t v, uint32_t old) = nullptr;
 };
 
 inline const Target* g_target = nullptr;  // set by run(); used by fmt_record()
@@ -197,6 +200,7 @@ class FakeBar : public Bar {
   }
   void wr(uint32_t off, uint32_t v) override {
     writes.push_back({off, v});
+    uint32_t old = p_[off / 4];
     if (off == R_LOG_CTRL) {
       if (v & kCtrlClear) {
         head_ = fifo_.size();  // FIFO emptied (log_seq is not reset: the cleared records leave a gap)
@@ -206,6 +210,7 @@ class FakeBar : public Bar {
       p_[off / 4] = v & ~kCtrlClear;  // LOG_CLEAR self-clears
     } else {
       p_[off / 4] = v;
+      if (effects_) effects_(p_, off, v, old);
     }
     // A write to a RW/WO register in 0xE00..0xFFC is always logged, whatever LOG_CTRL says (after it
     // takes effect): kind 0x20 code 0x0100, peer_ip = offset, aux = value. It takes the next log_seq;
@@ -222,7 +227,8 @@ class FakeBar : public Bar {
     fifo_.push_back(r);
   }
   uint8_t component_ = 0;              // for the register-write records (set by run())
-  bool (*writable_)(uint32_t) = nullptr;  // the design's RW/WO registers (set by run())
+  bool (*writable_)(uint32_t) = nullptr;  // the design's RW/WO registers (set by open_bar())
+  void (*effects_)(volatile uint32_t*, uint32_t, uint32_t, uint32_t) = nullptr;  // design write effects
   std::vector<std::pair<uint32_t, uint32_t>> writes;
   std::string where() const override { return "fake " + file_; }
 
@@ -472,6 +478,57 @@ inline uint32_t num(const char* opt, const char* v) {
   return uint32_t(x);
 }
 
+// Opens BAR0 of the target (the single matching PCI function, or -d BDF), or a fake BAR file.
+inline std::unique_ptr<Bar> open_bar(const Target& t, const std::string& bdf_in, const std::string& fake_bar,
+                                     const std::string& fake_fifo = "", uint32_t visible = 0, uint32_t drop_every = 0,
+                                     uint32_t preload = 0) {
+  std::unique_ptr<Bar> bar;
+  if (!fake_bar.empty()) {
+    auto* fb = new FakeBar(fake_bar, fake_fifo, visible, drop_every, preload);
+    fb->component_ = t.component;
+    fb->writable_ = t.writable;
+    fb->effects_ = t.fake_effects;
+    bar.reset(fb);
+    return bar;
+  }
+  std::string bdf = bdf_in;
+  if (!bdf.empty() && bdf.find(':') == bdf.rfind(':')) bdf = "0000:" + bdf;
+  auto all = scan(t);
+  char pid[16];
+  std::snprintf(pid, sizeof pid, "%04x:%04x", t.vendor, t.device);
+  if (bdf.empty()) {
+    if (all.empty()) die("no " + std::string(t.design) + " device (PCI ID " + pid + ") found");
+    if (all.size() > 1) {
+      std::string m = "several devices found, pick one with -d:";
+      for (auto& b : all) m += "\n  " + b;
+      die(m);
+    }
+    bdf = all[0];
+  } else {
+    bool ok = false;
+    for (auto& b : all) ok = ok || b == bdf;
+    if (!ok) die(bdf + " is not a " + t.design + " device (wrong PCI ID or not present)");
+  }
+  bar.reset(new SysfsBar(bdf));
+  return bar;
+}
+
+// Refuses anything but the target design: ID, VERSION family and MAGIC. Returns VERSION.
+inline uint32_t identify(Bar& bar, const Target& t, int expect_major) {
+  uint32_t id = bar.rd(R_ID), ver = bar.rd(R_VER);
+  if (id == kAllOnes && ver == kAllOnes) die("BAR0 reads all-ones: link down or device gone");
+  uint16_t want = expect_major >= 0 ? uint16_t(expect_major) : t.ver_major;
+  uint32_t magic = (id == t.id && (ver >> 16) == want) ? bar.rd(R_MAGIC) : 0;
+  if (id != t.id || (ver >> 16) != want || magic != t.magic) {
+    char b[240];
+    std::snprintf(b, sizeof b,
+                  "%s: ID 0x%08x VERSION 0x%08x MAGIC 0x%08x is not %s (want ID 0x%08x, VERSION 0x%04xxxxx, MAGIC 0x%08x)",
+                  bar.where().c_str(), id, ver, magic, t.design, t.id, want, t.magic);
+    die(b);
+  }
+  return ver;
+}
+
 // "all" | "none" | comma list of record kinds (0x01..0x05, 0x10, 0x20, 0x30, 0x40) -> LOG_CTRL bits.
 inline uint32_t parse_enable(const std::string& s) {
   if (s == "all") return kCtrlEnableMask;
@@ -529,34 +586,7 @@ inline int run(const Target& t, int argc, char** argv) {
       for (auto& b : scan(t)) std::printf("%s  %04x:%04x\n", b.c_str(), t.vendor, t.device);
       return 0;
     }
-    std::unique_ptr<Bar> bar;
-    if (!o.fake_bar.empty()) {
-      {
-        auto* fb = new FakeBar(o.fake_bar, o.fake_fifo, o.visible, o.drop_every, o.preload);
-        fb->component_ = t.component;
-        fb->writable_ = t.writable;
-        bar.reset(fb);
-      }
-    } else {
-      std::string bdf = o.bdf;
-      if (!bdf.empty() && bdf.find(':') == bdf.rfind(':')) bdf = "0000:" + bdf;
-      auto all = scan(t);
-      if (bdf.empty()) {
-        if (all.empty()) die("no " + std::string(t.design) + " device (PCI ID " + [&] {
-          char b[16]; std::snprintf(b, sizeof b, "%04x:%04x", t.vendor, t.device); return std::string(b); }() + ") found");
-        if (all.size() > 1) {
-          std::string m = "several devices found, pick one with -d:";
-          for (auto& b : all) m += "\n  " + b;
-          die(m);
-        }
-        bdf = all[0];
-      } else {
-        bool ok = false;
-        for (auto& b : all) ok = ok || b == bdf;
-        if (!ok) die(bdf + " is not a " + t.design + " device (wrong PCI ID or not present)");
-      }
-      bar.reset(new SysfsBar(bdf));
-    }
+    std::unique_ptr<Bar> bar = open_bar(t, o.bdf, o.fake_bar, o.fake_fifo, o.visible, o.drop_every, o.preload);
 
     // One drainer per card: LOG_DATA pops and a LOG_COUNT read restarts the head record, so two
     // readers would corrupt each other's records. Advisory lock per device (per fake BAR file).
@@ -568,17 +598,7 @@ inline int run(const Target& t, int argc, char** argv) {
     // (the lock is released when the process exits)
 
     // Identify the design before touching the FIFO (a LOG_DATA read pops a record).
-    uint32_t id = bar->rd(R_ID), ver = bar->rd(R_VER);
-    if (id == kAllOnes && ver == kAllOnes) die("BAR0 reads all-ones: link down or device gone");
-    uint16_t want = o.expect_major >= 0 ? uint16_t(o.expect_major) : t.ver_major;
-    uint32_t magic = (id == t.id && (ver >> 16) == want) ? bar->rd(R_MAGIC) : 0;
-    if (id != t.id || (ver >> 16) != want || magic != t.magic) {
-      char b[240];
-      std::snprintf(b, sizeof b,
-                    "%s: ID 0x%08x VERSION 0x%08x MAGIC 0x%08x is not %s (want ID 0x%08x, VERSION 0x%04xxxxx, MAGIC 0x%08x)",
-                    bar->where().c_str(), id, ver, magic, t.design, t.id, want, t.magic);
-      die(b);
-    }
+    uint32_t ver = identify(*bar, t, o.expect_major);
     if (o.stats) {  // read-only: no FIFO access, no writes
       if (!t.stats) die(std::string("--stats: no counter map for ") + t.design + " yet");
       if (o.clear || o.enable >= 0) die("--stats cannot be combined with --clear / --enable");

@@ -5,7 +5,7 @@
 - It appends the raw 64-byte records to a file and/or decodes them to stdout.
 - It warns on `log_seq` gaps and reports `LOG_DROPS`.
 
-The core is `fpgalog.h` (sha256 prefix `a3544d73c03dd16c`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `trlog.cpp` only names the target.
+The core is `fpgalog.h` (sha256 prefix `a1b0c3e95d6d7077`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `trlog.cpp` only names the target.
 
 ## Build
 
@@ -91,3 +91,25 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
 - records of another component;
 - `--clear` (byte-exact expected output), a gap explained by LOG_CLEAR against a real loss, `--enable` filtering, register-write decoding, and the tail drop seen via LOG_SEQ;
 - optionally, a real log of component 2 (trader) pushed through the fake FIFO (`exsim`'s log for exlog).
+
+## trctl (control)
+
+`trctl` writes the trader's parameters and switches (R3's k7_trader/README.md "BAR0 registers") on oldgamer, as root. It shares `fpgalog.h`, which does the device selection and refuses anything that isn't k7_trader (ID, VERSION 0x0011, MAGIC "TRDR"), plus `fpgactl.h` (write helpers). Both headers are byte-identical in both folders.
+
+    trctl show                                     kill, user, rate, ack timeout, link, exchange IP/MAC, per-symbol parameters
+    trctl set SYM [fv=T] [edge=T] [clip=Q] [max_pos=Q]
+    trctl enable SYM on|off                        on needs clip > 0 and max_pos > 0
+    trctl kill on|off                              global kill switch (orders dropped by the kill gate)
+    trctl user N | rate N | ack-timeout US | ex-ip A.B.C.D | ex-mac XX:XX:XX:XX:XX:XX | t2t-clear
+
+- **Ordering:** `set` on an enabled symbol disables it first, writes the parameters, and re-enables it last. It stays disabled if a write was not applied or clip/max_pos is 0, so the strategy never trades on a half-written set.
+- **Read-back:** every RW write is read back, and a mismatch is `FAIL ... not applied`, exit 1.
+  - **Shell read-back:** on R3's shell as of #31, read-back shows the shadow register rather than the applied value. R3 is changing it to return the applied value; until then a pass only proves the write reached the shadow. Re-check when that lands.
+- **Write-only:** `T2T_CTRL` can't be read back; `t2t-clear` checks that `T2T_COUNT` is 0 afterwards.
+- **Validation:**
+  - user 1..65535, with a note outside the bot range 100..109;
+  - rate ≥ 1 (use `kill` / `enable off` to stop trading);
+  - ack-timeout ≥ 1.
+- **Other options:** `-n` is a dry run (reads, prints the planned writes, writes nothing); `-d BDF` picks the card.
+- **Logging:** the FPGA logs every write (0x20/0x0100), and `trlog` shows them by register name.
+- **Tests:** `./test_trctl.sh build/trctl` runs 12 fake-BAR cases, covering the masked fields, the T2T clear, and the set ordering in the dry run.

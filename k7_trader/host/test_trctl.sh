@@ -1,0 +1,51 @@
+#!/bin/bash
+# test_trctl.sh - trctl against a fake BAR (no hardware). Usage: ./test_trctl.sh build/trctl
+T=$(readlink -f "${1:?usage: test_trctl.sh build/trctl}")
+W=$(mktemp -d "${TMPDIR:-/tmp}/trctl-test.XXXXXX"); trap 'rm -rf "$W"' EXIT; cd "$W" || exit 1
+fails=0; pass() { echo "PASS  $1"; }; fail() { echo "FAIL  $1: $2"; fails=$((fails + 1)); }
+# fake BAR0 with the trader's reset values (k7_trader/README.md)
+python3 - <<'PY'
+import struct
+b = bytearray(4096)
+struct.pack_into('<II', b, 0, 0x4B375043, 0x00110001)
+struct.pack_into('<I', b, 0xE0C, 0x1FF)
+struct.pack_into('<IIIII', b, 0xE10, 0, 100, 1, 0x5500020 + 0x1, 0x024B)   # KILL, USER, RATE, EX_MAC_LO/HI
+struct.pack_into('<I', b, 0xE1C, 0x55000201)
+struct.pack_into('<I', b, 0xE28, 0x54524452); struct.pack_into('<I', b, 0xE2C, 1)
+struct.pack_into('<II', b, 0xE38, 0x0A140002, 1000)
+struct.pack_into('<IIII', b, 0xEF0, 21, 33, 6, 160); struct.pack_into('<I', b, 0xF00 + 4 * 6, 6)
+open('bar', 'wb').write(b)
+PY
+reg() { python3 -c "import struct,sys; print(struct.unpack_from('<I', open('bar','rb').read(), int(sys.argv[1],0))[0])" "$1"; }
+x() { timeout 10 "$T" --fake-bar bar "$@"; }
+
+out=$(x show 2>&1); rc=$?
+[ $rc = 0 ] && grep -q 'KILL off  USER 100  RATE 1/ms  ACK_TIMEOUT 1000 us' <<< "$out" && grep -q 'exchange 10.20.0.2  02:4B:55:00:02:01' <<< "$out" \
+  && pass "show at reset" || fail "show" "$out"
+out=$(x enable 1 on 2>&1); rc=$?
+[ $rc = 2 ] && grep -q 'clip and max_pos must be > 0' <<< "$out" && [ "$(reg 0xE70)" = 0 ] && pass "enable refused while clip/max_pos are 0" || fail "enable guard" "rc $rc: $out"
+out=$(x set 1 fv=12050 edge=2 clip=5 max_pos=50 2>&1); rc=$?
+[ $rc = 0 ] && [ "$(reg 0xE60)" = 12050 ] && [ "$(reg 0xE64)" = 2 ] && [ "$(reg 0xE68)" = 5 ] && [ "$(reg 0xE6C)" = 50 ] && [ "$(reg 0xE70)" = 0 ] \
+  && pass "set 1: four parameters read back, stays disabled" || fail "set" "rc $rc: $out"
+out=$(x enable 1 on 2>&1); rc=$?; [ $rc = 0 ] && [ "$(reg 0xE70)" = 1 ] && pass "enable 1 on" || fail "enable" "rc $rc: $out"
+out=$(x -n set 1 edge=3 2>&1)
+order=$(grep -o '[A-Z_]*\[1\] *= 0x[0-9A-F]*' <<< "$out" | tr -s ' ' | tr '\n' ';')
+[ "$order" = "ENABLE[1] = 0x00000000;EDGE[1] = 0x00000003;ENABLE[1] = 0x00000001;" ] && [ "$(reg 0xE64)" = 2 ] \
+  && pass "set on an enabled symbol: disable first, enable last (dry run, nothing written)" || fail "set order" "$order / $out"
+out=$(x set 1 edge=3 2>&1); rc=$?
+[ $rc = 0 ] && [ "$(reg 0xE64)" = 3 ] && [ "$(reg 0xE70)" = 1 ] && pass "set edge=3 while enabled: applied, re-enabled" || fail "set enabled" "rc $rc: $out"
+out=$(x set 1 clip=0 2>&1); rc=$?
+[ "$(reg 0xE70)" = 0 ] && grep -q 'left symbol 1 DISABLED: clip or max_pos is 0' <<< "$out" && pass "clip=0 leaves the symbol disabled" || fail "clip=0" "$out"
+x kill on > /dev/null 2>&1; k1=$(reg 0xE10); x kill off > /dev/null 2>&1; k0=$(reg 0xE10)
+[ "$k1" = 1 ] && [ "$k0" = 0 ] && pass "kill on/off" || fail "kill" "$k1 $k0"
+x user 70000 > /dev/null 2>&1; r1=$?; x rate 0 > /dev/null 2>&1; r2=$?; x user 101 > /dev/null 2>&1; r3=$?; x rate 20 > /dev/null 2>&1; r4=$?
+[ $r1 = 2 ] && [ $r2 = 2 ] && [ $r3 = 0 ] && [ $r4 = 0 ] && [ "$(reg 0xE14)" = 101 ] && [ "$(reg 0xE18)" = 20 ] \
+  && pass "user/rate validated (70000 and 0 refused), 101 and 20 applied" || fail "user/rate" "$r1 $r2 $r3 $r4"
+x ex-ip 10.20.0.7 > /dev/null 2>&1; x ex-mac 02:4B:55:00:02:07 > /dev/null 2>&1; rc=$?
+[ $rc = 0 ] && [ "$(reg 0xE38)" = $((0x0A140007)) ] && [ "$(reg 0xE1C)" = $((0x55000207)) ] && [ "$(reg 0xE20)" = $((0x024B)) ] \
+  && pass "ex-ip / ex-mac" || fail "ex-ip/mac" "rc $rc"
+out=$(x t2t-clear 2>&1); rc=$?
+[ $rc = 0 ] && [ "$(reg 0xEF8)" = 0 ] && [ "$(reg 0xEF0)" = 4294967295 ] && [ "$(reg 0xF18)" = 0 ] && pass "t2t-clear: count 0, min 0xFFFFFFFF, histogram zeroed" || fail "t2t-clear" "rc $rc: $out"
+out=$(timeout 10 "$T" --fake-bar bar --expect-major 0x0005 show 2>&1); rc=$?
+[ $rc = 2 ] && grep -q 'is not k7_trader' <<< "$out" && pass "wrong VERSION family refused" || fail "identity" "rc $rc: $out"
+echo "$fails failed"; exit $fails

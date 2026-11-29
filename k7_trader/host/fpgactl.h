@@ -1,0 +1,125 @@
+// fpgactl.h - shared helpers of exctl (ku5p_exchange/host) and trctl (k7_trader/host): BAR0
+// register writes with read-back, on top of fpgalog.h (device selection, identity check, fake BAR).
+// Byte-identical copies live in ku5p_exchange/host/ and k7_trader/host/; change both together.
+#pragma once
+#include "fpgalog.h"
+
+#include <ctime>
+#include <functional>
+
+namespace fpgactl {
+
+using fpgalog::die;
+
+struct Ctl {
+  const fpgalog::Target& t;
+  std::unique_ptr<fpgalog::Bar> bar;
+  bool dry = false, quiet = false;
+  int failures = 0;
+
+  uint32_t rd(uint32_t off) { return bar->rd(off); }
+  // Writes `v` to `off` and reads it back. `expect` is the value the applied register must read
+  // (default: v, under `mask`). A mismatch means the design refused or did not apply the write.
+  bool wr(uint32_t off, uint32_t v, const char* name, uint32_t mask = 0xFFFFFFFFu, int64_t expect = -1) {
+    uint32_t want = expect >= 0 ? uint32_t(expect) : (v & mask);
+    if (dry) {
+      std::printf("would write 0x%03X %-16s = 0x%08X (%u)\n", off, name, v, v);
+      return true;
+    }
+    uint32_t before = bar->rd(off);
+    bar->wr(off, v);
+    uint32_t got = bar->rd(off) & mask;
+    bool ok = got == want;
+    if (!quiet || !ok)
+      std::printf("%s 0x%03X %-16s %u -> %u%s\n", ok ? "set " : "FAIL", off, name, before & mask, got,
+                  ok ? "" : (" (wrote " + std::to_string(v) + ", not applied)").c_str());
+    if (!ok) failures++;
+    return ok;
+  }
+  // Write-only register (no read-back possible).
+  void wo(uint32_t off, uint32_t v, const char* name) {
+    if (dry) {
+      std::printf("would write 0x%03X %-16s = 0x%08X\n", off, name, v);
+      return;
+    }
+    bar->wr(off, v);
+    if (!quiet) std::printf("set  0x%03X %-16s <- 0x%08X (write-only)\n", off, name, v);
+  }
+  // Polls `cond` for up to `ms` milliseconds.
+  bool wait_for(int ms, const std::function<bool()>& cond) {
+    for (int i = 0; i <= ms; i++) {
+      if (cond()) return true;
+      timespec ts{0, 1000000};
+      nanosleep(&ts, nullptr);
+    }
+    return false;
+  }
+};
+
+// Common options: -d BDF, --fake-bar FILE, --expect-major 0xNNNN, -n (dry run), -q. They are removed
+// from args; the rest is the command.
+struct Common {
+  std::string bdf, fake_bar;
+  int expect_major = -1;
+  bool dry = false, quiet = false;
+};
+inline Common parse_common(std::vector<std::string>& a) {
+  Common c;
+  for (size_t i = 0; i < a.size();) {
+    auto take = [&]() -> std::string {
+      if (i + 1 >= a.size()) die(a[i] + " needs a value");
+      std::string v = a[i + 1];
+      a.erase(a.begin() + long(i), a.begin() + long(i) + 2);
+      return v;
+    };
+    if (a[i] == "-d") c.bdf = take();
+    else if (a[i] == "--fake-bar") c.fake_bar = take();
+    else if (a[i] == "--expect-major") c.expect_major = int(fpgalog::num("--expect-major", take().c_str()) & 0xFFFF);
+    else if (a[i] == "-n" || a[i] == "--dry-run") c.dry = true, a.erase(a.begin() + long(i));
+    else if (a[i] == "-q" || a[i] == "--quiet") c.quiet = true, a.erase(a.begin() + long(i));
+    else i++;
+  }
+  return c;
+}
+inline Ctl open_ctl(const fpgalog::Target& t, const Common& c) {
+  Ctl x{t, fpgalog::open_bar(t, c.bdf, c.fake_bar)};
+  uint32_t ver = fpgalog::identify(*x.bar, t, c.expect_major);
+  x.dry = c.dry;
+  x.quiet = c.quiet;
+  if (!c.quiet) std::fprintf(stderr, "%s: %s on %s, VERSION 0x%08x%s\n", t.tool, t.design, x.bar->where().c_str(), ver,
+                             c.dry ? " (dry run: nothing is written)" : "");
+  return x;
+}
+
+inline uint32_t u32(const std::string& what, const std::string& s) { return fpgalog::num(what.c_str(), s.c_str()); }
+inline bool onoff(const std::string& s) {
+  if (s == "on" || s == "1") return true;
+  if (s == "off" || s == "0") return false;
+  die("expected on|off, got '" + s + "'");
+}
+inline uint32_t ipv4(const std::string& s) {
+  unsigned a, b, c, d;
+  char extra;
+  if (std::sscanf(s.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) != 4 || a > 255 || b > 255 || c > 255 || d > 255)
+    die("bad IPv4 address '" + s + "'");
+  return (a << 24) | (b << 16) | (c << 8) | d;
+}
+// "02:4B:37:00:00:6E" -> hi = 0x024B (first two bytes), lo = 0x3700006E (last four bytes).
+inline void mac(const std::string& s, uint32_t& hi, uint32_t& lo) {
+  unsigned m[6];
+  char extra;
+  if (std::sscanf(s.c_str(), "%x:%x:%x:%x:%x:%x%c", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], &extra) != 6)
+    die("bad MAC address '" + s + "'");
+  for (unsigned v : m)
+    if (v > 255) die("bad MAC address '" + s + "'");
+  hi = (m[0] << 8) | m[1];
+  lo = (m[2] << 24) | (m[3] << 16) | (m[4] << 8) | m[5];
+}
+inline std::string mac_str(uint32_t hi, uint32_t lo) {
+  char b[24];
+  std::snprintf(b, sizeof b, "%02X:%02X:%02X:%02X:%02X:%02X", (hi >> 8) & 255, hi & 255, lo >> 24, (lo >> 16) & 255,
+                (lo >> 8) & 255, lo & 255);
+  return b;
+}
+
+}  // namespace fpgactl

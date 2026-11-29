@@ -5,7 +5,7 @@
 - It appends the raw 64-byte records to a file and/or decodes them to stdout.
 - It warns on `log_seq` gaps and reports `LOG_DROPS`.
 
-The core is `fpgalog.h` (sha256 prefix `a3544d73c03dd16c`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `exlog.cpp` only names the target.
+The core is `fpgalog.h` (sha256 prefix `a1b0c3e95d6d7077`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `exlog.cpp` only names the target.
 
 ## Build
 
@@ -86,3 +86,22 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
 - records of another component;
 - `--clear` (byte-exact expected output), a gap explained by LOG_CLEAR against a real loss, `--enable` filtering, register-write decoding, and the tail drop seen via LOG_SEQ;
 - optionally, a real log of component 1 (exchange) pushed through the fake FIFO (`exsim`'s log for exlog).
+
+## exctl (control)
+
+`exctl` writes the exchange's control registers (ku5p_exchange/README.md "BAR0 trading registers") on oldgamer, as root. It shares `fpgalog.h`, which does the device selection and refuses anything that isn't ku5p_exchange (ID, VERSION family, MAGIC), plus `fpgactl.h` (write helpers). Both headers are byte-identical in both folders.
+
+    exctl show                               epoch, snapshot period, LOG_CTRL, bands, halts, MD destinations
+    exctl band SYM BASE                      price band [BASE, BASE+4095]; the exchange refuses it while orders rest
+    exctl halt SYM on|off
+    exctl clear --yes                        CLEAR: cancels every resting order, new epoch (waits until EPOCH changes)
+    exctl md LANE [ip=A.B.C.D] [mac=XX:XX:XX:XX:XX:XX] [port=N] [on|off]
+    exctl snap-ms N                          1..1000 ms (0 = snapshots off, bring-up only)
+    exctl log-ctrl all|none|0x01,0x05,...    LOG_CTRL kind enables (exlog --clear for LOG_CLEAR)
+
+- **Read-back:** every write to an RW register is read back, and the registers read the **applied** value. A mismatch is printed as `FAIL ... not applied` and gives exit 1; for example, a band change while orders rest.
+- **Write-only:** `CLEAR` (`"CLR!"`) can't be read back. `exctl clear` waits until `EPOCH` changes instead, and needs `--yes`.
+- **MD destinations:** a lane that is enabled is disabled first while its fields change and re-enabled last. If any field was not applied, it stays disabled.
+- **Other options:** `-n` prints the planned writes and writes nothing (reads still happen); `-d BDF` picks the card.
+- **Logging:** the FPGA logs every write (kind 0x20 code 0x0100), so `exlog` shows the session's changes by register name.
+- **Tests:** `./test_exctl.sh build/exctl` runs 12 fake-BAR cases. The fake models the applied-value semantics: the band is refused while RESTING > 0, HALT reads 1/0, CLEAR reads 0 and bumps EPOCH, SNAP_MS is clamped.
