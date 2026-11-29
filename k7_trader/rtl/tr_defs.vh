@@ -7,10 +7,10 @@
 // is queued (sources pass it in `ts`).
 localparam [7:0] K_OE_IN = 8'h01, K_OE_OUT = 8'h02, K_MD_OUT = 8'h03, K_MD_IN = 8'h04, K_HDR = 8'h05,
                  K_DECISION = 8'h10, K_STATE = 8'h20, K_ERROR = 8'h30, K_STATS = 8'h40;
-// kind 0x30 codes (shell)
-localparam [15:0] E_BAD_FCS = 16'd1, E_IP_HDR = 16'd2, E_MAGIC = 16'd3, E_VERSION = 16'd4,
-                  E_COUNT = 16'd5, E_LENGTH = 16'd6, E_RX_OVF = 16'd7, E_SEQ_GAP = 16'd8,
-                  E_KILL_GATE = 16'd9;
+// kind 0x30 codes (shell, 0x0110.. as the exchange's transport codes; protocol.md code ranges)
+localparam [15:0] E_MAGIC = 16'h0110, E_VERSION = 16'h0111, E_LENGTH = 16'h0112, E_COUNT = 16'h0113,
+                  E_SEQ_GAP = 16'h0118, E_OE_DUP = 16'h0119, E_OE_GAP = 16'h011A,
+                  E_BAD_FCS = 16'h011B, E_IP_HDR = 16'h011C, E_RX_OVF = 16'h011D, E_KILL_GATE = 16'h011E;
 // kind 0x20 codes: shell 0x0100.., core 1..0xFF
 localparam [15:0] S_PCIE_WRITE = 16'h0100, S_EPOCH = 16'h0101, S_POSITION = 16'd3;
 // kind 0x10 codes (strategy core)

@@ -125,6 +125,15 @@ module tr_rx #(
     wire        c_ech   = ~have_ep | (c_ep != cur_ep);
     wire [31:0] c_exp   = c_ech ? 32'd1 : exp_seq;
     wire        c_gap   = c_seq != c_exp;
+    // OE response seq (per session: the trader has one); the exchange epoch resets it
+    reg         have_oe = 1'b0;
+    reg [7:0]   oe_ep = 8'd0;
+    reg [31:0]  oe_exp = 32'd1;
+    wire        o_ech   = ~have_oe | (c_ep != oe_ep);
+    wire [31:0] o_exp   = o_ech ? 32'd1 : oe_exp;
+    wire [31:0] o_diff  = c_seq - o_exp;
+    wire        o_dup   = ~cm_md & o_diff[31];          // behind: duplicate / replay, dropped
+    wire        o_gap   = ~cm_md & ~o_diff[31] & (o_diff != 32'd0);
 
     always @(posedge clk) begin
         mwe <= 1'b0;  lg_push <= 1'b0;  cm2 <= 1'b0;
@@ -229,7 +238,20 @@ module tr_rx #(
             end
         end
         // commit: header entry into its reserved slot, then release
-        if (cm) begin
+        if (cm & o_dup) begin
+            wp <= hp;  ev_drop <= 1'b1;
+            if (lg_room) begin
+                lg_push <= 1'b1;
+                lg_rec  <= lrec(now_ns, K_ERROR, E_OE_DUP, 16'd0, c_seq, o_exp[15:0], o_exp, {128'd0, cm_hdr});
+            end
+        end else if (cm) begin
+            if (~cm_md) begin
+                have_oe <= 1'b1;  oe_ep <= c_ep;  oe_exp <= c_seq + cm_n;
+                if (o_gap && lg_room) begin
+                    lg_push <= 1'b1;
+                    lg_rec  <= lrec(now_ns, K_ERROR, E_OE_GAP, id_in, c_seq, o_exp[15:0], o_diff, {128'd0, cm_hdr});
+                end
+            end
             mwe <= 1'b1;  mwa <= hp;
             mwd <= {1'b1, cm_md ? {cm_ep_flags(c_ep, c_snap, c_gap, c_ech)} : 16'd0,
                     id_in, cm_port, cm_ip, cm_ts, cm_hdr};
@@ -242,7 +264,7 @@ module tr_rx #(
                 if (lg_room && (c_gap || c_ech)) begin
                     lg_push <= 1'b1;
                     lg_rec  <= c_ech ? lrec(now_ns, K_STATE, S_EPOCH, id_in, {24'd0, cur_ep}, 16'd0, {24'd0, c_ep}, {128'd0, cm_hdr})
-                                     : lrec(now_ns, K_ERROR, E_SEQ_GAP, id_in, c_exp, 16'd0, c_seq, {128'd0, cm_hdr});
+                                     : lrec(now_ns, K_ERROR, E_SEQ_GAP, id_in, c_seq, c_exp[15:0], c_seq - c_exp, {128'd0, cm_hdr});
                 end
             end
         end
@@ -264,11 +286,11 @@ module tr_rx #(
         if (rst) begin
             in_frame <= 1'b0;  bi <= 11'd0;  cand <= 1'b0;
             wp <= 0;  cp <= 0;  rp <= 0;  hp <= 0;  cm <= 1'b0;  cm2 <= 1'b0;  mwe <= 1'b0;
-            have_ep <= 1'b0;  exp_seq <= 32'd1;
+            have_ep <= 1'b0;  exp_seq <= 32'd1;  have_oe <= 1'b0;  oe_exp <= 32'd1;
         end
     end
 
-    assign id_req = cm;
+    assign id_req = cm & ~o_dup;
 
     function [15:0] cm_ep_flags(input [7:0] ep, input snap, input gap, input ech);
         cm_ep_flags = {ep, 2'b00, snap, ech, gap, 2'b00, 1'b1};

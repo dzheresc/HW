@@ -28,7 +28,7 @@ SFP A TX <- MAC <- TX mux (orders first, whole frames) <- tr_tx <- kill gate <- 
 | `rtl/tr_rx.v` | MD / OE-response front end: parse, validate, realign, split into messages, seq / epoch tracking |
 | `rtl/tr_tx.v` | OE back end: one `'O'` per datagram, Ethernet / IPv4 / UDP / header built at once |
 | `rtl/tr_log.v` | log: per-source FIFOs, arbiter, log seq, 4096-record async FIFO, PIO read side |
-| `rtl/tr_t2t.v` | tick-to-trade min / max / count / sum and 64-bin histogram |
+| `rtl/tr_t2t.v` | tick-to-trade min / max / count / sum and 32-bin histogram |
 | `rtl/tr_strat_stub.v` | strategy core stub |
 | `rtl/tr_lfifo.v`, `rtl/tr_defs.vh` | small FIFO; log record builder and event codes |
 
@@ -42,9 +42,12 @@ the frame at least that long (Ethernet padding ignored), good FCS. Anything else
 is dropped with one kind 0x30 record and counted; other frames only go to the responder. A
 datagram's messages are released to the core only after its FCS is checked. MD `seq`/`epoch`:
 an epoch change (or the first datagram) expects seq 1 and is logged as kind 0x20 code 0x0101. A
-`seq` other than the expected one is a gap (kind 0x30 code 8). `SNAPSHOT` datagrams don't
+`seq` other than the expected one is a gap (kind 0x30 code 0x0118). `SNAPSHOT` datagrams don't
 advance seq. The datagram's first message carries the gap / epoch flags; the core then treats
-all tops as unknown.
+all tops as unknown. OE responses: the header seq is the session's message count of its first
+message, and an epoch change (or the first response) expects 1. A datagram behind the expected
+seq is a duplicate or replay: dropped before the core sees it (0x30 code 0x0119), so a fill is
+never counted twice. One ahead of it is logged as a gap (0x30 code 0x011A) and delivered.
 
 **TX.** Each order is one datagram: 10.20.0.1:9200 to the exchange MAC / IP (registers,
 default 02:4B:55:00:02:01 / 10.20.0.2) port 9000. IPv4 DF, TTL 64, header checksum set, UDP
@@ -68,14 +71,17 @@ HLS core with `ap_ctrl_none` and `hls::stream`s fits this directly.
 | orders out | 256 + 32 + 1 | `'O'` message (the core sets side, tif, symbol, user, token, price, qty); `aux` = `rx_ts_cycles[31:0]` of the `'Q'` that caused it; `auxv` = aux is meaningful (0 for an order fired by a parameter write) |
 | log out | 512 | log record without ts, component and log seq (the shell fills those in when it queues the record) |
 | eval | 1 + 4 | `ev_v` pulse per evaluation with `ev_code` = its decision code; the shell counts them for the stats record |
-| params | levels | per symbol `fv`, `edge`, `clip` (0 = disabled), `max_pos`, `enable`; `kill`, `user`, `rate` (orders per fixed 1 ms window, 0 blocks all), `ack_timeout_us`; `p_wr` pulses after every parameter write, and `p_wr_sym` gives the symbol (4 = global) |
+| param writes in | 8 + 8 + 32 | `{id, sym, value}`, valid/ready, one per register write, from a FIFO 8 deep: id 1 fv, 2 edge, 3 clip, 4 max_pos, 5 enable (sym 0..3), 16 kill, 17 user, 18 rate, 19 ack_timeout_us (sym 0). The core keeps its own copy, starting from the reset values in the map below. |
+| params | levels | the shell's register copies of the same values (the stub reads these; the HLS core need not) |
+| time | 64 + 64 | `now_ns` = cycles × 32 / 5 and `now_ms` = floor(now_ns / 10^6) (an exact counter), levels; the core latches them per input |
+| status out | levels | `pos_o[32s +: 32]` (s32) and `eb_o` / `es_o[64s +: 64]` (s64): position and realised edge per symbol, Σ (fv − px) × qty of buy fills / Σ (px − fv) × qty of sell fills. Read at 0xF80.. |
 
 The shell's kill switch is a hard gate after the core: with `KILL` = 1, orders are dropped,
-counted and logged (kind 0x30 code 9). The core also sees `kill`, so it can log "suppressed:
+counted and logged (kind 0x30 code 0x011E). The core also sees `kill`, so it can log "suppressed:
 kill switch" itself.
 
 The stub implements the rule in `architecture.md` with `clip` and `max_pos`, keeps the position
-from `'E'` responses, and treats tops as unknown after a gap or epoch change. It does not
+and realised edge from `'E'` responses, and treats tops as unknown after a gap or epoch change. It does not
 implement the rate limit, the one-outstanding-order limit or the ack timeout; the HLS core does. The stub
 handles one message at a time, with at least 5 cycles per message (3 of them pipeline for timing).
 
@@ -83,7 +89,8 @@ handles one message at a time, with at least 5 cycles per message (3 of them pip
 
 Records follow `protocol.md` "Logging", with component 2 and port 0. Input message copies
 (0x04 MD in, 0x01 OE in) are taken when the core accepts the message. A datagram's header
-record (0x05 code 1) immediately precedes the record of its first message. Order copies
+record (0x05 code 1) immediately precedes the record of its first message. Records of a kind
+disabled in LOG_CTRL are not generated and take no log seq (register writes always are). Order copies
 (0x02, `aux` = tick-to-trade cycles) are taken at the first TX beat, followed by the output
 header record (0x05 code 2).
 
@@ -93,11 +100,13 @@ header record (0x05 code 2).
 | 0x20 | 0x0100 | shell | register write to 0xE00..0xFFC (always logged, whatever LOG_CTRL says; logged after it takes effect) | `peer_ip` = BAR0 offset, `aux` = value |
 | 0x20 | 0x0101 | shell | MD epoch change | `peer_ip` = old epoch, `aux` = new, `msg[0..15]` = header |
 | 0x20 | 3 | core | position change (OE `'E'`) | `peer_ip` = symbol, `aux` = new position, `msg` = the `'E'` |
-| 0x30 | 1 bad FCS, 2 IP fragment, 3 bad magic, 4 bad version, 5 count > 40, 6 bad length, 7 buffer full | shell | datagram dropped | `peer_ip` / `peer_port` = source, `aux` = UDP length field, `msg[0..15]` = header (as far as received) |
-| 0x30 | 8 | shell | MD seq gap | `peer_ip` = expected seq, `aux` = received |
-| 0x30 | 9 | shell | order dropped by the kill gate | `aux` = `aux` of the order, `msg` = the order |
-| 0x40 | 1 | shell | stats every 100 ms | `peer_ip` = fills, `aux` = rejects, `msg` words 0..7 = MD datagrams, MD messages, OE datagrams, OE messages, orders, RX drops, seq gaps, log drops |
-| 0x40 | 2 | shell | right after code 1 | `msg` words 0..7 = evaluations per decision code 1..8 (all of them, logged or not) |
+| 0x30 | 0x0110 bad magic, 0x0111 bad version, 0x0112 bad length, 0x0113 count > 40 (as the exchange); 0x011B bad FCS, 0x011C IP fragment, 0x011D buffer full | shell | datagram to 9100 / 9200 dropped | `peer_ip` / `peer_port` = source, `aux` = UDP length field, `msg[0..15]` = header (as far as received) |
+| 0x30 | 0x0118 | shell | MD seq gap | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = messages lost |
+| 0x30 | 0x0119 | shell | OE response duplicate / replay (seq behind), dropped | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = expected |
+| 0x30 | 0x011A | shell | OE response seq gap (ahead), delivered | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = messages missing |
+| 0x30 | 0x011E | shell | order dropped by the kill gate | `aux` = `aux` of the order, `msg` = the order |
+| 0x40 | 1 | shell | stats every 100 ms (layout as trsim) | `peer_ip` = OE datagrams in, `peer_port` = RX drops, `aux` = order datagrams out; `msg` u32 0..7 = orders, fills, filled qty, rejects, MD gaps, epoch changes, timeouts (0: core-side), MD datagrams |
+| 0x40 | 2 | shell | right after code 1 | `peer_ip` = late responses, `aux` = unmatched (0: core-side); `msg` u32 0..7 = evaluations per decision code 1..8 (all of them, logged or not) |
 
 ## BAR0 registers (authoritative map, 0xE00..0xFFC)
 
@@ -143,7 +152,10 @@ LOG_DATA takes 32-bit reads only.
 | 0xEE8 | REJECTS | R | OE `'J'` received |
 | 0xEEC | FILLED_QTY | R | |
 | 0xEF0 / 0xEF4 / 0xEF8 / 0xEFC | T2T_MIN / MAX / COUNT / SUM_LO | R | cycles (min 0xFFFFFFFF while COUNT = 0) |
-| 0xF00 + 4 b | T2T_HIST | R | b = 0..63: orders with tick-to-trade in 4b..4b+3 cycles (63: >= 252) |
+| 0xF00 + 4 b | T2T_HIST | R | b = 0..31: orders with tick-to-trade in 4b..4b+3 cycles (31: >= 124) |
+| 0xF80 + 4 s | POS | R | symbol s: position (s32), from the core |
+| 0xF90 + 8 s | EDGE_BUY | R | lo, hi: realised edge of buys (s64) |
+| 0xFB0 + 8 s | EDGE_SELL | R | lo, hi: realised edge of sells (s64) |
 
 ## Simulate, build
 
@@ -152,7 +164,7 @@ LOG_DATA takes 32-bit reads only.
 
 `sim/tb_trader.sv` runs trader_port + tr_shell against a peer MAC. It covers an ARP reply; `'Q'`
 -> order with every byte and the IP checksum checked; position from a fill; buy and sell;
-no-edge; gap -> unknown top (a parameter write must not fire); snapshot refresh; bad FCS, bad
+no-edge; an OE duplicate dropped; gap -> unknown top (a parameter write must not fire); snapshot refresh; bad FCS, bad
 version, bad length and fragment drops; epoch change; kill; the position limit; all counters,
 the tick-to-trade stats and histogram; and the log (seq without gaps, each header before its
 first message, all kinds present, PCIe writes logged, a stats record).

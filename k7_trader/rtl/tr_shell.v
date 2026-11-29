@@ -57,13 +57,29 @@ module tr_shell #(
     reg [47:0]  p_exmac = 48'h02_4B_55_00_02_01;
     reg [31:0]  p_exip = {8'd10, 8'd20, 8'd0, 8'd2};
     reg [8:0]   p_kind_en = 9'h1FF;
-    reg         p_wr = 1'b0;
-    reg [2:0]   p_wr_sym = 3'd0;
     reg         t2t_clear = 1'b0;
     reg         clr_v = 1'b0;
     reg [511:0] clr_rec;
     wire        clr_busy;
     reg [31:0]  p_ack_to = 32'd1000;
+
+    // protocol ms: exact floor(now_ns / 1e6)
+    reg [63:0] now_ms = 64'd0;
+    reg [19:0] ms_rem = 20'd0;                // now_ns mod 1e6
+    wire [20:0] ms_nx = ms_rem + ((frac >= 3'd3) ? 21'd7 : 21'd6);
+    always @(posedge clk) begin
+        if (ms_nx >= 21'd1_000_000) begin ms_rem <= ms_nx - 21'd1_000_000;  now_ms <= now_ms + 1'b1; end
+        else ms_rem <= ms_nx[19:0];
+        if (rst) begin ms_rem <= 20'd0;  now_ms <= 64'd0; end
+    end
+
+    // parameter writes for the core: {id, sym, value}
+    reg         pf_push = 1'b0;
+    reg  [47:0] pf_d = 48'd0;
+    wire        pf_room, pf_valid, pf_ready;
+    wire [47:0] pf_q;
+    tr_lfifo #(.W(48), .AW(3)) u_pf (.clk(clk), .rst(rst), .push(pf_push), .d(pf_d), .room(pf_room),
+        .valid(pf_valid), .q(pf_q), .pop(pf_ready));
 
     // ---------------- dgram ids ----------------
     wire        rx_id_req, tx_id_req;
@@ -143,6 +159,7 @@ module tr_shell #(
     wire         o_valid, o_ready, o_auxv;  wire [255:0] o_msg;  wire [31:0] o_aux;
     wire         l_valid;  wire [511:0] l_rec;
     wire         ev_v;  wire [3:0] ev_code;
+    wire [127:0] c_pos;  wire [255:0] c_eb, c_es;
     reg  [255:0] n_dec = 256'd0;          // evaluations per decision code 1..8 (word code-1)
     always @(posedge clk) if (ev_v && ev_code != 4'd0 && ev_code <= 4'd8)
         n_dec[32*(ev_code-1) +: 32] <= n_dec[32*(ev_code-1) +: 32] + 1'b1;
@@ -152,7 +169,9 @@ module tr_shell #(
         .o_valid(o_valid), .o_ready(o_ready), .o_msg(o_msg), .o_aux(o_aux), .o_auxv(o_auxv),
         .l_valid(l_valid), .l_ready(lp_room[2]), .l_rec(l_rec), .ev_v(ev_v), .ev_code(ev_code),
         .p_fv(p_fv), .p_edge(p_edge), .p_clip(p_clip), .p_maxpos(p_maxpos), .p_en(p_en),
-        .p_kill(p_kill), .p_user(p_user), .p_rate(p_rate), .p_ack_to(p_ack_to), .p_wr(p_wr), .p_wr_sym(p_wr_sym)
+        .p_kill(p_kill), .p_user(p_user), .p_rate(p_rate), .p_ack_to(p_ack_to),
+        .pr_valid(pf_valid), .pr_ready(pf_ready), .pr_id(pf_q[47:40]), .pr_sym(pf_q[39:32]), .pr_value(pf_q[31:0]),
+        .now_ns(now_ns), .now_ms(now_ms), .pos_o(c_pos), .eb_o(c_eb), .es_o(c_es)
     );
 
     // ---------------- kill gate + OE back end ----------------
@@ -172,7 +191,7 @@ module tr_shell #(
 
     wire [31:0] t_mn, t_mx, t_cnt;  wire [63:0] t_sum;  wire [31:0] hist_q;
     tr_t2t u_t2t (.clk(clk), .rst(rst), .v(t2t_v), .lat(t2t), .clear(t2t_clear),
-        .mn(t_mn), .mx(t_mx), .cnt(t_cnt), .sum(t_sum), .uclk(uclk), .raddr(addr[7:2]), .hist_q(hist_q));
+        .mn(t_mn), .mx(t_mx), .cnt(t_cnt), .sum(t_sum), .uclk(uclk), .raddr(addr[6:2]), .hist_q(hist_q));
 
     // ---------------- PCIe writes: uclk -> clk ----------------
     // writes to RW / WO registers in 0xE00..0xFFC; others are ignored and not logged
@@ -206,10 +225,10 @@ module tr_shell #(
     reg        st_pend = 1'b0, st_pend2 = 1'b0;
     reg        m_push = 1'b0;
     reg [512:0] m_rec = 513'd0;
-    assign     w_pop = w_v & lp_room[5] & ~kill_drop & ~clr_busy;
+    assign     w_pop = w_v & lp_room[5] & ~kill_drop & ~clr_busy & pf_room;
     wire [31:0] log_drops, log_seq;
     always @(posedge clk) begin
-        p_wr <= 1'b0;  t2t_clear <= 1'b0;  clr_v <= 1'b0;
+        pf_push <= 1'b0;  t2t_clear <= 1'b0;  clr_v <= 1'b0;
         m_push <= 1'b0;
         st_cnt <= (st_cnt == STATS_PERIOD - 1) ? 32'd0 : st_cnt + 1'b1;
         if (st_cnt == STATS_PERIOD - 1) st_pend <= 1'b1;
@@ -218,7 +237,7 @@ module tr_shell #(
             m_push <= 1'b1;
             m_rec <= {1'b0, lrec(64'd0, K_ERROR, E_KILL_GATE, 16'd0, p_exip, 16'd9000,
                                                 o_aux, o_msg)};
-        end else if (w_v & lp_room[5] & ~clr_busy) begin
+        end else if (w_v & lp_room[5] & ~clr_busy & pf_room) begin
             // logged after it takes effect; a LOG_CLEAR record goes to tr_log's clear path
             if (wa == 7'h03 && wv[31]) begin
                 clr_v <= 1'b1;
@@ -228,13 +247,12 @@ module tr_shell #(
                 m_rec <= {1'b0, lrec(64'd0, K_STATE, S_PCIE_WRITE, 16'd0,
                                      {20'd0, 3'b111, wa, 2'b00}, 16'd0, wv, 256'd0)};
             end
-            p_wr <= 1'b1;  p_wr_sym <= 3'd4;
             case (wa)
                 7'h03: p_kind_en <= wv[8:0];
-                7'h0F: p_ack_to <= wv;
-                7'h04: p_kill <= wv[0];
-                7'h05: p_user <= wv[15:0];
-                7'h06: p_rate <= wv;
+                7'h0F: begin p_ack_to <= wv;  pf_push <= 1'b1;  pf_d <= {8'd19, 8'd0, wv}; end
+                7'h04: begin p_kill <= wv[0];  pf_push <= 1'b1;  pf_d <= {8'd16, 8'd0, wv}; end
+                7'h05: begin p_user <= wv[15:0];  pf_push <= 1'b1;  pf_d <= {8'd17, 8'd0, wv}; end
+                7'h06: begin p_rate <= wv;  pf_push <= 1'b1;  pf_d <= {8'd18, 8'd0, wv}; end
                 7'h07: p_exmac[31:0] <= wv;
                 7'h08: p_exmac[47:32] <= wv[15:0];
                 7'h09: t2t_clear <= wv[0];
@@ -242,7 +260,7 @@ module tr_shell #(
                 default: ;
             endcase
             if (wa >= 7'h10 && wa < 7'h30) begin
-                p_wr_sym <= {1'b0, wo[4:3]};
+                pf_push <= 1'b1;  pf_d <= {5'd0, wo[2:0] + 3'd1, 6'd0, wo[4:3], wv};
                 case (wo[2:0])
                     3'd0: p_fv[32*wo[4:3] +: 32] <= wv;
                     3'd1: p_edge[32*wo[4:3] +: 32] <= wv;
@@ -255,12 +273,15 @@ module tr_shell #(
         end else if (st_pend2 & ~st_pend & lp_room[5]) begin
             st_pend2 <= 1'b0;
             m_push <= 1'b1;
+            // as trsim: peer_ip = late responses, aux = unmatched (both only known to the core: 0)
             m_rec <= {1'b0, lrec(64'd0, K_STATS, 16'd2, 16'd0, 32'd0, 16'd0, 32'd0, n_dec)};
         end else if (st_pend & lp_room[5]) begin
             st_pend <= 1'b0;  st_pend2 <= 1'b1;
             m_push <= 1'b1;
-            m_rec <= {1'b0, lrec(64'd0, K_STATS, 16'd1, 16'd0, n_fills, 16'd0, n_rejects,
-                {log_drops, n_drop, n_gap, n_orders, n_oemsg, n_oe, n_mdmsg, n_md})};
+            // as trsim: peer_ip = OE datagrams in, peer_port = drops, aux = datagrams out; msg u32:
+            // orders, fills, filled qty, rejects, gaps, epochs, timeouts (core: 0), MD datagrams
+            m_rec <= {1'b0, lrec(64'd0, K_STATS, 16'd1, 16'd0, n_oe, n_drop[15:0], n_orders,
+                {n_md, 32'd0, n_epoch, n_gap, n_rejects, n_fillqty, n_fills, n_orders})};
         end
         if (ev_tx) n_orders <= n_orders + 1'b1;
         if (ev_md) begin n_md <= n_md + 1'b1;  n_mdmsg <= n_mdmsg + ev_nmsg; end
@@ -302,14 +323,14 @@ module tr_shell #(
     );
 
     // counters -> uclk (snapshot)
-    localparam integer NW = 20;
+    localparam integer NW = 40;
     reg  [32*NW-1:0] snap = 0, snap_u = 0;
     reg  [11:0]      sc = 12'd0;
     reg              stg = 1'b0;
     always @(posedge clk) begin
         sc <= sc + 1'b1;
         if (&sc) begin
-            snap <= {t_sum, t_cnt, t_mx, t_mn, log_seq, log_drops, n_fillqty, n_rejects, n_fills,
+            snap <= {c_es, c_eb, c_pos, t_sum, t_cnt, t_mx, t_mn, log_seq, log_drops, n_fillqty, n_rejects, n_fills,
                      n_epoch, n_gap, n_drop, n_kill, n_orders, n_oemsg, n_oe, n_mdmsg, n_md, 32'd0};
             stg <= ~stg;
         end
@@ -354,7 +375,7 @@ module tr_shell #(
         end
         if (req) begin
             r_log  <= addr[8:2] == 7'h00 || addr[8:2] == 7'h01;
-            r_hist <= addr[8];
+            r_hist <= addr[8] & ~addr[7];
             case (addr[8:2])
                 7'h02: r_q <= sw(13);
                 7'h03: r_q <= u_logctrl;
@@ -373,7 +394,8 @@ module tr_shell #(
                 7'h34: r_q <= sw(5);   7'h35: r_q <= sw(6);   7'h36: r_q <= sw(7);   7'h37: r_q <= sw(8);
                 7'h38: r_q <= sw(9);   7'h39: r_q <= sw(10);  7'h3A: r_q <= sw(11);  7'h3B: r_q <= sw(12);
                 7'h3C: r_q <= sw(15);  7'h3D: r_q <= sw(16);  7'h3E: r_q <= sw(17);  7'h3F: r_q <= sw(18);
-                default: r_q <= (addr[8:2] >= 7'h10 && addr[8:2] < 7'h30) ? u_par[pidx] : 32'd0;
+                default: r_q <= (addr[8:2] >= 7'h10 && addr[8:2] < 7'h30) ? u_par[pidx] :
+                                (addr[8:7] == 2'b11 && addr[6:2] < 5'd20) ? sw(20 + addr[6:2]) : 32'd0;
             endcase
         end
     end

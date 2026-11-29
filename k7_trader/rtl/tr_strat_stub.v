@@ -10,8 +10,13 @@
 //        a 0x10 decision is logged only when it fires or its reason changed for that symbol
 //   out  ev_v / ev_code: one pulse per evaluation with its decision code, counted by the shell
 //   params (levels, tx_clk): per symbol fv, edge, clip (0 = disabled), max_pos, enable; kill, user,
-//        rate, ack_timeout_us;
-//        p_wr pulses after any parameter write, p_wr_sym = its symbol (4 = global)
+//        rate, ack_timeout_us (the shell's register copies)
+//   in   parameter writes pr_id[7:0] / pr_sym[7:0] / pr_value[31:0], valid/ready, one per register
+//        write (ids 1 fv, 2 edge, 3 clip, 4 max_pos, 5 enable, 16 kill, 17 user, 18 rate,
+//        19 ack_timeout_us; sym 0 for globals); the real core keeps its own copy from these
+//   in   now_ns, now_ms (levels): protocol time, ns = cycles*32/5 and floor(ns / 1e6)
+//   out  pos_o[32s +: 32] (s32), eb_o / es_o[64s +: 64] (s64): position and realised edge per
+//        symbol, sum (fv - px) * qty of buy fills / (px - fv) * qty of sell fills
 // What the stub does: the fair-value rule of architecture.md with clip and max_pos, the position
 // from 'E' responses, and tops marked unknown on a gap / epoch change. Not done here (the HLS
 // core will): the rate limit, the one-outstanding-order-per-symbol limit and the ack timeout.
@@ -40,8 +45,13 @@ module tr_strat_stub (
     input  wire [15:0]  p_user,
     input  wire [31:0]  p_rate,          // max orders per fixed 1 ms window; 0 blocks all
     input  wire [31:0]  p_ack_to,        // ack_timeout_us: outstanding order with no final response
-    input  wire         p_wr,
-    input  wire [2:0]   p_wr_sym
+    input  wire         pr_valid,
+    output wire         pr_ready,
+    input  wire [7:0]   pr_id, pr_sym,
+    input  wire [31:0]  pr_value,
+    input  wire [63:0]  now_ns, now_ms,
+    output wire [127:0] pos_o,
+    output wire [255:0] eb_o, es_o
 );
     `include "tr_defs.vh"
 
@@ -50,7 +60,6 @@ module tr_strat_stub (
     reg [31:0]  bpx [0:3], bqty [0:3], apx [0:3], aqty [0:3];
     reg signed [31:0] pos [0:3];
     reg [31:0]  token = 32'd1;
-    reg [3:0]   pw_pend = 4'd0;
     integer i;
     initial for (i = 0; i < 4; i = i + 1) begin
         bpx[i] = 0; bqty[i] = 0; apx[i] = 0; aqty[i] = 0; pos[i] = 0;
@@ -64,7 +73,22 @@ module tr_strat_stub (
     reg         from_pw = 1'b0;
     reg [1:0]   pw_sym = 2'd0;
 
-    assign s_ready = (st == ST_IDLE) && (pw_pend == 4'd0);
+    assign s_ready  = (st == ST_IDLE) && !pr_valid;
+    assign pr_ready = (st == ST_IDLE);
+    reg signed [63:0] eb [0:3], es [0:3];
+    initial for (i = 0; i < 4; i = i + 1) begin eb[i] = 0; es[i] = 0; end
+    genvar g;
+    generate for (g = 0; g < 4; g = g + 1) begin : o
+        assign pos_o[32*g +: 32] = pos[g];
+        assign eb_o[64*g +: 64] = eb[g];
+        assign es_o[64*g +: 64] = es[g];
+    end endgenerate
+    // realised edge of a fill, two cycles behind (DSP multiply)
+    reg               f1 = 1'b0, f2 = 1'b0, f_buy = 1'b0, f2_buy = 1'b0;
+    reg [1:0]         f_s = 2'd0, f2_s = 2'd0;
+    reg signed [32:0] f_d = 0;
+    reg [31:0]        f_q = 0;
+    reg signed [63:0] f_p = 0;
 
     wire [7:0]  m_type = m[7:0];
     wire [15:0] m_sym  = m[47:32];
@@ -120,17 +144,22 @@ module tr_strat_stub (
     initial for (i = 0; i < 4; i = i + 1) last_code[i] = 4'd0;
     always @(posedge clk) begin
         ev_v <= 1'b0;
-        if (p_wr && p_wr_sym < 3'd4) pw_pend[p_wr_sym[1:0]] <= 1'b1;
+        f2 <= f1;  f2_buy <= f_buy;  f2_s <= f_s;  f1 <= 1'b0;
+        if (f1) f_p <= f_d * $signed({1'b0, f_q});
+        if (f2) begin
+            if (f2_buy) eb[f2_s] <= eb[f2_s] + f_p;
+            else        es[f2_s] <= es[f2_s] + f_p;
+        end
         if (o_valid & o_ready) o_valid <= 1'b0;
         if (l_valid & l_ready) l_valid <= 1'b0;
         case (st)
             ST_IDLE:
-                if (pw_pend != 4'd0) begin
-                    from_pw <= 1'b1;
-                    pw_sym  <= pw_pend[0] ? 2'd0 : pw_pend[1] ? 2'd1 : pw_pend[2] ? 2'd2 : 2'd3;
-                    pw_pend <= pw_pend & ~(pw_pend & (~pw_pend + 1'b1)) |
-                               ((p_wr && p_wr_sym < 3'd4) ? (4'd1 << p_wr_sym[1:0]) : 4'd0);
-                    st <= ST_EVAL;
+                if (pr_valid) begin
+                    // a per-symbol parameter write re-evaluates that symbol (the values are
+                    // read from the shell's copies, which are already updated)
+                    if (pr_sym < 8'd4 && pr_id >= 8'd1 && pr_id <= 8'd5) begin
+                        from_pw <= 1'b1;  pw_sym <= pr_sym[1:0];  st <= ST_EVAL;
+                    end
                 end else if (s_valid) begin
                     from_pw <= 1'b0;
                     m <= s_msg;  tg <= s_tag;  fl <= s_flags;
@@ -144,6 +173,9 @@ module tr_strat_stub (
                 end
                 if (is_e & ~from_pw) begin
                     pos[s] <= (m[15:8] == "B") ? pos[s] + $signed(m[159:128]) : pos[s] - $signed(m[159:128]);
+                    f1 <= 1'b1;  f_buy <= m[15:8] == "B";  f_s <= s;  f_q <= m[159:128];
+                    f_d <= (m[15:8] == "B") ? $signed({1'b0, fv}) - $signed({1'b0, m[127:96]})
+                                            : $signed({1'b0, m[127:96]}) - $signed({1'b0, fv});
                     l_valid <= 1'b1;
                     l_rec <= lrec(64'd0, K_STATE, S_POSITION, tg[15:0], {30'd0, s}, 16'd0,
                                   (m[15:8] == "B") ? pos[s] + m[159:128] : pos[s] - m[159:128], m);
@@ -183,9 +215,9 @@ module tr_strat_stub (
             default: st <= ST_IDLE;
         endcase
         if (rst) begin
-            st <= ST_IDLE;  o_valid <= 1'b0;  l_valid <= 1'b0;  known <= 4'd0;  pw_pend <= 4'd0;
+            st <= ST_IDLE;  o_valid <= 1'b0;  l_valid <= 1'b0;  known <= 4'd0;  f1 <= 1'b0;  f2 <= 1'b0;
             token <= 32'd1;
-            for (i = 0; i < 4; i = i + 1) pos[i] <= 0;
+            for (i = 0; i < 4; i = i + 1) begin pos[i] <= 0; eb[i] <= 0; es[i] <= 0; end
         end
     end
 endmodule

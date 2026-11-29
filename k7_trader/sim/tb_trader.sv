@@ -264,6 +264,8 @@ module tb_trader;
             automatic bq_t e = msg_e("B", 0, 10, 1);
             foreach (e[i]) pl.push_back(e[i]);
             send(udp_frame(16'd9000, 16'd9200, pl));
+            #2000;
+            send(udp_frame(16'd9000, 16'd9200, pl));     // the same again: duplicate, dropped
         end
         #2000;
         // 5. position 10, max 50: buy min(30, 10, 40) = 10
@@ -330,19 +332,22 @@ module tb_trader;
         rd(12'hEC0, v);  if (v != 10) fail($sformatf("MD_DGRAMS %0d", v));
         rd(12'hEC8, v);  if (v != 1) fail($sformatf("OE_DGRAMS %0d", v));
         rd(12'hED0, v);  if (v != n_orders) fail($sformatf("ORDERS %0d", v));
-        rd(12'hED8, v);  if (v != 4) fail($sformatf("RX_DROPS %0d", v));
+        rd(12'hED8, v);  if (v != 5) fail($sformatf("RX_DROPS %0d", v));
         rd(12'hEDC, v);  if (v != 1) fail($sformatf("SEQ_GAPS %0d", v));   // seq 7
         rd(12'hEE0, v);  if (v != 2) fail($sformatf("EPOCH_CHANGES %0d", v));
         rd(12'hEE4, v);  if (v != 1) fail($sformatf("FILLS %0d", v));
         rd(12'hEEC, v);  if (v != 10) fail($sformatf("FILLED_QTY %0d", v));
         rd(12'hEF8, v);  if (v != n_orders) fail($sformatf("T2T_COUNT %0d", v));
+        rd(12'hF80, v);  if (v != 10) fail($sformatf("POS[0] %0d", v));
+        rd(12'hF90, v);  if (v != 60) fail($sformatf("EDGE_BUY[0] lo %0d", v));   // (10100 - 10094) * 10
+        rd(12'hF94, v);  if (v != 0) fail("EDGE_BUY[0] hi");
         begin
             automatic bit [31:0] mn, mx, s, h, tot = 0;
             rd(12'hEF0, mn);  rd(12'hEF4, mx);  rd(12'hEFC, s);
             $display("tick-to-trade (cycles, MD first beat after CDC -> order first beat to MAC): min %0d max %0d mean %0.1f",
                      mn, mx, real'(s) / n_orders);
             if (mn == 0 || mx > 60) fail("t2t range");
-            for (int i = 0; i < 64; i++) begin rd(12'hF00 + 4 * i, h); tot += h; end
+            for (int i = 0; i < 32; i++) begin rd(12'hF00 + 4 * i, h); tot += h; end
             if (tot != n_orders) fail($sformatf("histogram total %0d", tot));
         end
 
