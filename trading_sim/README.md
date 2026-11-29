@@ -24,8 +24,11 @@ folders and copies nothing out of them.
 - `run.sh` without `--native` runs everything in one `hw-cxx:1` container pinned to `--node` (default
   1), because the VM has no g++.
 - `remote.sh` copies only what the run needs to a fresh `~/build/tsim-XXXX` on the host, runs natively
-  under `nice`, fetches the output and removes the remote directory. A trap also kills the remote
-  processes and removes the directory on Ctrl-C or a dropped connection.
+  under `nice`, fetches the output and removes the remote directory. The run starts under `setsid` and
+  records its process group in `$R/pgid`; a normal finish removes that file in the same ssh. On Ctrl-C
+  or a dropped connection, the trap (`remote_cleanup.sh`) signals that group only if the file still
+  exists and every member's cwd or argv is under `$R`, so a reused PGID is never touched. It then
+  removes the directory. Nothing is killed by name or pattern.
 - `remote.sh` refuses to start (exit 2) when:
   - the load is above 2;
   - any bench process (`oec`, `exsim`, `trsim`, `exlog`, `trlog`) is running;

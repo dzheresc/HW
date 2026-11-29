@@ -32,9 +32,10 @@ R=$(ssh -o BatchMode=yes "$HOST" 'mkdir -p ~/build && mktemp -d ~/build/tsim-XXX
 SSH_PID=""
 cleanup() {
   [ -n "$SSH_PID" ] && kill "$SSH_PID" 2>/dev/null
-  # the run's process group only (setsid at start wrote its PGID); TERM, a short grace, KILL, then the directory
-  ssh -o BatchMode=yes "$HOST" "pg=\$(cat '$R/pgid' 2>/dev/null); \
-    if [ -n \"\$pg\" ]; then kill -TERM -- -\$pg 2>/dev/null; sleep 1; kill -KILL -- -\$pg 2>/dev/null; fi; rm -rf '$R'"
+  # Signal the run's process group only if $R/pgid still exists (a normal finish removes it, so a PGID that the
+  # system may have reused is never signalled) and every member of that group really is this run: its cwd or argv
+  # lies under $R. Then TERM, a short grace, KILL, and the directory.
+  ssh -o BatchMode=yes "$HOST" bash -s -- "$R" < "$HERE/remote_cleanup.sh"
 }
 trap 'cleanup; exit 130' INT TERM
 trap cleanup EXIT
@@ -46,7 +47,8 @@ scp -q "$CONFIG" "$HOST:$R/run.conf"
 # in the background + wait: bash runs a trap only after a foreground command returns, but `wait` is interruptible,
 # so Ctrl-C / TERM cleans up at once instead of after the whole run
 # setsid -w: the run is its own session and process group (PGID = the shell that writes it), and ssh still waits
-ssh -o BatchMode=yes "$HOST" "cd $R && setsid -w bash -c 'echo \$\$ > $R/pgid; exec env PORT_BASE=$PB OEC_DIR=$R/oec/$(basename "$OEC_DIR") ./trading_sim/run.sh --native -c $R/run.conf -o $R/out'" &
+# After a normal return the same ssh removes $R/pgid, so the EXIT trap has nothing to signal.
+ssh -o BatchMode=yes "$HOST" "cd $R && setsid -w bash -c 'echo \$\$ > $R/pgid; exec env PORT_BASE=$PB OEC_DIR=$R/oec/$(basename "$OEC_DIR") ./trading_sim/run.sh --native -c $R/run.conf -o $R/out'; rc=\$?; rm -f $R/pgid; exit \$rc" &
 SSH_PID=$!
 wait $SSH_PID
 RC=$?
