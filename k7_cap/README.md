@@ -100,11 +100,15 @@ behind, the ring fills and the FPGA drops, which the statistics show.
 
 ## Simulation
 
-`sim/run_sim.sh` (xsim): XGMII frames with real CRCs (lane 0 and lane 4 starts, 10% bad FCS),
+`sim/run_sim.sh` (Vivado 2024.2 xsim): XGMII frames with real CRCs (lane 0 and lane 4 starts, 10% bad FCS),
 TLPs into a memory model with random backpressure, a host-style consumer that checks every
 record byte for byte against the sent frames, skipping exactly the reported drops. Phase 1
 FCS stripped / bad discarded, phase 2 FCS + bad kept, snaplen 128, slow host (ring full,
 1191 drops, all accounted), phase 3 generator at line rate (60 B): no drops. Prints PASS.
+
+Run it on Linux with Vivado 2024.2 (`VIVADO_BIN` overrides the tool path). The build VM has no gcc, so use
+the Docker recipe in the script header (node:22-bookworm, /opt/Xilinx read-only, host locale-archive,
+libtinfo.so.5 symlink), from the project folder.
 
 ## Build and load (Vivado 2024.2; volatile, flash untouched; the results below were from 2017.4)
 
