@@ -333,12 +333,18 @@ the datagram's first message; it counts messages, starting at 1 in each epoch). 
 expects `seq` 1 again. With `d` = `seq` − expected (signed 32-bit difference, so the counter can
 wrap):
 - `d` = 0: in order, processed.
-- −1024 ≤ `d` ≤ −1 (**behind** by 1..1024): a duplicate or a replay. It is **dropped** and logged
+- −1024 ≤ `d` ≤ −1 (**behind** by 1..1024), except a `seq` = 1 restart as below: a duplicate or a
+  replay. A duplicate is byte-identical, so a `seq` = 1 datagram whose `ts48` equals the stored one is
+  a duplicate too. It is **dropped** and logged
   (kind 0x30 code 0x0119, `peer_ip` = seq received, `peer_port` = expected seq (low 16 bits), `aux` =
   count), because every `'E'` moves the trader's position and a duplicate would count twice.
-- `d` < −1024 (further behind): the exchange restarted (and landed on the same epoch value). It is
+- `d` < −1024 (further behind), **or** `seq` = 1 with `d` < 0 and a header `ts48` different from the
+  one stored from this session's last processed `seq` = 1 datagram (a restart early in the session,
+  before 1024 messages, builds a new datagram with a new timestamp): the exchange restarted (and landed
+  on the same epoch value). It is
   logged (kind 0x30 code 0x011F "OE seq restart", same words), the expected value is resynced to
-  this datagram, and it is **processed**, so no fills are lost.
+  this datagram, and it is **processed**, so no fills are lost. The receiver keeps the `ts48` of the session's last
+  processed `seq` = 1 datagram (48 bits of state) for this test; the stored value resets with the epoch.
 - `d` > 0 (**ahead**): a gap. It is logged (kind 0x30 code 0x011A, `aux` = messages missing) and the
   datagram is processed.
 
@@ -390,7 +396,9 @@ PCIe/register block as kind 0x20 **code 0x0100 "register write"** with `peer_ip`
 record when it is written and a code-2 record when the engine applies it. Register-write records are
 **always** logged, independent of `LOG_CTRL`. Records of a kind disabled in `LOG_CTRL` are not
 generated at all and consume no `log_seq`, so disabling a kind never shows up as a gap; register-write
-records (0x0100) are always generated. The logged writes are exactly the trading registers in
+records (0x0100) are always generated. Records dropped because an internal source queue is full count in `LOG_DROPS` but
+consume no `log_seq` (no gap). So a tool must treat **any** increase of `LOG_DROPS` as loss ("replay not
+exact"), not only a `log_seq` gap; exlog / trlog compare `LOG_DROPS` before and after a drain. The logged writes are exactly the trading registers in
 0xE00–0xFFC (log control included); SPI-flash, REBOOT and the other pre-existing registers are
 **not** logged, so `fpgaflash` cannot flood the log. A `LOG_CTRL` / `LOG_CLEAR` write is logged
 **after** it takes effect, so the record of a `LOG_CLEAR` follows the gap it explains.
