@@ -47,7 +47,7 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
   o.str("--from", from);
   if (o.bad_left("md")) return 2;
   if (!a.empty()) {
-    fprintf(stderr, "usage: oec md [--top] [--check] [--hb] [--duration S] [--count N] [--from IP] [--quiet]\n");
+    fputs(cmd_usage("md").c_str(), stderr);
     return 2;
   }
   uint32_t from_ip = from.empty() ? 0 : parse_ip(from);
@@ -55,8 +55,8 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
   if (fd < 0) return 1;
   // Ready line on stderr, also with --quiet / --top: scripts wait for it before sending (the socket
   // is bound at this point, so nothing sent afterwards is missed).
-  fprintf(stderr, "md: listening on %s:%u%s\n", c.bind_ip.empty() ? "0.0.0.0" : c.bind_ip.c_str(), c.md_port,
-          check ? " (L3 check on)" : "");
+  fprintf(stderr, "md: listening on %s:%u%s%s\n", c.bind_ip.empty() ? "0.0.0.0" : c.bind_ip.c_str(), c.md_port,
+          check ? " (L3 check on)" : "", dur > 0 || count ? "" : " (Ctrl-C to stop)");
   g_log.event(tp::kLogState, kStStart, c.md_port, 0, 0);
 
   uint64_t dgrams = 0, msgs = 0, hbs = 0, gaps = 0, missing = 0, resets = 0, bad = 0, mismatches = 0, backwards = 0;

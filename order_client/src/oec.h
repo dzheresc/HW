@@ -18,7 +18,7 @@ uint64_t mono_ns();  // CLOCK_MONOTONIC, for scheduling only
 
 // ---- options common to all commands -----------------------------------------------------------
 struct Common {
-  std::string host = "10.30.0.1";
+  std::string host;              // sending commands: --host IP | --host default | $OEC_HOST (no silent default)
   uint16_t port = tp::kPortOE;
   uint16_t md_port = tp::kPortMD;
   int src_port = -1;             // OE source port; -1 = kClientSrcPortBase + user (session key)
@@ -139,6 +139,9 @@ int cmd_batch(Common& c, std::vector<std::string>& args);
 int cmd_flow(Common& c, std::vector<std::string>& args);
 int cmd_md(Common& c, std::vector<std::string>& args);
 int cmd_logdump(std::vector<std::string>& args);
+// Usage text of one command ("buy", "flow", ...): the one source for `oec CMD --help` and the
+// commands' own usage errors. Empty for an unknown command.
+std::string cmd_usage(const std::string& cmd);
 
 // Option parsing helper: removes "--name value" / "--flag" from args.
 struct Opts {

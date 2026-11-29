@@ -88,7 +88,9 @@ On oldgamer, as root (passwordless sudo). The ssh launch must not hold the chann
 Run everything from the session directory, each process with its **own** `--log`, because processes running at the same time must not share a log file. tmux keeps the windows visible: `tmux new -s bench`.
 
     mkdir -p ~/$R && cd ~/$R      # $S set as at the top: the same session name as on oldgamer
-    OEC=~/oec/bin/oec          # defaults: --host 10.30.0.1 --port 9000 --md-port 9100
+    OEC=~/oec/bin/oec
+    export OEC_HOST=10.30.0.1  # the KU5P exchange: sending commands refuse to run without a target
+                               # (or give --host 10.30.0.1 / --host default each time); --port 9000 --md-port 9100
 
 1. **Market data first** (window 1). Start it before any order, otherwise its L3 check is off ("joined mid-stream").
 

@@ -468,10 +468,7 @@ int cmd_flow(Common& c, std::vector<std::string>& a) {
   if (o.bad_left("flow")) return 2;
   if (!f.mid) f.mid = f.band_base + tp::kBandTicks / 2;  // default: middle of the band
   if (!a.empty() || f.rate <= 0 || f.depth == 0 || f.depth > 64 || f.size == 0 || f.spread == 0 || f.syms.empty()) {
-    fprintf(stderr, "usage: oec flow [--syms 0,1] [--mid T] [--band-base T] [--spread T>=1] [--depth 1..64]\n"
-                    "                [--size Q] [--rate MSG/S] [--duration S] [--walk-hz F] [--replace 0..1]\n"
-                    "                [--seed N] [--no-cleanup] [--stats-ms N] [-v]\n"
-                    "       oec flow --replay file.csv [--cleanup] [-v]\n");
+    fputs(cmd_usage("flow").c_str(), stderr);
     return 2;
   }
   Flow fl(c, f);

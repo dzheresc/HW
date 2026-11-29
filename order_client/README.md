@@ -34,7 +34,7 @@ This produces `build/oec` and `build/oec-stub`, both static, so they run on zlab
 
     oec [common options] COMMAND ...
 
-Common options: `--host IP` (10.30.0.1), `--port N` (9000), `--md-port N` (9100), `--bind IP` (local address, e.g. 10.30.0.2 on zlab), `--src-port N` (9000 + user), `--user N` (1; flow 2), `--tick T` (0.01), `--log FILE` (`oec-<date>.log`, appended), `--no-log`, `--wait MS` (200), `--timeout MS` (1000), `--quiet`.
+Common options: `--host IP` (the target exchange; **required for sending commands**, see below), `--port N` (9000), `--md-port N` (9100), `--bind IP` (local address, e.g. 10.30.0.2 on zlab), `--src-port N` (9000 + user), `--user N` (1; flow 2), `--tick T` (0.01), `--log FILE` (`oec-<date>.log`, appended), `--no-log`, `--wait MS` (200), `--timeout MS` (1000), `--quiet` (`-q`). `oec COMMAND --help` prints that command's options without running it.
 
 | command | what |
 |---|---|
@@ -47,6 +47,7 @@ Common options: `--host IP` (10.30.0.1), `--port N` (9000), `--md-port N` (9100)
 | `log-dump [--offset NS] FILE [[--offset NS] FILE ...] [--kind 1,2] [--comp ex,tr,cl] [--rel] [--no-merge] [--raw]` | decode and merge logs |
 
 - **Numbers** are decimal (a leading zero is not octal: `010` = 10), or hex with an explicit `0x`; trailing junk is an error.
+- **Target:** buy/sell/cancel/batch/flow send only to an explicit target: `--host IP`, `--host default` (10.30.0.1, the KU5P exchange on zlab `ens6`), or the environment variable `OEC_HOST`. Without one they refuse (exit 2) before opening a log or a socket, so a bare `oec flow` can't send anywhere by accident. The target used is printed on stderr. `md` only listens; with no `--duration`/`--count` it says `(Ctrl-C to stop)`.
 - **SYM** is the numeric symbol id (0..3). **PRICE** is integer ticks, or a decimal price that must be a multiple of `--tick` (`12.34` = 1234 ticks at the default 0.01). Output shows ticks with the decimal price in parentheses: `10125(101.25)`.
 - **Users:** 1 for manual commands, 2 for flow (both changed with `--user`); bots use 100+.
 - **Token:** if not given, a per-run counter seeded from the clock (milliseconds × 4096).
@@ -77,7 +78,7 @@ The mid moves ±1 tick at random, `--walk-hz` times per second per symbol. The l
 - **Rejected cancel:** a `'J'` `'R'` to a cancel means the order is gone. Any other `'J'` keeps the order, which is retried later. After 3 rejected cancels the order is left alone and reported.
 - **Cleanup:** when the run ends (`--no-cleanup` skips this), every open order is canceled, including orders acked during cleanup, until nothing is open or nothing has progressed for max(2 s, 2 × `--timeout`). A cleanup that leaves orders open says how many and why (never acked, cancel unanswered, cancel rejected 3×), logs 0x30 code 10, and exits 1.
 
-Options: `--syms 0,1` (0), `--mid T` (band middle), `--band-base T` (10000), `--spread T` (2), `--depth N` (5), `--size Q` (10; each order is random in size/2 .. 1.5·size), `--rate MSG/S` (100), `--duration S` (10), `--walk-hz F` (5), `--replace F` (1.0), `--seed N` (clock; see Determinism below), `-v` (print every message). Flow trades as user 2 (source port 9002) unless `--user` is given.
+Options: `--syms 0,1` (0), `--mid T` (band middle), `--band-base T` (10000), `--spread T` (2), `--depth N` (5), `--size Q` (10; each order is random in size/2 .. 1.5·size), `--rate MSG/S` (100), `--duration S` (10), `--walk-hz F` (5), `--replace F` (1.0), `--seed N` (clock; see Determinism below), `-v` / `--verbose` (print every message). Flow trades as user 2 (source port 9002) unless `--user` is given.
 
 Replay CSV:
 
@@ -150,7 +151,7 @@ Event codes:
 
 ## Status
 
-- `test/regress.sh`: 20 cases against `oec-stub` (fault injection), all pass; 10 runs in a row clean on node 0.
+- `test/regress.sh`: 22 cases against `oec-stub` (fault injection), all pass (4 parallel runs on node 0, 2026-11-29).
 - `test/e2e-exsim.sh EXSIM [OUT] [SECONDS]`: end to end against `exsim` (ku5p_exchange/model, tx-model e3bc3e6) on localhost ports 29000/29100. All 22 checks pass (2026-11-29, node 0):
   - every command: DAY rest, IOC full fill (no `'C'`), IOC partial (`'E'` then `'C'` `'I'`), rejects P/S/Q/H/W/R, cancel `'C'` `'U'`, halt/resume, batch, replay, and CLEAR (`'C'` `'K'` to the live session, MD epoch change);
   - flow for 60 s at 1000 msg/s on 4 symbols, with an IOC taker (user 3, 20/s): 30168 O and 29716 X at 994 msg/s, 1047 fills, 0 timeouts, nothing open after cleanup, exsim `live 0` and `drops 0`. The 3 `'J'` `'R'` were cancels racing a full fill;

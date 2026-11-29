@@ -82,7 +82,7 @@ int cmd_order(Common& c, uint8_t side, std::vector<std::string>& a) {
   if (o.bad_left(side == tp::kBuy ? "buy" : "sell")) return 2;
   uint32_t sym, qty, px;
   if (a.size() != 2 || !parse_u32(a[0], sym) || sym > 0xffff || !parse_qty_px(a[1], qty, px)) {
-    fprintf(stderr, "usage: oec %s SYM QTY@PRICE [--ioc] [--user N] [--token T]\n", side == tp::kBuy ? "buy" : "sell");
+    fputs(cmd_usage("buy").c_str(), stderr);
     return 2;
   }
   if (!have_tok) tok = next_token();
@@ -109,7 +109,7 @@ int cmd_cancel(Common& c, std::vector<std::string>& a) {
   if (o.bad_left("cancel")) return 2;
   uint32_t sym, ref;
   if (a.size() != 2 || !parse_u32(a[0], sym) || sym > 0xffff || !parse_u32(a[1], ref)) {
-    fprintf(stderr, "usage: oec cancel SYM REF [--user N] [--token T]\n");
+    fputs(cmd_usage("cancel").c_str(), stderr);
     return 2;
   }
   if (!have_tok) tok = next_token();
@@ -156,7 +156,7 @@ int cmd_batch(Common& c, std::vector<std::string>& a) {
   o.dbl("--rate", rate);
   if (o.bad_left("batch")) return 2;
   if (a.size() != 1 || pack < 1 || pack > uint32_t(tp::kMaxMsgsPerDgram)) {
-    fprintf(stderr, "usage: oec batch file.csv [--pack 1..40] [--rate MSG_PER_S (10000; 0 = unpaced)]\n");
+    fputs(cmd_usage("batch").c_str(), stderr);
     return 2;
   }
   std::ifstream f(a[0]);

@@ -5,7 +5,38 @@
 
 using namespace oec;
 
+static const char* const kLabExchange = "10.30.0.1";  // KU5P lane 2, reached from zlab ens6 (BENCH.md)
+
 static void on_sig(int) { g_stop = 1; }
+
+std::string oec::cmd_usage(const std::string& cmd) {
+  if (cmd == "buy" || cmd == "sell")
+    return "usage: oec [common options] buy|sell SYM QTY@PRICE [--ioc] [--user N] [--token T]\n"
+           "  enter one order (DAY, or IOC with --ioc) and print every response\n";
+  if (cmd == "cancel")
+    return "usage: oec [common options] cancel SYM REF [--user N] [--token T]\n"
+           "  cancel the order with ref REF (from its 'A')\n";
+  if (cmd == "batch")
+    return "usage: oec [common options] batch FILE.csv [--pack 1..40] [--rate MSG_PER_S]\n"
+           "  lines side,symbol,qty,price,tif[,user,token]; --pack: messages per datagram (1);\n"
+           "  --rate: messages/s (10000; 0 = unpaced)\n";
+  if (cmd == "flow")
+    return "usage: oec [common options] flow [--syms 0,1] [--mid T] [--band-base T] [--spread T>=1] [--depth 1..64]\n"
+           "                [--size Q] [--rate MSG/S] [--duration S] [--walk-hz F] [--replace 0..1]\n"
+           "                [--seed N] [--no-cleanup] [--stats-ms N] [-v|--verbose]\n"
+           "       oec [common options] flow --replay FILE.csv [--cleanup] [-v|--verbose]\n"
+           "  defaults: --syms 0 --mid band middle --band-base 10000 --spread 2 --depth 5 --size 10\n"
+           "            --rate 100 --duration 10 --walk-hz 5 --replace 1.0 --seed clock --stats-ms 1000\n";
+  if (cmd == "md")
+    return "usage: oec [common options] md [--top] [--check] [--hb] [--duration S] [--count N] [--from IP]\n"
+           "  --top live top of book; --check L3 book vs every 'Q'; --hb print snapshots;\n"
+           "  --from IP only datagrams from IP; runs until Ctrl-C, --duration or --count\n";
+  if (cmd == "log-dump")
+    return "usage: oec log-dump [--offset NS] FILE [[--offset NS] FILE ...] [--kind 1,2,..] [--comp ex,tr,cl]\n"
+           "                    [--rel] [--no-merge] [--raw]\n"
+           "  --offset NS applies to the next FILE; --rel: seconds from the first record\n";
+  return "";
+}
 
 static void usage() {
   fprintf(stderr,
@@ -17,10 +48,12 @@ static void usage() {
           "  md [--top] [--check] [--hb] [--duration S] [--count N]  market data listener\n"
           "  log-dump [--offset NS] FILE... [--kind ..] [--rel]      decode / merge 64-byte log records\n"
           "common options:\n"
-          "  --host IP (10.30.0.1)  --port N (9000)  --md-port N (9100)  --bind IP  --src-port N\n"
+          "  --host IP|default (required to send: default = 10.30.0.1, or $OEC_HOST)  --port N (9000)  --md-port N (9100)  --bind IP  --src-port N\n"
           "  --user N (1; flow 2)  --tick T (0.01)  --log FILE (oec-<date>.log)  --no-log  --wait MS (200)  --timeout MS (1000)  --quiet\n"
           "PRICE: integer = ticks; with a decimal point = price / tick (12.34 = 1234 ticks at --tick 0.01).\n"
-          "Source port: 9000 + user (users 1..99), else --src-port.\n");
+          "  -q (= --quiet)\n"
+          "Source port: 9000 + user (users 1..99), else --src-port.\n"
+          "oec COMMAND --help prints the command's options.\n");
 }
 
 int main(int argc, char** argv) {
@@ -44,6 +77,19 @@ int main(int argc, char** argv) {
   }
   std::string cmd = a[ci];
   a.erase(a.begin() + ci);
+  // oec CMD --help: the command's usage, before any log file or socket is opened (md and flow
+  // would otherwise start running).
+  for (auto& x : a)
+    if (x == "--help" || x == "-h") {
+      std::string u = cmd_usage(cmd);
+      if (u.empty()) {
+        fprintf(stderr, "oec: unknown command %s\n", cmd.c_str());
+        usage();
+        return 2;
+      }
+      fputs(u.c_str(), stdout);
+      return 0;
+    }
   if (cmd == "log-dump") return cmd_logdump(a);
 
   Common c;
@@ -72,6 +118,23 @@ int main(int argc, char** argv) {
   bool user_given = false;
   for (int i = 1; i < argc; i++) user_given = user_given || !strcmp(argv[i], "--user") || !strncmp(argv[i], "--user=", 7);
   if (cmd == "flow" && !user_given) c.user = 2;
+  // Sending commands need an explicit target: --host IP, --host default (the lab exchange) or
+  // $OEC_HOST. There is no silent default, so a bare `oec flow` can't send anywhere by accident.
+  const bool sends = cmd == "buy" || cmd == "sell" || cmd == "cancel" || cmd == "batch" || cmd == "flow";
+  if (sends) {
+    std::string how = "--host";
+    if (c.host.empty()) {
+      const char* e = getenv("OEC_HOST");
+      if (e && *e) c.host = e, how = "OEC_HOST";
+    }
+    if (c.host.empty()) {
+      fprintf(stderr, "oec %s: no target exchange: give --host IP (or --host default = %s, the KU5P on zlab ens6),\n"
+                      "  or set OEC_HOST. Nothing was sent.\n", cmd.c_str(), kLabExchange);
+      return 2;
+    }
+    if (c.host == "default") c.host = kLabExchange, how += " default";
+    if (!c.quiet) fprintf(stderr, "oec %s: target %s:%u (%s)\n", cmd.c_str(), c.host.c_str(), c.port, how.c_str());
+  }
   // Fixed source port 9000 + user (protocol.md "Sessions"): the exchange keys sessions by source
   // port and frees them only at CLEAR. 9100 is the MD port, so users >= 100 need --src-port.
   if (c.src_port < 0 && (cmd == "buy" || cmd == "sell" || cmd == "cancel" || cmd == "batch" || cmd == "flow")) {
