@@ -461,7 +461,7 @@ static void test_clear() {
   CHECK(h.out.new_epoch);
   CHECK_EQ(h.me.epoch(), 2);
   CHECK_EQ(h.oe_types(), std::string("CCCCCC"));
-  CHECK_EQ(h.md_types(), std::string("XQXXXXXQ"));
+  CHECK_EQ(h.md_types(), std::string("XXXXXXQQ"));       // all cancels first, then one Q per symbol
   // symbol 0 first, then symbol 1: bids best first (c, d at 1450, then b), then asks (a, f at 1500)
   std::vector<uint32_t> refs;
   for (auto& o : h.out.oe) refs.push_back(o.msg.canceled.order_ref);
@@ -472,11 +472,11 @@ static void test_clear() {
     CHECK_EQ(h.out.oe[i].dst, tags[i]);
     CHECK_EQ(h.out.oe[i].msg.canceled.reason, tp::kCxlKilled);
     CHECK_EQ(h.out.oe[i].msg.canceled.token, toks[i]);   // the order's own token
-    CHECK_EQ(h.out.md[i < 1 ? 0 : i + 1].md_cancel.order_ref, refs[i]);
+    CHECK_EQ(h.out.md[i].md_cancel.order_ref, refs[i]);
   }
   CHECK_EQ(h.out.oe[4].msg.canceled.qty, 1u);            // a had 1 left
-  CHECK_EQ(h.out.md[1].md_top.flags, 0);
-  CHECK_EQ(h.out.md[1].md_top.symbol, 0);
+  CHECK_EQ(h.out.md[6].md_top.flags, 0);
+  CHECK_EQ(h.out.md[6].md_top.symbol, 0);
   CHECK_EQ(h.out.md[7].md_top.symbol, 1);
   CHECK_EQ(h.out.log.back().kind, tp::kLogState);
   CHECK_EQ(h.out.log.back().code, kEvClear);

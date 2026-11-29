@@ -349,11 +349,11 @@ void MatchEngine::cancel(const tp::Cancel& x, Tag tag, uint64_t now, Output& out
 
 void MatchEngine::do_clear(const tp::Msg& in, uint64_t now, Output& out) {
   const uint32_t n = live_;
-  // Old epoch: symbols ascending, bids then asks, best price first, oldest first; then one 'Q' per symbol
-  // that had orders.
+  // Old epoch: symbols ascending, bids then asks, best price first, oldest first.
+  bool had[tp::kNumSymbols] = {};
   for (uint16_t sym = 0; sym < tp::kNumSymbols; sym++) {
     Sym& S = sym_[sym];
-    const tp::MdTop before = top(sym, now);
+    had[sym] = S.bid.count || S.ask.count;
     for (int side = 0; side < 2; side++) {
       const bool bid = side == 0;
       Side& sd = bid ? S.bid : S.ask;
@@ -384,9 +384,10 @@ void MatchEngine::do_clear(const tp::Msg& in, uint64_t now, Output& out) {
         release(s);
       }
     }
-    const tp::MdTop after = top(sym, now);
-    if (!same_top(before, after)) emit_md(as_msg(after), now, out);
   }
+  // then one 'Q' per symbol that had orders, after all the cancels (protocol.md "CLEAR")
+  for (uint16_t sym = 0; sym < tp::kNumSymbols; sym++)
+    if (had[sym]) emit_md(as_msg(top(sym, now)), now, out);
   // New epoch: match id, free list and high-water mark restart; slot generations do not.
   epoch_ = epoch_ >= 255 ? 1 : epoch_ + 1;
   next_match_ = 1;
