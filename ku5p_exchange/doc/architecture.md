@@ -86,9 +86,9 @@ Three new projects, each a self-contained folder in HW (protocol: `doc/protocol.
     protocol.md), and `now_ms = floor(now_ns / 10^6)`. Both are latched **once per input message and
     once per parameter write**; every time rule (rate windows, ack timeout) uses that latched value.
     The C++ model takes it as its `now` argument, so a TB passes the model the same value.
-  - params: a stream of writes `{id, sym, value}` (id: 1 fv, 2 edge, 3 clip, 4 max_pos, 5 enable, 16
-    kill, 17 user, 18 rate, 19 ack_timeout_us), one per BAR0 write (register map: `k7_trader/README.md`);
-    the core keeps its own copy of the values.
+  - params: a stream of writes `{id, sym, value}` (id: 1 fv, 2 edge, 3 clip, 4 max_pos, 5 enable with
+    sym 0..3; 16 kill, 17 user, 18 rate, 19 ack_timeout_us, global), one per BAR0 write (register map:
+    `k7_trader/README.md`; the same ids in R3's shell); the core keeps its own copy of the values.
   - exports: `pos[s]` (s32) and `edge_buy[s]` / `edge_sell[s]` (s64), read by the shell's counters.
 - **Triggers:** every `'Q'` (sequenced or snapshot) evaluates its symbol; a per-symbol parameter write
   evaluates that symbol, a global write every symbol in ascending order. An order completing does not

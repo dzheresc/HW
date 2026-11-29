@@ -14,10 +14,11 @@ $(OBJ)/trsim: trsim.cpp $(MODEL) | $(OBJ)
 	$(CXX) $(CXXFLAGS) -o $@ trsim.cpp strategy.cpp
 $(OBJ):
 	mkdir -p $@
-test: $(OBJ)/test_strategy $(OBJ)/fuzz_strategy
+test: $(OBJ)/test_strategy $(OBJ)/fuzz_strategy $(OBJ)/trsim
 	$(OBJ)/test_strategy
 	$(OBJ)/fuzz_strategy -n 2000000 -seed 1
 	$(OBJ)/fuzz_strategy -n 1000000 -seed 2 -shrink 1
+	./test_trsim.sh $(OBJ)/trsim
 clean:
 	rm -rf $(OBJ)
 .PHONY: all test clean

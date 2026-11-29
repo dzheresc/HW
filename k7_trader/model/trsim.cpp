@@ -70,6 +70,7 @@ enum : uint16_t {
   kEvMdGap = 0x0118,     // kind 0x30: MD seq gap, peer_ip = seq received, peer_port = expected (low 16), aux = lost
   kEvOeDup = 0x0119,     // kind 0x30: OE response datagram behind the expected seq (duplicate/replay): dropped
   kEvOeGap = 0x011A,     // kind 0x30: OE response seq ahead of the expected one: logged, still processed
+  kEvOeRestart = 0x011F, // kind 0x30: OE response seq more than 1024 behind: exchange restart, resync, processed
 };
 enum : uint16_t { kEvHdrIn = 1, kEvHdrOut = 2, kEvStats = 1, kEvStatsDecisions = 2 };
 
@@ -101,7 +102,7 @@ struct TrSim {
   uint8_t oe_epoch = 0;     // OE responses: epoch and next expected per-session response seq
   uint32_t oe_expect = 1;
   bool have_oe = false;
-  uint32_t oe_dups = 0, oe_gaps = 0;
+  uint32_t oe_dups = 0, oe_gaps = 0, oe_restarts = 0;
   uint8_t epoch = 0;
   uint32_t expect = 0;
   uint32_t md_dgrams = 0, oe_rx = 0, tx = 0, drops = 0;
@@ -235,7 +236,13 @@ struct TrSim {
     if (!have_oe || h.epoch != oe_epoch) { have_oe = true; oe_epoch = h.epoch; oe_expect = 1; }
     if (h.count) {
       const int32_t d = int32_t(h.seq - oe_expect);
-      if (d < 0) {
+      if (d < -1024) {  // far behind: the exchange restarted on the same epoch value; resync and deliver
+        oe_restarts++;
+        tp::LogRecord r = rec(tp::kLogError, kEvOeRestart, ts);
+        r.dgram_id = id; r.peer_ip = h.seq; r.peer_port = uint16_t(oe_expect); r.aux = h.count;
+        write(r);
+        if (!quiet) std::printf("!! OE response seq restart: seq %u, expected %u: resynced\n", h.seq, oe_expect);
+      } else if (d < 0) {
         oe_dups++;
         tp::LogRecord r = rec(tp::kLogError, kEvOeDup, ts);
         r.dgram_id = id; r.peer_ip = h.seq; r.peer_port = uint16_t(oe_expect); r.aux = h.count;
@@ -284,9 +291,9 @@ struct TrSim {
     write(d);
     if (log) fflush(log);
     if (print) {
-      std::printf("stats: orders %u fills %u qty %u rejects %u gaps %u epochs %u timeouts %u late %u unmatched %u md %u drops %u oe dup %u gap %u |",
+      std::printf("stats: orders %u fills %u qty %u rejects %u gaps %u epochs %u timeouts %u late %u unmatched %u md %u drops %u oe dup %u gap %u restart %u |",
                   s.orders, s.fills, s.filled_qty, s.rejects, s.gaps, s.epochs, s.timeouts, s.late, s.unmatched, md_dgrams, drops,
-                  oe_dups, oe_gaps);
+                  oe_dups, oe_gaps, oe_restarts);
       for (uint16_t k = 0; k < tp::kNumSymbols; k++)
         std::printf(" s%u pos %lld edge %lld/%lld", k, (long long)st.position(k), (long long)st.edge_buy(k), (long long)st.edge_sell(k));
       std::printf("\n");

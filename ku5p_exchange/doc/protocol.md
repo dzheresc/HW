@@ -330,13 +330,19 @@ code 0x0118). `SNAPSHOT` datagrams don't advance `seq`; their `'Q'`s refresh the
 ### Received OE responses (trader, `oec`)
 A receiver of OE responses tracks the per-session response `seq` (the header carries the number of
 the datagram's first message; it counts messages, starting at 1 in each epoch). On an epoch change it
-expects `seq` 1 again. A datagram whose `seq` is **behind** the expected value is a duplicate or a
-replay: it is **dropped** and logged (kind 0x30 code 0x0119, `peer_ip` = seq received, `peer_port` =
-expected seq (low 16 bits), `aux` = count), because every `'E'` moves the trader's position and a
-duplicate would count twice. A `seq` **ahead** of the expected value is a gap: it is logged (kind
-0x30 code 0x011A, `aux` = messages missing) and the datagram is still processed. Either way the
-expected value becomes `seq + count` of the last datagram processed. Comparisons use the signed
-32-bit difference, so the counter can wrap.
+expects `seq` 1 again. With `d` = `seq` − expected (signed 32-bit difference, so the counter can
+wrap):
+- `d` = 0: in order, processed.
+- −1024 ≤ `d` ≤ −1 (**behind** by 1..1024): a duplicate or a replay. It is **dropped** and logged
+  (kind 0x30 code 0x0119, `peer_ip` = seq received, `peer_port` = expected seq (low 16 bits), `aux` =
+  count), because every `'E'` moves the trader's position and a duplicate would count twice.
+- `d` < −1024 (further behind): the exchange restarted (and landed on the same epoch value). It is
+  logged (kind 0x30 code 0x011F "OE seq restart", same words), the expected value is resynced to
+  this datagram, and it is **processed**, so no fills are lost.
+- `d` > 0 (**ahead**): a gap. It is logged (kind 0x30 code 0x011A, `aux` = messages missing) and the
+  datagram is processed.
+
+After any processed datagram the expected value is `seq + count`.
 
 ## PCIe register space (both FPGAs)
 The existing BAR0 map of ku5p_pcie / ku5p_10g (KU5P) and k7_link (K7) stays **unchanged**: VERSION,
@@ -382,7 +388,9 @@ PCIe/register block as kind 0x20 **code 0x0100 "register write"** with `peer_ip`
 `aux` = value written. This is separate from the engine's own state records (kind 0x20 codes
 1..0xFF, e.g. "band base set" when the engine applies it), so one band write produces a 0x0100
 record when it is written and a code-2 record when the engine applies it. Register-write records are
-**always** logged, independent of `LOG_CTRL`. The logged writes are exactly the trading registers in
+**always** logged, independent of `LOG_CTRL`. Records of a kind disabled in `LOG_CTRL` are not
+generated at all and consume no `log_seq`, so disabling a kind never shows up as a gap; register-write
+records (0x0100) are always generated. The logged writes are exactly the trading registers in
 0xE00–0xFFC (log control included); SPI-flash, REBOOT and the other pre-existing registers are
 **not** logged, so `fpgaflash` cannot flood the log. A `LOG_CTRL` / `LOG_CLEAR` write is logged
 **after** it takes effect, so the record of a `LOG_CLEAR` follows the gap it explains.
@@ -393,7 +401,9 @@ Event code ranges **on the FPGAs** (ku5p_exchange, k7_trader): **1..0xFF** come 
 kind 0x20 code 0x0101 MD epoch change seen by a receiver (`peer_ip` = old epoch, `aux` = new epoch);
 kind 0x30 codes 0x0110..0x0117 transport drops (ku5p_exchange/README.md table); receivers (trader,
 and `oec`'s own table) also use kind 0x30 code 0x0118 MD seq gap, 0x0119 duplicate OE response
-datagram dropped and 0x011A OE response seq gap ("Received OE responses"). The software
+datagram dropped, 0x011A OE response seq gap and 0x011F OE response seq restart ("Received OE
+responses"); the trader's shell also uses kind 0x30 codes 0x011B bad FCS, 0x011C IP fragment, 0x011D
+RX buffer full and 0x011E kill-gate drop. The software
 components keep their own tables but mirror the FPGA they stand in for: `exsim` uses the exchange's
 codes (core and shell), `trsim` the trader's; `order_client` has its own table in its README. Replay is only exact when there is
 no log sequence gap; replay tools must refuse or warn on gaps.
