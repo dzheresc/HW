@@ -145,6 +145,8 @@ reports locked IP.
 
 **Build:** 21 min on the agentic VM (one NUMA node). Timing met (WNS +0.202 ns, WHS +0.033 ns),
 0 critical warnings. Uses 12.7k LUTs, 18.8k FFs and 165.5 BRAM tiles (37%).
+Rebuilt 2026-11-29 with `timed_build.sh k7_cap_ab 2024.2 0 upgrade_ip build` (node 0): 22 min (upgrade_ip
+32 s, build 21 min 29 s), WNS +0.202 ns, WHS +0.033 ns, 0 critical warnings, 12.7k LUTs, 165.5 BRAM tiles. Not loaded.
 
 **Load:** the card came up as 02:00.0 10ee:7022, Gen2 x4, VER 0x00070000, both SFPs locked. The
 flash still holds k7_cap. `fpgaflash -b k7 reboot` from this bitstream brought the card back
