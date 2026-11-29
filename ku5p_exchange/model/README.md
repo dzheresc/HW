@@ -120,8 +120,11 @@ Known gaps:
   - Shorthands for those writes: `clear`, `halt SYM`, `resume SYM`, `band SYM BASE`, `snap MS`.
   - Also `stats` and `quit`. SIGINT and SIGTERM stop it too; the log is flushed every 100 ms and at
     exit.
-  - The `--md-dest` destinations are lanes 0, 1, … (enabled). An MD_DST_* write reconfigures a lane,
-    and MAC_HI bit 31 enables it.
+  - exsim's MD lanes are its `--md-dest` destinations, numbered 0, 1, … and enabled; the BAR0 reset
+    destinations (lanes 1 and 2 → K7 and zlab) don't apply to a software exchange. An MD_DST_* write
+    reconfigures a lane, and MAC_HI bit 31 enables it. A lane configured through the registers follows
+    the zero-MAC rule (enabled with an all-zero MAC → not sent); a `--md-dest` destination has no MAC,
+    so the rule doesn't apply to it.
 - Datagram validation as in protocol.md: magic OE, version 2, count ≤ 40, payload = 16 + 32 × count.
   Anything else is dropped with a kind 0x30 record and no `'J'`.
 - Sessions: 16 entries keyed by (lane, source IPv4, source UDP port). An entry is created by the first

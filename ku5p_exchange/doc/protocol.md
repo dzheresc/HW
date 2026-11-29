@@ -286,7 +286,7 @@ then, after **all** the cancels of **every** symbol, one `'Q'` per symbol that h
 order (old epoch), so the MD of a CLEAR is `X X … X Q Q …`, never interleaved per symbol. Then: epoch +1, MD seq, match id, the free
 list and high-water mark, the session table (it lives in the RTL front end, which `CLEAR` resets too)
 and per-session OE seq all restart. Slot generations, timestamps and log sequence numbers do **not**
-restart.
+restart, and the band bases and halt states are left unchanged.
 
 ### Datagram validation and overload
 - Accepted only if: IPv4 with IHL = 5, IP total length = 20 + UDP length, not fragmented, UDP to 9000 (OE), `magic` = OE,
@@ -324,8 +324,25 @@ restart.
 On the MD port 9100, accept only `magic` = MD and `version` = 2; drop anything else arriving on 9100
 with a log record. (OE responses arrive on the receiver's own OE source port: 9200 on the trader,
 9000 + user (or `--src-port`) on `oec`, and are validated as OE.)
-Track `epoch` (a change: all tops unknown, expect `seq` 1) and `seq` (gap: tops unknown, log 0x30).
-`SNAPSHOT` datagrams don't advance `seq`; their `'Q'`s refresh the tops.
+Track `epoch` (a change: all tops unknown, expect `seq` 1) and `seq` (gap: tops unknown, log 0x30
+code 0x0118). `SNAPSHOT` datagrams don't advance `seq`; their `'Q'`s refresh the tops.
+
+### Received OE responses (trader, `oec`)
+A receiver of OE responses tracks the per-session response `seq` (the header carries the number of
+the datagram's first message; it counts messages, starting at 1 in each epoch). On an epoch change it
+expects `seq` 1 again. With `d` = `seq` − expected (signed 32-bit difference, so the counter can
+wrap):
+- `d` = 0: in order, processed.
+- −1024 ≤ `d` ≤ −1 (**behind** by 1..1024): a duplicate or a replay. It is **dropped** and logged
+  (kind 0x30 code 0x0119, `peer_ip` = seq received, `peer_port` = expected seq (low 16 bits), `aux` =
+  count), because every `'E'` moves the trader's position and a duplicate would count twice.
+- `d` < −1024 (further behind): the exchange restarted (and landed on the same epoch value). It is
+  logged (kind 0x30 code 0x011F "OE seq restart", same words), the expected value is resynced to
+  this datagram, and it is **processed**, so no fills are lost.
+- `d` > 0 (**ahead**): a gap. It is logged (kind 0x30 code 0x011A, `aux` = messages missing) and the
+  datagram is processed.
+
+After any processed datagram the expected value is `seq + count`.
 
 ## PCIe register space (both FPGAs)
 The existing BAR0 map of ku5p_pcie / ku5p_10g (KU5P) and k7_link (K7) stays **unchanged**: VERSION,
@@ -371,7 +388,9 @@ PCIe/register block as kind 0x20 **code 0x0100 "register write"** with `peer_ip`
 `aux` = value written. This is separate from the engine's own state records (kind 0x20 codes
 1..0xFF, e.g. "band base set" when the engine applies it), so one band write produces a 0x0100
 record when it is written and a code-2 record when the engine applies it. Register-write records are
-**always** logged, independent of `LOG_CTRL`. The logged writes are exactly the trading registers in
+**always** logged, independent of `LOG_CTRL`. Records of a kind disabled in `LOG_CTRL` are not
+generated at all and consume no `log_seq`, so disabling a kind never shows up as a gap; register-write
+records (0x0100) are always generated. The logged writes are exactly the trading registers in
 0xE00–0xFFC (log control included); SPI-flash, REBOOT and the other pre-existing registers are
 **not** logged, so `fpgaflash` cannot flood the log. A `LOG_CTRL` / `LOG_CLEAR` write is logged
 **after** it takes effect, so the record of a `LOG_CLEAR` follows the gap it explains.
@@ -380,7 +399,11 @@ Event code ranges **on the FPGAs** (ku5p_exchange, k7_trader): **1..0xFF** come 
 (engine or strategy; tables in each component's README); **0x0100..0xFFFF** come from the RTL shell
 (front end, back end, registers, logger). Shell codes: kind 0x20 code 0x0100 register write (above);
 kind 0x20 code 0x0101 MD epoch change seen by a receiver (`peer_ip` = old epoch, `aux` = new epoch);
-kind 0x30 codes 0x0110..0x0117 transport drops (ku5p_exchange/README.md table). The software
+kind 0x30 codes 0x0110..0x0117 transport drops (ku5p_exchange/README.md table); receivers (trader,
+and `oec`'s own table) also use kind 0x30 code 0x0118 MD seq gap, 0x0119 duplicate OE response
+datagram dropped, 0x011A OE response seq gap and 0x011F OE response seq restart ("Received OE
+responses"); the trader's shell also uses kind 0x30 codes 0x011B bad FCS, 0x011C IP fragment, 0x011D
+RX buffer full and 0x011E kill-gate drop. The software
 components keep their own tables but mirror the FPGA they stand in for: `exsim` uses the exchange's
 codes (core and shell), `trsim` the trader's; `order_client` has its own table in its README. Replay is only exact when there is
 no log sequence gap; replay tools must refuse or warn on gaps.

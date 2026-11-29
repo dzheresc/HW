@@ -579,12 +579,16 @@ static void test_ctrl() {
   CHECK_EQ(h.out.md[2].md_top.flags, tp::kTopAskValid);
   CHECK_EQ(h.out.md[2].md_top.ask_px, 3100u); CHECK_EQ(h.out.md[2].md_top.ask_qty, 4u);
   CHECK_EQ(h.out.md[0].md_top.flags, 0); CHECK_EQ(h.out.md[0].md_top.ts, h.now);
+  ctrl(kCtrlHalt, 3, 1);
   ctrl(kCtrlClear);
   CHECK(h.out.new_epoch); CHECK(!h.out.snapshot);
+  CHECK_EQ(h.me.band_base(2), 3000u);                      // CLEAR leaves band bases and halt states alone
+  CHECK(h.me.halted(3));
   CHECK_EQ(h.md_types(), std::string("XQ"));
   CHECK_EQ(h.out.log.back().kind, tp::kLogState); CHECK_EQ(h.out.log.back().code, kEvClear);
   CHECK_EQ(h.out.log.back().peer_ip, 1u); CHECK_EQ(h.out.log.back().aux, 1u); CHECK_EQ(h.out.log.back().port, 2);
   CHECK_EQ(h.out.log.back().msg[0], 'K');
+  ctrl(kCtrlHalt, 3, 0);
   // LogOptions off: only the engine's state / error events, as the HLS core's log_out
   h.me.log_opts.copies = false;
   h.me.log_opts.decisions = false;
