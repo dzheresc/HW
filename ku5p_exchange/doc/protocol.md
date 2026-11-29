@@ -308,7 +308,8 @@ restart.
   input message carry the same `ts`: the engine's clock latched when it **starts** processing that
   input message (the C++ model takes it as a call argument; HLS-vs-model comparisons mask `ts` and
   check instead that all outputs of one input share one value).
-- Log `aux` latency (counted cycles of the component's core clock): from the RX first beat of the
+- Log `aux` latency (counted cycles of the component's core clock; `order_client` and the software
+  tools `exsim` / `trsim`, which have no cycle clock, use **ns**): from the RX first beat of the
   datagram that carried the input message to the TX first beat of the datagram that carries the
   first output it caused (exchange: first OE response; trader: the order). 0 when not applicable.
 - **FCS hold (exchange and trader):** a received datagram's messages are released to the core only
@@ -363,8 +364,15 @@ datagram's header record (0x05) comes immediately before its message records. **
 records are logged once (when the engine emits them) and linked to their datagram(s) by `dgram_id`;
 the output header record is written when the datagram is flushed, so it may follow its message
 records, and MD gets one header record per destination copy (all with the same `dgram_id`). Every PCIe write that changes
-behaviour (band, halt, `CLEAR`, MD destinations, trader parameters, log control) is logged as kind
-0x20 with address and value (`peer_ip` = address, `aux` = value). Replay is only exact when there is
+behaviour (band, halt, `CLEAR`, MD destinations, trader parameters, log control) is logged by the
+PCIe/register block as kind 0x20 **code 0x0100 "register write"** with `peer_ip` = BAR0 offset and
+`aux` = value written. This is separate from the engine's own state records (kind 0x20 codes
+1..0xFF, e.g. "band base set" when the engine applies it), so one band write produces a 0x0100
+record when it is written and a code-2 record when the engine applies it. Register-write records are
+**always** logged, independent of `LOG_CTRL`. The logged writes are exactly the trading registers in
+0xE00–0xFFC (log control included); SPI-flash, REBOOT and the other pre-existing registers are
+**not** logged, so `fpgaflash` cannot flood the log. A `LOG_CTRL` / `LOG_CLEAR` write is logged
+**after** it takes effect, so the record of a `LOG_CLEAR` follows the gap it explains. Replay is only exact when there is
 no log sequence gap; replay tools must refuse or warn on gaps.
 
 Required coverage, all enabled by default:
@@ -391,7 +399,20 @@ Required coverage, all enabled by default:
   k7_cap capture / ku5p_ddr DMA). The host writes ring base and size; the FPGA writes records and
   a head pointer to host memory; the host advances the tail in BAR0. v2 is needed before the flow
   mode runs at full rate with full logging.
-- `LOG_CTRL` has one enable bit per kind (all on after reset) and a `LOG_CLEAR` bit.
+- Log registers (BAR0, same offsets on both FPGAs):
+
+  | offset | name | access | meaning |
+  |---|---|---|---|
+  | 0xE00 | `LOG_COUNT` | RO | complete records waiting, including the head record while it is partly read; reading it restarts the head at word 0 |
+  | 0xE04 | `LOG_DATA` | RO | (32-bit reads only) next 32-bit word of the head record (little-endian word order); the record pops on its 16th word; 0 and no advance when empty |
+  | 0xE08 | `LOG_DROPS` | RO | records dropped because the FIFO was full, cumulative since reset or `LOG_CLEAR` |
+  | 0xE0C | `LOG_CTRL` | RW | bits 0..8 enable kinds 0x01, 0x02, 0x03, 0x04, 0x05, 0x10, 0x20, 0x30, 0x40 (reset 0x1FF); bit 31 `LOG_CLEAR` (write 1, self-clearing: drops the records queued at that moment and zeroes `LOG_DROPS`; `log_seq` is not reset) |
+  | 0xE28 | `MAGIC` | RO | 0x45584348 "EXCH" (exchange), 0x54524452 "TRDR" (trader) |
+  | 0xE34 | `LOG_SEQ` | RO | last log sequence number assigned |
+
+  The rest of each component's 0xE00–0xFFC map is in its README.
+- VERSION (BAR0 0x004) major (upper 16 bits): **0x0010 ku5p_exchange**, **0x0011 k7_trader**. Host tools
+  refuse a card whose ID / MAGIC / VERSION major don't match.
 
 ### Host side
 
