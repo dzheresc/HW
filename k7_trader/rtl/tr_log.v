@@ -29,15 +29,31 @@ module tr_log #(
     input  wire              clr_v,              // LOG_CLEAR write arrived (one cycle)
     input  wire [511:0]      clr_rec,            //   its register-write record (ts filled in here)
     output wire              clr_busy,
-    output reg  [31:0]       drops = 32'd0,
+    output reg  [31:0]       drops = 32'd0,      // incl. records pushed into a full source FIFO
     output reg  [31:0]       seq_last = 32'd0,
     // user_clk side
     input  wire              uclk, urst,
     input  wire              rd_count,           // read strobe of LOG_COUNT
     input  wire              rd_data,            // read strobe of LOG_DATA
     input  wire              clear,              // LOG_CLEAR
-    output reg  [31:0]       rdata = 32'd0       // valid the cycle after the strobe
+    output reg  [31:0]       rdata = 32'd0,      // valid the cycle after the strobe
+    output wire [31:0]       u_seq, u_drops      // uclk: live LOG_SEQ / LOG_DROPS (handshake CDC, < 0.1 us old)
 );
+    // live copy of {seq_last, drops} into uclk: a free-running handshake
+    wire        hs_rcv;
+    reg         hs_send = 1'b0;
+    reg [63:0]  hs_d = 64'd0;
+    wire [63:0] hs_q;
+    always @(posedge clk) begin
+        if (!hs_send && !hs_rcv) begin hs_send <= 1'b1;  hs_d <= {seq_last, drops}; end
+        else if (hs_send && hs_rcv) hs_send <= 1'b0;
+    end
+    xpm_cdc_handshake #(.DEST_EXT_HSK(0), .DEST_SYNC_FF(2), .SRC_SYNC_FF(2), .WIDTH(64), .INIT_SYNC_FF(0),
+        .SIM_ASSERT_CHK(0)) u_hs (
+        .src_clk(clk), .src_in(hs_d), .src_send(hs_send), .src_rcv(hs_rcv),
+        .dest_clk(uclk), .dest_req(), .dest_ack(1'b0), .dest_out(hs_q));
+    assign u_seq = hs_q[63:32];
+    assign u_drops = hs_q[31:0];
     `include "tr_defs.vh"
 
     wire [NS-1:0]       hv;
@@ -57,6 +73,9 @@ module tr_log #(
             K_STATE: kind_on = en[6];  K_ERROR: kind_on = en[7];  K_STATS: kind_on = en[8];
             default: kind_on = 1'b1;
         endcase
+    endfunction
+    function [3:0] cnt4(input [NS-1:0] x);
+        integer k; begin cnt4 = 0; for (k = 0; k < NS; k = k + 1) cnt4 = cnt4 + x[k]; end
     endfunction
     function rec_on(input [511:0] r, input [8:0] en);
         rec_on = (r[79:72] == K_STATE && r[111:96] == S_PCIE_WRITE) || kind_on(r[79:72], en);
@@ -123,7 +142,8 @@ module tr_log #(
             w_d  <= {sel_r[511:160], seq_last + 1'b1, sel_r[127:72], 8'd2, sel_r[63:0]};
             seq_last <= seq_last + 1'b1;
         end
-        if (w_en && !w_mark && (full || wr_busy) && !clr_v) drops <= drops + 1'b1;
+        if (!clr_v) drops <= drops + ((w_en && !w_mark && (full || wr_busy)) ? 32'd1 : 32'd0)
+                                    + {28'd0, cnt4(push & ~room)};
         if (rst) begin w_en <= 1'b0; end
     end
 

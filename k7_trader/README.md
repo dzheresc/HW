@@ -41,7 +41,7 @@ SFP A TX <- MAC <- TX mux (orders first, whole frames) <- tr_tx <- kill gate <- 
 (32 of 33 edges, 156.25 M edges per second). Timing closes at 6.206 ns, so the HLS core targets
 6.2 ns. The protocol clock counts gated edges: `ns = cycles * 32 / 5`, truncated.
 
-**RX.** Accepted: UDP/IPv4 to our MAC and 10.20.0.1, IHL 5, not fragmented, to port 9100 with
+**RX.** Accepted: UDP/IPv4 to our MAC and 10.20.0.1, IHL 5, IP total length = 20 + UDP length, not fragmented, to port 9100 with
 magic MD or to port 9200 with magic OE, version 2, count <= 40, UDP length field = 8 + 16 + 32 × count,
 the frame at least that long (Ethernet padding ignored), good FCS. Anything else to 9100/9200
 is dropped with one kind 0x30 record and counted; other frames only go to the responder. A
@@ -52,7 +52,7 @@ advance seq. The datagram's first message carries the gap / epoch flags; the cor
 all tops as unknown. OE responses: the header seq is the session's message count of its first
 message, and an epoch change (or the first response) expects 1. A datagram 1..1024 behind the
 expected seq is a duplicate or replay: dropped before the core sees it (0x30 code 0x0119), so a
-fill is never counted twice. Further behind means the exchange restarted on the same epoch value:
+fill is never counted twice. Further behind, or seq 1 while behind, means the exchange restarted on the same epoch value:
 logged (0x011F), the expected seq resyncs to it, and it is delivered. Ahead is a gap (0x011A),
 delivered.
 
@@ -103,15 +103,16 @@ header record (0x05 code 2).
 
 | kind | code | from | event | words |
 |---|---|---|---|---|
-| 0x10 | 1 fired, 2 edge not met, 3 position limit, 4 rate limit, 5 order outstanding, 6 kill switch, 7 disabled, 8 top unknown | core | evaluation of one symbol (every `'Q'`, every parameter write); logged only when it fires or the reason differs from the last one logged for that symbol | `peer_ip` = symbol, `aux` = qty, `msg` = the order (fired) or the `'Q'` |
+| 0x10 | 1 fired, 2 edge not met, 3 position limit, 4 rate limit, 5 order outstanding, 6 kill switch, 7 disabled, 8 top unknown | core | evaluation of one symbol (every `'Q'`, every parameter write); logged only when it fires or the reason differs from the last one logged for that symbol | as architecture.md and the model: `peer_ip` = fv, `peer_port` = side << 8 \| symbol (fired, position limit, rate limit) or symbol, `aux` = qty, `msg` = the order (fired), 0 (top unknown) or the top used |
 | 0x20 | 0x0100 | shell | register write to 0xE00..0xFFC (always logged, whatever LOG_CTRL says; logged after it takes effect) | `peer_ip` = BAR0 offset, `aux` = value |
 | 0x20 | 0x0101 | shell | MD epoch change | `peer_ip` = old epoch, `aux` = new, `msg[0..15]` = header |
-| 0x20 | 3 | core | position change (OE `'E'`) | `peer_ip` = symbol, `aux` = new position, `msg` = the `'E'` |
+| 0x20 | 3 | core | position change (OE `'E'`) | `peer_ip` = new position (s32), `peer_port` = symbol, `aux` = fill qty, `msg` = the `'E'` |
 | 0x30 | 0x0110 bad magic, 0x0111 bad version, 0x0112 bad length, 0x0113 count > 40 (as the exchange); 0x011B bad FCS, 0x011C IP fragment, 0x011D buffer full | shell | datagram to 9100 / 9200 dropped | `peer_ip` / `peer_port` = source, `aux` = UDP length field, `msg[0..15]` = header (as far as received) |
 | 0x30 | 0x0118 | shell | MD seq gap | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = messages lost |
 | 0x30 | 0x0119 | shell | OE response duplicate / replay (seq behind), dropped | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = expected |
 | 0x30 | 0x011A | shell | OE response seq gap (ahead), delivered | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = messages missing |
 | 0x30 | 0x011F | shell | OE response seq restart (more than 1024 behind), resynced and delivered | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = expected |
+| 0x30 | 0x0120 | shell | register write lost (write queue full) | `peer_ip` = BAR0 offset, `aux` = value of the last one lost, `msg` word 0 = WR_LOST total |
 | 0x30 | 0x011E | shell | order dropped by the kill gate | `aux` = `aux` of the order, `msg` = the order |
 | 0x40 | 1 | shell | stats every 100 ms (layout as trsim) | `peer_ip` = OE datagrams in, `peer_port` = RX drops, `aux` = order datagrams out; `msg` u32 0..7 = orders, fills, filled qty, rejects, MD gaps, epoch changes, timeouts (from the core), MD datagrams |
 | 0x40 | 2 | shell | right after code 1 | `peer_ip` = late responses, `aux` = unmatched (both from the core); `msg` u32 0..7 = evaluations per decision code 1..8 (all of them, logged or not) |
@@ -120,7 +121,12 @@ header record (0x05 code 2).
 
 The rest of BAR0 is k7_link's map (0x000..0x0FC spi_regs, 0x400/0x800 buffers, port A 0x200,
 port B 0x240). Reads are answered by the shell's own registers, so a hung core never stalls a
-PIO read. Counters are snapshots taken every 26 µs. Every write in this range is logged as
+PIO read. Counters are snapshots taken every 26 µs; LOG_COUNT, LOG_DATA, LOG_SEQ and
+LOG_DROPS are live. RW registers read back the value the protocol side has **applied**, at most
+about 0.2 µs after it was applied, so a lost write never reads back as written. Values read back
+raw: the core clamps clip to 2^20 − 1 and max_pos to 2^31 − 1 in its own copy. KILL is never
+lost: the protocol side follows the KILL register's level directly, even when the write queue is
+full. Every write in this range is logged as
 kind 0x20 code 0x0100, but only for RW / W registers: writes to RO or reserved offsets are
 ignored and not logged, nor are writes to the k7_link registers below 0xE00 (flash, REBOOT).
 LOG_DATA takes 32-bit reads only.
@@ -129,17 +135,17 @@ LOG_DATA takes 32-bit reads only.
 |---|---|---|---|
 | 0xE00 | LOG_COUNT | R | records queued (0..4096); reading it restarts a partial record at word 0 |
 | 0xE04 | LOG_DATA | R | next word of the head record; the record is popped when its 16th word is read; 0 if empty |
-| 0xE08 | LOG_DROPS | R | records dropped because the FIFO was full, cumulative since reset or LOG_CLEAR (their log seq is skipped) |
+| 0xE08 | LOG_DROPS | R | records dropped, cumulative since reset or LOG_CLEAR, live: FIFO full (their log seq is skipped), or a shell record that found its source queue full (no seq used) |
 | 0xE0C | LOG_CTRL | RW | [8:0] kind enables, reset 0x1FF: bit 0 = 0x01, 1 = 0x02, 2 = 0x03, 3 = 0x04, 4 = 0x05, 5 = 0x10, 6 = 0x20, 7 = 0x30, 8 = 0x40. Writing [31] = 1 (LOG_CLEAR, self-clearing) empties the FIFO and zeroes LOG_DROPS; log seq is not reset, and the LOG_CLEAR write record is the first record after the gap. |
 | 0xE10 | KILL | RW | [0] kill switch (reset 0) |
 | 0xE14 | USER | RW | [15:0] user id in orders (reset 100) |
-| 0xE18 | RATE | RW | max orders per ms, for the core (reset 10) |
+| 0xE18 | RATE | RW | max orders per fixed 1 ms window, for the core (reset 1; 0 blocks all) |
 | 0xE1C / 0xE20 | EX_MAC_LO / HI | RW | exchange MAC, low 32 bits / high 16 bits (reset 02:4B:55:00:02:01) |
 | 0xE24 | T2T_CTRL | W | [0] = 1 clears the tick-to-trade stats and histogram |
 | 0xE28 | MAGIC | R | 0x54524452 "TRDR" |
-| 0xE2C | STATUS | R | [0] SFP A link |
+| 0xE2C | STATUS | R | [0] SFP A link; [1] sticky: a register write was lost (see WR_LOST) |
 | 0xE30 | T2T_SUM_HI | R | high word of the 64-bit sum |
-| 0xE34 | LOG_SEQ | R | last log seq assigned |
+| 0xE34 | LOG_SEQ | R | last log seq assigned (live, not a snapshot) |
 | 0xE38 | EX_IP | RW | exchange IPv4 (reset 0x0A140002) |
 | 0xE3C | ACK_TIMEOUT | RW | `ack_timeout_us` for the core (reset 1000): an outstanding order without a final response is cleared, logged 0x30 and its symbol disabled |
 | 0xE40 + 0x20 s | FV | RW | symbol s = 0..3: fair value (ticks) |
@@ -159,6 +165,7 @@ LOG_DATA takes 32-bit reads only.
 | 0xEE4 | FILLS | R | OE `'E'` received |
 | 0xEE8 | REJECTS | R | OE `'J'` received |
 | 0xEEC | FILLED_QTY | R | |
+| 0xFD0 | WR_LOST | R | register writes lost because the write queue (64 deep) was full; each loss also logs 0x30 code 0x0120 |
 | 0xEF0 / 0xEF4 / 0xEF8 / 0xEFC | T2T_MIN / MAX / COUNT / SUM_LO | R | cycles (min 0xFFFFFFFF while COUNT = 0) |
 | 0xF00 + 4 b | T2T_HIST | R | b = 0..31: orders with tick-to-trade in 4b..4b+3 cycles (31: >= 124) |
 | 0xF80 + 4 s | POS | R | symbol s: position (s32), from the core |

@@ -53,7 +53,7 @@ module tr_shell #(
     reg [3:0]   p_en = 4'd0;
     reg         p_kill = 1'b0;
     reg [15:0]  p_user = 16'd100;
-    reg [31:0]  p_rate = 32'd10;
+    reg [31:0]  p_rate = 32'd1;
     reg [47:0]  p_exmac = 48'h02_4B_55_00_02_01;
     reg [31:0]  p_exip = {8'd10, 8'd20, 8'd0, 8'd2};
     reg [8:0]   p_kind_en = 9'h1FF;
@@ -202,11 +202,11 @@ module tr_shell #(
     wire        w_ok = (wix >= 7'h03 && wix <= 7'h09) || wix == 7'h0E || wix == 7'h0F ||
                        (wix >= 7'h10 && wix < 7'h30 && wpo[2:0] <= 3'd4);
     wire        u_wr = req & we & (addr[11:9] == 3'b111) & w_ok;
-    wire        w_v;  wire [38:0] w_d;  wire w_pop;
-    axis_async_fifo #(.DEPTH(16), .DATA_WIDTH(39), .KEEP_ENABLE(0), .LAST_ENABLE(0), .USER_ENABLE(0),
+    wire        w_v;  wire [38:0] w_d;  wire w_pop;  wire w_rdy;
+    axis_async_fifo #(.DEPTH(64), .DATA_WIDTH(39), .KEEP_ENABLE(0), .LAST_ENABLE(0), .USER_ENABLE(0),
         .FRAME_FIFO(0)) u_wcdc (
         .s_clk(uclk), .s_rst(urst),
-        .s_axis_tdata({addr[8:2], wdata}), .s_axis_tkeep(5'h1F), .s_axis_tvalid(u_wr), .s_axis_tready(),
+        .s_axis_tdata({addr[8:2], wdata}), .s_axis_tkeep(5'h1F), .s_axis_tvalid(u_wr), .s_axis_tready(w_rdy),
         .s_axis_tlast(1'b1), .s_axis_tid(8'd0), .s_axis_tdest(8'd0), .s_axis_tuser(1'b0),
         .m_clk(clk), .m_rst(rst),
         .m_axis_tdata(w_d), .m_axis_tkeep(), .m_axis_tvalid(w_v), .m_axis_tready(w_pop),
@@ -220,6 +220,27 @@ module tr_shell #(
     wire [31:0] wv = w_d[31:0];
     wire [6:0]  wo = wa - 7'h10;           // parameter word: symbol wo[4:3], field wo[2:0]
 
+    // KILL is never lost: the clk side follows the uclk register's level (2-flop sync), whatever
+    // happens to the write FIFO, and sends the core a param beat (id 16) on each change.
+    // A write that finds the FIFO full is counted (WR_LOST, STATUS[1] sticky) and logged here as
+    // 0x30 code 0x0120 (peer_ip = offset, aux = value of the last one lost, msg word 0 = total).
+    reg  [31:0] u_kill = 32'd0;
+    (* ASYNC_REG = "TRUE" *) reg [1:0] kill_s = 2'b00;
+    reg         kill_pend = 1'b0;
+    reg  [31:0] u_lost = 32'd0;
+    reg  [6:0]  u_lost_a = 7'd0;
+    reg  [31:0] u_lost_v = 32'd0;
+    reg         u_lost_t = 1'b0;
+    (* ASYNC_REG = "TRUE" *) reg [2:0] lost_s = 3'd0;
+    reg         lost_pend = 1'b0;
+    always @(posedge uclk) begin
+        if (u_wr && addr[8:2] == 7'h04) u_kill <= {31'd0, wdata[0]};
+        if (u_wr && !w_rdy) begin
+            u_lost <= u_lost + 1'b1;  u_lost_a <= addr[8:2];  u_lost_v <= wdata;  u_lost_t <= ~u_lost_t;
+        end
+        if (urst) begin u_kill <= 32'd0; end
+    end
+
     // ---------------- misc log port + stats ----------------
     reg [31:0] n_kill = 0, n_orders = 0, n_md = 0, n_mdmsg = 0, n_oe = 0, n_oemsg = 0, n_drop = 0,
                n_gap = 0, n_epoch = 0;
@@ -228,6 +249,7 @@ module tr_shell #(
     reg        m_push = 1'b0;
     reg [512:0] m_rec = 513'd0;
     assign     w_pop = w_v & lp_room[5] & ~kill_drop & ~clr_busy & pf_room;
+    wire       pf_push_w = w_pop & ((wa >= 7'h05 && wa <= 7'h06) || wa == 7'h0F || (wa >= 7'h10 && wa < 7'h30));
     wire [31:0] log_drops, log_seq;
     always @(posedge clk) begin
         pf_push <= 1'b0;  t2t_clear <= 1'b0;  clr_v <= 1'b0;
@@ -252,7 +274,7 @@ module tr_shell #(
             case (wa)
                 7'h03: p_kind_en <= wv[8:0];
                 7'h0F: begin p_ack_to <= wv;  pf_push <= 1'b1;  pf_d <= {8'd19, 8'd0, wv}; end
-                7'h04: begin p_kill <= wv[0];  pf_push <= 1'b1;  pf_d <= {8'd16, 8'd0, wv}; end
+                7'h04: ;                   // applied from the level (kill_s), logged here
                 7'h05: begin p_user <= wv[15:0];  pf_push <= 1'b1;  pf_d <= {8'd17, 8'd0, wv}; end
                 7'h06: begin p_rate <= wv;  pf_push <= 1'b1;  pf_d <= {8'd18, 8'd0, wv}; end
                 7'h07: p_exmac[31:0] <= wv;
@@ -272,6 +294,11 @@ module tr_shell #(
                     default: ;
                 endcase
             end
+        end else if (lost_pend & lp_room[5]) begin
+            lost_pend <= 1'b0;
+            m_push <= 1'b1;
+            m_rec <= {1'b0, lrec(64'd0, K_ERROR, E_WR_LOST, 16'd0, {20'd0, 3'b111, u_lost_a, 2'b00}, 16'd0,
+                                 u_lost_v, {224'd0, u_lost})};
         end else if (st_pend2 & ~st_pend & lp_room[5]) begin
             st_pend2 <= 1'b0;
             m_push <= 1'b1;
@@ -291,8 +318,16 @@ module tr_shell #(
         if (ev_drop) n_drop <= n_drop + 1'b1;
         if (ev_gap) n_gap <= n_gap + 1'b1;
         if (ev_epoch) n_epoch <= n_epoch + 1'b1;
+        // KILL level and its param beat (lower priority than a write's beat)
+        kill_s <= {kill_s[0], u_kill[0]};
+        if (kill_s[1] != p_kill) begin p_kill <= kill_s[1];  kill_pend <= 1'b1; end
+        else if (kill_pend && !pf_push_w && pf_room) begin
+            kill_pend <= 1'b0;  pf_push <= 1'b1;  pf_d <= {8'd16, 8'd0, 31'd0, p_kill};
+        end
+        lost_s <= {lost_s[1:0], u_lost_t};
+        if (lost_s[2] != lost_s[1]) lost_pend <= 1'b1;
         if (rst) begin
-            p_en <= 4'd0;  p_kill <= 1'b0;  p_kind_en <= 9'h1FF;  st_pend <= 1'b0;  st_cnt <= 32'd0;
+            p_en <= 4'd0;  p_kill <= 1'b0;  kill_pend <= 1'b0;  p_kind_en <= 9'h1FF;  st_pend <= 1'b0;  st_cnt <= 32'd0;
         end
     end
 
@@ -321,7 +356,7 @@ module tr_shell #(
         .kind_en(p_kind_en), .clr_v(clr_v), .clr_rec(clr_rec), .clr_busy(clr_busy), .drops(log_drops), .seq_last(log_seq),
         .uclk(uclk), .urst(urst),
         .rd_count(u_rd & (addr[8:2] == 7'h00)), .rd_data(u_rd & (addr[8:2] == 7'h01)),
-        .clear(u_clear), .rdata(log_rdata)
+        .clear(u_clear), .rdata(log_rdata), .u_seq(u_seq), .u_drops(u_drops)
     );
 
     // counters -> uclk (snapshot)
@@ -349,54 +384,61 @@ module tr_shell #(
     // 18 sum lo, 19 sum hi
     function [31:0] sw(input integer n); sw = snap_u[32*n +: 32]; endfunction
 
-    // shadows of the RW registers (read back as written)
-    reg [31:0] u_logctrl = 32'h1FF, u_kill = 0, u_user = 32'd100, u_rate = 32'd10,
-               u_maclo = 32'h55000201, u_machi = 32'h0000024B, u_exip = 32'h0A140002, u_ackto = 32'd1000;
-    reg [31:0] u_par [0:31];
-    integer j;
-    initial for (j = 0; j < 32; j = j + 1) u_par[j] = 32'd0;
+    // read-back of the RW registers: the values the clk side has APPLIED (a write that was lost
+    // never shows), copied to uclk at most 16 clk cycles after they change
+    localparam integer PW = 28;
+    reg  [32*PW-1:0] pv = 0, pv_u = 0;
+    reg  [3:0]       pc = 4'd0;
+    reg              pvt = 1'b0;
+    integer q;
+    always @(posedge clk) begin
+        pc <= pc + 1'b1;
+        if (&pc) begin
+            pv[0 +: 32*8] <= {p_ack_to, p_exip, {16'd0, p_exmac[47:32]}, p_exmac[31:0], p_rate, {16'd0, p_user},
+                              {31'd0, p_kill}, {23'd0, p_kind_en}};
+            for (q = 0; q < 4; q = q + 1)
+                pv[32*(8 + 5*q) +: 160] <= {{31'd0, p_en[q]}, p_maxpos[32*q +: 32], p_clip[32*q +: 32],
+                                            p_edge[32*q +: 32], p_fv[32*q +: 32]};
+            pvt <= ~pvt;
+        end
+    end
+    (* ASYNC_REG = "TRUE" *) reg [2:0] pvt_s = 3'd0;
+    always @(posedge uclk) begin
+        pvt_s <= {pvt_s[1:0], pvt};
+        if (pvt_s[2] != pvt_s[1]) pv_u <= pv;
+    end
+    function [31:0] pw(input integer n); pw = pv_u[32*n +: 32]; endfunction
+    wire [31:0] u_seq, u_drops;
+
     reg [31:0] r_q = 32'd0;
     wire [6:0] ua = addr[8:2];
     wire [4:0] pidx = ua - 7'h10;
     reg        r_log = 1'b0, r_hist = 1'b0;
     always @(posedge uclk) begin
-        if (u_wr) begin
-            case (addr[8:2])
-                7'h03: u_logctrl <= {23'd0, wdata[8:0]};
-                7'h04: u_kill <= {31'd0, wdata[0]};
-                7'h05: u_user <= {16'd0, wdata[15:0]};
-                7'h06: u_rate <= wdata;
-                7'h07: u_maclo <= wdata;
-                7'h08: u_machi <= {16'd0, wdata[15:0]};
-                7'h0E: u_exip <= wdata;
-                7'h0F: u_ackto <= wdata;
-                default: ;
-            endcase
-            if (addr[8:2] >= 7'h10 && addr[8:2] < 7'h30)
-                u_par[pidx] <= (addr[4:2] == 3'd4) ? {31'd0, wdata[0]} : wdata;
-        end
         if (req) begin
             r_log  <= addr[8:2] == 7'h00 || addr[8:2] == 7'h01;
             r_hist <= addr[8] & ~addr[7];
             case (addr[8:2])
-                7'h02: r_q <= sw(13);
-                7'h03: r_q <= u_logctrl;
-                7'h04: r_q <= u_kill;
-                7'h05: r_q <= u_user;
-                7'h06: r_q <= u_rate;
-                7'h07: r_q <= u_maclo;
-                7'h08: r_q <= u_machi;
+                7'h02: r_q <= u_drops;
+                7'h03: r_q <= pw(0);
+                7'h04: r_q <= pw(1);
+                7'h05: r_q <= pw(2);
+                7'h06: r_q <= pw(3);
+                7'h07: r_q <= pw(4);
+                7'h08: r_q <= pw(5);
                 7'h0A: r_q <= 32'h54524452;           // "TRDR"
-                7'h0B: r_q <= {31'd0, link_s[1]};
+                7'h0B: r_q <= {30'd0, u_lost != 32'd0, link_s[1]};
                 7'h0C: r_q <= sw(19);
-                7'h0D: r_q <= sw(14);
-                7'h0E: r_q <= u_exip;
-                7'h0F: r_q <= u_ackto;
+                7'h0D: r_q <= u_seq;
+                7'h0E: r_q <= pw(6);
+                7'h0F: r_q <= pw(7);
+                7'h74: r_q <= u_lost;                 // 0xFD0 WR_LOST
                 7'h30: r_q <= sw(1);   7'h31: r_q <= sw(2);   7'h32: r_q <= sw(3);   7'h33: r_q <= sw(4);
                 7'h34: r_q <= sw(5);   7'h35: r_q <= sw(6);   7'h36: r_q <= sw(7);   7'h37: r_q <= sw(8);
                 7'h38: r_q <= sw(9);   7'h39: r_q <= sw(10);  7'h3A: r_q <= sw(11);  7'h3B: r_q <= sw(12);
                 7'h3C: r_q <= sw(15);  7'h3D: r_q <= sw(16);  7'h3E: r_q <= sw(17);  7'h3F: r_q <= sw(18);
-                default: r_q <= (addr[8:2] >= 7'h10 && addr[8:2] < 7'h30) ? u_par[pidx] :
+                default: r_q <= (addr[8:2] >= 7'h10 && addr[8:2] < 7'h30) ?
+                                    ((pidx[2:0] <= 3'd4) ? pw(8 + 5 * pidx[4:3] + pidx[2:0]) : 32'd0) :
                                 (addr[8:7] == 2'b11 && addr[6:2] < 5'd20) ? sw(20 + addr[6:2]) : 32'd0;
             endcase
         end

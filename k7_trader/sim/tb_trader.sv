@@ -234,6 +234,8 @@ module tb_trader;
 
         rd(12'hE28, v);  if (v != 32'h54524452) fail("magic");
         rd(12'hE14, v);  if (v != 100) fail("user default");
+        rd(12'hE18, v);  if (v != 1) fail("rate default");
+        rd(12'hE3C, v);  if (v != 1000) fail("ack timeout default");
 
         // 1. ARP request -> reply through the responder
         begin
@@ -265,7 +267,18 @@ module tb_trader;
             foreach (e[i]) pl.push_back(e[i]);
             send(udp_frame(16'd9000, 16'd9200, pl));
             #2000;
-            send(udp_frame(16'd9000, 16'd9200, pl));     // the same again: duplicate, dropped
+            begin   // a 'J' at seq 2, then the fill again at seq 2: duplicate, dropped
+                automatic bq_t p2 = hdr(16'h454F, 1, 2, 1, 0);
+                automatic bq_t j;
+                j.push_back("J"); j.push_back("H"); j.push_back("O"); j.push_back(0); putle(j, 0, 2); putle(j, 100, 2);
+                putle(j, 77, 4); putle(j, 0, 12); putle(j, 0, 8);
+                foreach (j[i]) p2.push_back(j[i]);
+                send(udp_frame(16'd9000, 16'd9200, p2));
+                #2000;
+                p2 = hdr(16'h454F, 1, 2, 1, 0);
+                foreach (e[i]) p2.push_back(e[i]);
+                send(udp_frame(16'd9000, 16'd9200, p2));
+            end
         end
         begin   // exchange restart on the same epoch: seq far behind -> resync, delivered (a 'J')
             automatic bq_t pl = hdr(16'h454F, 1, 32'd5000, 1, 0);
@@ -342,8 +355,8 @@ module tb_trader;
         // ---------------- counters ----------------
         wait_snap();
         rd(12'hEC0, v);  if (v != 10) fail($sformatf("MD_DGRAMS %0d", v));
-        rd(12'hEC8, v);  if (v != 3) fail($sformatf("OE_DGRAMS %0d", v));
-        rd(12'hEE8, v);  if (v != 2) fail($sformatf("REJECTS %0d", v));
+        rd(12'hEC8, v);  if (v != 4) fail($sformatf("OE_DGRAMS %0d", v));
+        rd(12'hEE8, v);  if (v != 3) fail($sformatf("REJECTS %0d", v));
         rd(12'hED0, v);  if (v != n_orders) fail($sformatf("ORDERS %0d", v));
         rd(12'hED8, v);  if (v != 5) fail($sformatf("RX_DROPS %0d", v));
         rd(12'hEDC, v);  if (v != 1) fail($sformatf("SEQ_GAPS %0d", v));   // seq 7
@@ -392,6 +405,9 @@ module tb_trader;
             if (kinds[8'h02] != n_orders) fail("OE out records");
             if (pcie < 9) fail($sformatf("PCIe writes logged: %0d", pcie));
             rd(12'hE00, v);  if (v != 0) fail("log not empty after drain");
+            rd(12'hE34, v);  if (v != last) fail($sformatf("LOG_SEQ %0d, last record %0d", v, last));
+            rd(12'hE2C, v);  if (v[1]) fail("STATUS write-lost bit");
+            rd(12'hFD0, v);  if (v != 0) fail("WR_LOST");
             // ACK_TIMEOUT register
             rd(12'hE3C, v);  if (v != 1000) fail("ACK_TIMEOUT default");
             // register writes are logged even with every kind disabled
@@ -420,6 +436,26 @@ module tb_trader;
                                    logq[0][255:224], logq[0][159:128], s0 + 4));
             end
             rd(12'hE08, v);  if (v != 0) fail("LOG_DROPS after LOG_CLEAR");
+            // write FIFO overflow: jam the clk side, write 80 times, KILL last; KILL must still apply
+            force shell.w_pop = 1'b0;
+            for (int i = 0; i < 80; i++) wr(12'hE14, 200 + i);
+            wr(12'hE10, 1);
+            #1000;
+            if (shell.p_kill !== 1'b1) fail("KILL not applied while the write FIFO is full");
+            rd(12'hE2C, v);  if (!v[1]) fail("STATUS write-lost bit not set");
+            rd(12'hFD0, v);  if (v == 0) fail("WR_LOST is 0");
+            $display("write FIFO overflow: %0d writes lost, KILL applied", v);
+            release shell.w_pop;
+            #20000;
+            rd(12'hE14, v);  if (v < 200) fail($sformatf("USER read-back %0d", v));
+            rd(12'hE10, v);  if (v != 1) fail("KILL read-back");
+            logq = {};  drain_log();
+            begin
+                automatic int lost_rec = 0;
+                foreach (logq[i]) if (logq[i][79:72] == 8'h30 && logq[i][111:96] == 16'h0120) lost_rec++;
+                if (lost_rec == 0) fail("no 0x30/0x0120 write-lost record");
+            end
+            wr(12'hE10, 0);
         end
 
         if (errors == 0) $display("TEST PASSED");

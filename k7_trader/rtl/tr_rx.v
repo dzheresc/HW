@@ -44,7 +44,7 @@ module tr_rx #(
     // error / state log records (kind 0x30 / 0x20), at most one per frame
     output reg          lg_push = 1'b0,
     output reg  [511:0] lg_rec,
-    input  wire         lg_room,
+    input  wire         lg_room,         // (unused: a record pushed without room is counted as a drop)
     // counter events, one cycle each
     output reg          ev_md = 1'b0, ev_oe = 1'b0, ev_drop = 1'b0, ev_gap = 1'b0, ev_epoch = 1'b0,
     output reg  [5:0]   ev_nmsg = 6'd0
@@ -64,6 +64,8 @@ module tr_rx #(
     reg  [15:0] sport = 16'd0, ulen = 16'd0;
     reg  [15:0] need = 16'd0;                // frame bytes needed: 34 + ulen
     reg         ulen_ok = 1'b0;
+    reg  [15:0] totlen = 16'd0;
+    reg         tl_ok = 1'b0;               // IP total length = 20 + UDP length
     reg         fe_v = 1'b0;                 // error record pending (built the cycle after the frame end)
     reg  [15:0] fe_code = 16'd0;
     reg  [127:0] fe_hdr = 128'd0;
@@ -134,8 +136,9 @@ module tr_rx #(
     wire [31:0] o_diff  = c_seq - o_exp;
     // behind by 1..1024: duplicate / replay, dropped; further behind: the exchange restarted on
     // the same epoch value, resync and deliver; ahead: gap, delivered
-    wire        o_dup   = ~cm_md & o_diff[31] & (o_diff >= 32'hFFFF_FC00);
-    wire        o_rst   = ~cm_md & o_diff[31] & (o_diff <  32'hFFFF_FC00);
+    // (seq 1 while behind is always a restart, also within the first 1024 messages)
+    wire        o_dup   = ~cm_md & o_diff[31] & (o_diff >= 32'hFFFF_FC00) & (c_seq != 32'd1);
+    wire        o_rst   = ~cm_md & o_diff[31] & ((o_diff < 32'hFFFF_FC00) | (c_seq == 32'd1));
     wire        o_gap   = ~cm_md & ~o_diff[31] & (o_diff != 32'd0);
 
     always @(posedge clk) begin
@@ -159,6 +162,7 @@ module tr_rx #(
                     ihl_ok  <= B(s_data,6) == 8'h45;
                 end
                 11'd2: begin
+                    totlen <= {B(s_data,0), B(s_data,1)};
                     frag   <= ({B(s_data,4), B(s_data,5)} & 16'h3FFF) != 16'd0;
                     udp_ok <= B(s_data,7) == 8'd17;
                 end
@@ -180,7 +184,7 @@ module tr_rx #(
                         if (used == D) ovf <= 1'b1; else wp <= wp + 1'b1;
                     end
                 end
-                11'd5: need <= 16'd34 + ulen;
+                11'd5: begin need <= 16'd34 + ulen;  tl_ok <= totlen == ulen + 16'd20; end
                 default: ;
             endcase
 
@@ -216,7 +220,7 @@ module tr_rx #(
                 e = err;
                 if (s_user)                                           e = E_BAD_FCS;
                 else if (e == 16'd0 && b < 11'd7)                     e = E_LENGTH;   // header incomplete
-                else if (e == 16'd0 && (~ulen_ok || {1'b0, nbytes} < need)) e = E_LENGTH;
+                else if (e == 16'd0 && (~ulen_ok || ~tl_ok || {1'b0, nbytes} < need)) e = E_LENGTH;
                 else if (e == 16'd0 && ovf)                           e = E_RX_OVF;
                 if (e != 16'd0) begin
                     wp <= hp;
@@ -235,7 +239,7 @@ module tr_rx #(
 
         if (fe_v) begin
             fe_v <= 1'b0;
-            if (lg_room) begin
+            begin
                 lg_push <= 1'b1;
                 lg_rec  <= lrec(now_ns, K_ERROR, fe_code, 16'd0, src_ip, sport, {16'd0, ulen}, {128'd0, fe_hdr});
             end
@@ -243,14 +247,14 @@ module tr_rx #(
         // commit: header entry into its reserved slot, then release
         if (cm & o_dup) begin
             wp <= hp;  ev_drop <= 1'b1;
-            if (lg_room) begin
+            begin
                 lg_push <= 1'b1;
                 lg_rec  <= lrec(now_ns, K_ERROR, E_OE_DUP, 16'd0, c_seq, o_exp[15:0], o_exp, {128'd0, cm_hdr});
             end
         end else if (cm) begin
             if (~cm_md) begin
                 have_oe <= 1'b1;  oe_ep <= c_ep;  oe_exp <= c_seq + cm_n;
-                if ((o_gap | o_rst) && lg_room) begin
+                if (o_gap | o_rst) begin
                     lg_push <= 1'b1;
                     lg_rec  <= lrec(now_ns, K_ERROR, o_rst ? E_OE_RESTART : E_OE_GAP, id_in, c_seq, o_exp[15:0],
                                     o_rst ? o_exp : o_diff, {128'd0, cm_hdr});
@@ -265,7 +269,7 @@ module tr_rx #(
                 have_ep <= 1'b1;  cur_ep <= c_ep;
                 exp_seq <= c_snap ? c_seq : c_seq + cm_n;
                 ev_gap <= c_gap;  ev_epoch <= c_ech;
-                if (lg_room && (c_gap || c_ech)) begin
+                if (c_gap || c_ech) begin
                     lg_push <= 1'b1;
                     lg_rec  <= c_ech ? lrec(now_ns, K_STATE, S_EPOCH, id_in, {24'd0, cur_ep}, 16'd0, {24'd0, c_ep}, {128'd0, cm_hdr})
                                      : lrec(now_ns, K_ERROR, E_SEQ_GAP, id_in, c_seq, c_exp[15:0], c_seq - c_exp, {128'd0, cm_hdr});

@@ -141,6 +141,7 @@ module tr_strat_stub (
         end else             code = D_EDGE;
     end
     wire [255:0] order = {96'd0, qty, px, token, p_user, 14'd0, r_s, 8'd0, 8'd1, side, "O"};
+    wire [255:0] q_used = {64'd0, r_aq, r_apx, r_bq, r_bpx, 16'd0, 14'd0, r_s, 16'd0, 6'd0, r_av, r_bv, "Q"};
 
     reg [3:0] last_code [0:3];
     initial for (i = 0; i < 4; i = i + 1) last_code[i] = 4'd0;
@@ -179,8 +180,10 @@ module tr_strat_stub (
                     f_d <= (m[15:8] == "B") ? $signed({1'b0, fv}) - $signed({1'b0, m[127:96]})
                                             : $signed({1'b0, m[127:96]}) - $signed({1'b0, fv});
                     l_valid <= 1'b1;
-                    l_rec <= lrec(64'd0, K_STATE, S_POSITION, tg[15:0], {30'd0, s}, 16'd0,
-                                  (m[15:8] == "B") ? pos[s] + m[159:128] : pos[s] - m[159:128], m);
+                    // peer_ip = new position, peer_port = symbol, aux = fill qty (as the model)
+                    l_rec <= lrec(64'd0, K_STATE, S_POSITION, tg[15:0],
+                                  (m[15:8] == "B") ? pos[s] + m[159:128] : pos[s] - m[159:128],
+                                  {14'd0, s}, m[159:128], m);
                     st <= ST_OUT;
                 end else if (from_pw | is_q) begin
                     r_bv <= t_bv;  r_av <= t_av;  r_bpx <= t_bpx;  r_bq <= t_bq;  r_apx <= t_apx;  r_aq <= t_aq;
@@ -203,8 +206,11 @@ module tr_strat_stub (
                     ev_v <= 1'b1;  ev_code <= code[3:0];
                     l_valid <= (code == D_FIRED) || (code[3:0] != last_code[r_s]);
                     last_code[r_s] <= code[3:0];
-                    l_rec <= lrec(64'd0, K_DECISION, code, from_pw ? 16'd0 : tg[15:0], {30'd0, r_s}, 16'd0,
-                                  qty, code == D_FIRED ? order : m);
+                    // peer_ip = fv, peer_port = side << 8 | symbol (fired / position limit) or symbol,
+                    // aux = qty, msg = the order (fired), 0 (top unknown) or the top used
+                    l_rec <= lrec(64'd0, K_DECISION, code, from_pw ? 16'd0 : tg[15:0], r_fv,
+                                  (code == D_FIRED || code == D_POS_LIMIT) ? {side, 6'd0, r_s} : {14'd0, r_s},
+                                  qty, code == D_FIRED ? order : code == D_UNKNOWN ? 256'd0 : q_used);
                     if (code == D_FIRED) begin
                         o_valid <= 1'b1;  o_msg <= order;
                         o_aux <= tg[95:64];  o_auxv <= ~from_pw;
