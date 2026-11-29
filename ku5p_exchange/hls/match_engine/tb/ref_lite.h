@@ -44,6 +44,7 @@ class Engine {
     oe_.clear(); md_.clear();
     msg_t m = iw(255, 0);
     int src = iw(257, 256), sess = iw(261, 258), lane = iw(265, 262);
+    dgram_ = iw(281, 266);
     unsigned type = fld<0, 1>(m);
     if (src == SRC_CTRL) ctrl(m, type, lane, ts, o);
     else oe_msg(m, type, sess, lane, ts, o);
@@ -60,9 +61,10 @@ class Engine {
  private:
   std::vector<oe_word> oe_;
   std::vector<md_word> md_;
+  unsigned dgram_ = 0;
 
   void oe(msg_t m, int sess, bool epoch = false) {
-    oe_word w = 0; w(255, 0) = m; w(259, 256) = sess; w[261] = epoch; oe_.push_back(w);
+    oe_word w = 0; w(255, 0) = m; w(259, 256) = sess; w[261] = epoch; w(277, 262) = dgram_; oe_.push_back(w);
   }
   void md(msg_t m, bool snap = false, bool epoch = false) {
     md_word w = 0; w(255, 0) = m; w[257] = snap; w[258] = epoch; md_.push_back(w);
@@ -208,8 +210,9 @@ class Engine {
              uint32_t price, uint32_t qty, int sess, uint64_t ts) {
     int s;
     uint32_t gen;
-    if (!fstack.empty()) { s = fstack.back(); fstack.pop_back(); gen = ord[s].gen == GENMAX ? 1 : ord[s].gen + 1; }
-    else { s = hwm++; gen = 1; }
+    if (!fstack.empty()) { s = fstack.back(); fstack.pop_back(); }
+    else s = hwm++;
+    gen = ord[s].gen == GENMAX ? 1 : ord[s].gen + 1;  // every allocation; CLEAR keeps generations
     uint32_t ref = ref_of(gen, s);
     int side = sc == 'S';
     uint32_t poff = price - base[sym];

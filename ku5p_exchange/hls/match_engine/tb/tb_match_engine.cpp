@@ -30,9 +30,17 @@ struct Gen {
   uint32_t r(uint32_t n) { return (uint32_t)(rng() % n); }
   bool p(double x) { return std::uniform_real_distribution<double>(0, 1)(rng) < x; }
 
+  // Pseudo-datagrams: OE messages are grouped into datagrams of 1..40 messages, each with its own
+  // dgram_id and the first-message flag on its first message (the engine just passes the id on).
+  uint32_t dgram = 0, dgram_left = 0;
   in_word word(msg_t m, int src, int sess, int lane) {
     in_word w = 0;
     w(255, 0) = m; w(257, 256) = src; w(261, 258) = sess; w(265, 262) = lane;
+    if (src == SRC_CTRL) { w(281, 266) = 0; w[282] = 1; return w; }
+    bool first = dgram_left == 0;
+    if (first) { dgram = (dgram + 1) & 0xFFFF; dgram_left = 1 + r(p(0.7) ? 3 : 40); }
+    dgram_left--;
+    w(281, 266) = dgram; w[282] = first;
     return w;
   }
   in_word ctrl(unsigned type, unsigned sym = 0, uint32_t v = 0, unsigned b1 = 0) {
@@ -104,6 +112,23 @@ struct Gen {
   }
 };
 
+// rev 3: every output of one input carries the same ts (the engine's clock latched at the start).
+// This check does not rely on any reference; ts stays masked when comparing with verif's model.
+static bool ts_ok(long n, uint64_t now, const std::vector<oe_word>& oe, const std::vector<md_word>& md,
+                  const std::vector<log_word>& lg) {
+  bool ok = true;
+  for (auto& w : oe) {
+    unsigned t = w(7, 0);
+    if (!w[261] && t != 'E' && (uint64_t)w(255, 192) != now) ok = false;  // OE 'E' has no ts
+  }
+  for (auto& w : md)
+    if (!w[258] && (uint64_t)w(255, 192) != now) ok = false;
+  for (auto& w : lg)
+    if ((uint64_t)w(63, 0) != now) ok = false;
+  if (!ok) printf("TS MISMATCH at input %ld: outputs of one input carry different ts\n", n);
+  return ok;
+}
+
 static std::string hex(const ap_uint<512>& v, int bytes) {
   std::string s;
   char b[4];
@@ -139,12 +164,20 @@ int main() {
   uint64_t now = 1000;
   std::map<std::string, long> st;
   long fill_from = N / 2, fills_f = 0;
+  // ME_GENWRAP=1: before the random run, 2^18+50 IOC orders that never cross, each allocating and
+  // freeing the same LIFO slot, so its generation wraps 2^18-1 -> 1 (compared like everything else).
+  long genwrap = getenv("ME_GENWRAP") && atoi(getenv("ME_GENWRAP")) ? (long)GENMAX + 50 : 0;
+  N += genwrap;
   bool filling = false;
   int max_rest = 0;
 
   for (long n = 0; n < N; n++) {
     in_word w;
-    if (n == fill_from) filling = true;
+    if (n < genwrap) {
+      w = g.enter(0, 'B', 1, DEFAULT_BASE, 1, 0);  // IOC buy at the band floor: nothing to hit
+      goto run;
+    }
+    if (n - genwrap == fill_from) filling = true;
     if (filling && fills_f >= 40) {
       filling = false; fills_f = 0;
       w = g.ctrl(CTL_CLEAR);
@@ -169,6 +202,7 @@ int main() {
     } else {
       w = g.next(filling);
     }
+  run:
     now += 64;
 
     in.write(w);
@@ -180,10 +214,10 @@ int main() {
 
     ref_lite::Out ro;
     REF.process(w, now, ro);
-    bool ok = cmp<264>("oe_out", n, doe, ro.oe) & cmp<264>("md_out", n, dmd, ro.md) &
-              cmp<512>("log_out", n, dlg, ro.log);
+    bool ok = cmp<280>("oe_out", n, doe, ro.oe) & cmp<264>("md_out", n, dmd, ro.md) &
+              cmp<512>("log_out", n, dlg, ro.log) & ts_ok(n, now, doe, dmd, dlg);
     if (!ok) {
-      printf("input %ld: %s\nTEST FAILED\n", n, hex(ap_uint<512>(w), 34).c_str());
+      printf("input %ld: %s\nTEST FAILED\n", n, hex(ap_uint<512>(w), 36).c_str());
       return 1;
     }
     if (golden.available()) { GoldenOut go; golden.process(w, now, go); /* compare, ts masked */ }

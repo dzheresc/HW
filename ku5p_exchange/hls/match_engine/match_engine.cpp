@@ -135,6 +135,7 @@ static ap_uint<8> side_char(ap_uint<1> side) { return side == 0 ? 'B' : 'S'; }
 
 // Output with a one-deep hold, so the last word of an input message gets last = 1.
 struct Out {
+  ap_uint<16> dgram;  // input's dgram_id, copied onto every OE output
   bool oe_have, md_have;
   oe_word oe_pend;
   md_word md_pend;
@@ -142,7 +143,7 @@ struct Out {
 static void oe_put(hls::stream<oe_word>& s, Out& o, msg_t m, ap_uint<4> sess, bool epoch) {
   if (o.oe_have) s.write(o.oe_pend);
   oe_word w = 0;
-  w(255, 0) = m; w(259, 256) = sess; w[261] = epoch;
+  w(255, 0) = m; w(259, 256) = sess; w[261] = epoch; w(277, 262) = o.dgram;
   o.oe_pend = w; o.oe_have = true;
 }
 static void md_put(hls::stream<md_word>& s, Out& o, msg_t m, bool snap, bool epoch) {
@@ -220,9 +221,9 @@ void match_engine(hls::stream<in_word>& in, hls::stream<oe_word>& oe_out,
   ap_uint<2> src = iw(257, 256);
   ap_uint<4> sess = iw(261, 258);
   ap_uint<4> lane = iw(265, 262);
-  ap_uint<64> ts = now_ns;
+  ap_uint<64> ts = now_ns;  // latched once: every output of this input carries this ts
   ap_uint<8> type = fld<0, 1>(m);
-  Out out; out.oe_have = false; out.md_have = false; out.oe_pend = 0; out.md_pend = 0;
+  Out out; out.dgram = iw(281, 266); out.oe_have = false; out.md_have = false; out.oe_pend = 0; out.md_pend = 0;
 
   if (src == SRC_CTRL) {
     if (type == CTL_CLEAR) {
@@ -324,13 +325,14 @@ void match_engine(hls::stream<in_word>& in, hls::stream<oe_word>& oe_out,
       if (sp != 0) {
         sp--;
         s = free_stack[sp];
-        ap_uint<18> g = ord_unpack(ord_mem[s]).gen;
-        gen = g == GENMAX ? ap_uint<18>(1) : ap_uint<18>(g + 1);
       } else {
         s = hwm(13, 0);
         hwm++;
-        gen = 1;
       }
+      // +1 on every allocation, never reset (CLEAR keeps it): the order table powers up as 0
+      // (URAM is zero after configuration), so the first allocation of a slot gets gen 1.
+      ap_uint<18> g = ord_unpack(ord_mem[s]).gen;
+      gen = g == GENMAX ? ap_uint<18>(1) : ap_uint<18>(g + 1);
       ap_uint<32> ref = make_ref(gen, s);
       ap_uint<1> side = side_c == 'S';
       poff_t poff = d(11, 0);

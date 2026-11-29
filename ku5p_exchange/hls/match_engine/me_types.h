@@ -6,10 +6,12 @@
 
 typedef ap_uint<256> msg_t;
 
-// Input word:  [255:0] msg, [257:256] src (0 OE, 1 CTRL), [261:258] session, [265:262] lane.
-typedef ap_uint<272> in_word;
-// OE output:   [255:0] msg, [259:256] session, [260] last, [261] epoch (marker beat, msg = 0).
-typedef ap_uint<264> oe_word;
+// Input word:  [255:0] msg, [257:256] src (0 OE, 1 CTRL), [261:258] session, [265:262] lane,
+//              [281:266] dgram_id, [282] first message of its datagram (both for the logger tap).
+typedef ap_uint<288> in_word;
+// OE output:   [255:0] msg, [259:256] session, [260] last, [261] epoch (marker beat, msg = 0),
+//              [277:262] dgram_id of the input message that caused it (latency bookkeeping).
+typedef ap_uint<280> oe_word;
 // MD output:   [255:0] msg, [256] last, [257] snapshot, [258] epoch (marker beat, msg = 0).
 typedef ap_uint<264> md_word;
 // Log output:  64-byte log record (protocol.md), log_seq and dgram_id left 0.
