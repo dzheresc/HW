@@ -25,7 +25,9 @@ believed to hold about 36 headers (PG054, not confirmed). Raise it only with tha
     ./timed_build.sh k7_host_ram 2024.2 <numa node> upgrade_ip build   # from HW/; upgrade_ip once per checkout
 `upgrade_ip.tcl` (from k7_cap's) upgrades the 2017.4 `.xci` files: pcie_7x 3.3 (rev 7 -> 23), jtag_axi 1.2 (rev 5 -> 21).
 The 2026-11-25 results below came from a 2017.4 build on oldgamer; the 2024.2 rebuild result follows them.
+
     g++ -O2 -std=c++17 -o hrtool host/hrtool.cpp
+
 Loading replaces the running image (volatile). `sudo ~/ku5p_pcie/bin/fpgaflash -b k7 reboot` returns to the flash image.
 
 Results (2026-11-25): sim/run.sh 41 of 41 pass; 6.40 B/cycle each way in the core simulation (1.6 GB/s at 250 MHz before

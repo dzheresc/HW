@@ -8,6 +8,7 @@
 # (pick the --cpuset node you are pinned to). Override the tool path with VIVADO_BIN.
 set -e
 cd "$(dirname "$0")"
+rm -rf xsim.dir
 V=${VIVADO_BIN:-/opt/Xilinx/Vivado/2024.2/bin}
 E=../rtl/verilog-ethernet
 $V/xvlog tb_udp.v ../rtl/udp_counter.v $E/eth_mac_10g_fifo.v $E/eth_mac_10g.v $E/axis_xgmii_rx_64.v \
@@ -16,4 +17,12 @@ $V/xvlog tb_udp.v ../rtl/udp_counter.v $E/eth_mac_10g_fifo.v $E/eth_mac_10g.v $E
   $E/ip_eth_tx_64.v $E/ip_arb_mux.v $E/arp.v $E/arp_cache.v $E/arp_eth_rx.v $E/arp_eth_tx.v $E/eth_arb_mux.v \
   $E/arbiter.v $E/priority_encoder.v $E/axis_fifo.v $E/axis_async_fifo.v $E/axis_async_fifo_adapter.v $E/axis_adapter.v > xvlog.out 2>&1 || { cat xvlog.out; exit 1; }
 $V/xelab -debug off tb_udp -s tb_udp > xelab.out 2>&1 || { cat xelab.out; exit 1; }
-$V/xsim tb_udp -R | grep -v "^#\|^INFO\|^Vivado\|^\*\*\*\|^Copyright\|^$\|Time resolution\|^source\|^ *$"
+rc=0; $V/xsim tb_udp -R > xsim.out 2>&1 || rc=$?
+grep -v "^#\|^INFO\|^Vivado\|^\*\*\*\|^Copyright\|^$\|Time resolution\|^source\|^ *$" xsim.out || true
+# PASS needs: xsim exit 0, the TB's own PASS line, no FAIL line and no error line
+if [ $rc -eq 0 ] && grep -qx "PASS" xsim.out && ! grep -q "^FAIL" xsim.out \
+   && ! grep -Eq "^(ERROR|FATAL|Fatal|Error)" xsim.out; then
+  echo "run_sim: PASS"
+else
+  echo "run_sim: FAIL (xsim exit $rc)"; exit 1
+fi

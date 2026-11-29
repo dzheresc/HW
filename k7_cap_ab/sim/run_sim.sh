@@ -8,10 +8,19 @@
 # (pick the --cpuset node you are pinned to). Override the tool path with VIVADO_BIN.
 set -e
 cd "$(dirname "$0")"
+rm -rf xsim.dir
 V=${VIVADO_BIN:-/opt/Xilinx/Vivado/2024.2/bin}
 R=../rtl
 E=$R/verilog-ethernet
 $V/xvlog -sv tb_cap.sv $R/cap_top.v $R/cap_port.v $R/cap_merge.v $R/cap_ingress.v $R/cap_testgen.v \
   $R/cap_dma.v $R/afifo.v $E/axis_xgmii_rx_64.v $E/lfsr.v > xvlog.out 2>&1 || { cat xvlog.out; exit 1; }
 $V/xelab -debug off tb_cap -s tb_cap > xelab.out 2>&1 || { cat xelab.out; exit 1; }
-$V/xsim tb_cap -R | grep -v "^#\|^INFO\|^Vivado\|^\*\*\*\|^Copyright\|^$\|Time resolution\|^source\|^ *$"
+rc=0; $V/xsim tb_cap -R > xsim.out 2>&1 || rc=$?
+grep -v "^#\|^INFO\|^Vivado\|^\*\*\*\|^Copyright\|^$\|Time resolution\|^source\|^ *$" xsim.out || true
+# PASS needs: xsim exit 0, the TB's own PASS line, no FAIL line and no error line
+if [ $rc -eq 0 ] && grep -qx "PASS" xsim.out && ! grep -q "^FAIL" xsim.out \
+   && ! grep -Eq "^(ERROR|FATAL|Fatal|Error)" xsim.out; then
+  echo "run_sim: PASS"
+else
+  echo "run_sim: FAIL (xsim exit $rc)"; exit 1
+fi
