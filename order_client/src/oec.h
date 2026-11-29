@@ -1,0 +1,159 @@
+// oec.h - shared declarations for the order_client tool (oec).
+#pragma once
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+#include <map>
+#include "../include/trading_proto.h"
+
+namespace oec {
+
+// ---- clock ----------------------------------------------------------------------------------
+// Client protocol clock: CLOCK_REALTIME ns (header ts and log ts). See README "Clock".
+uint64_t now_ns();
+uint64_t mono_ns();  // CLOCK_MONOTONIC, for scheduling only
+
+// ---- options common to all commands -----------------------------------------------------------
+struct Common {
+  std::string host = "10.30.0.1";
+  uint16_t port = tp::kPortOE;
+  uint16_t md_port = tp::kPortMD;
+  int src_port = -1;             // OE source port; -1 = command default (session key, see README)
+  std::string bind_ip;           // local address (empty = any)
+  uint16_t user = 1;
+  std::string log_path;          // empty = default oec-<date>.log
+  bool no_log = false;
+  int wait_ms = 200;             // linger after the last expected response
+  int timeout_ms = 1000;         // no first response within this -> timeout
+  bool quiet = false;
+};
+
+// ---- log file (protocol.md "Logging", component 3) -------------------------------------------
+// Event codes of the client (README "Log event codes").
+enum : uint16_t {
+  kHdrIn = 1, kHdrOut = 2,                          // kind 0x05
+  kEvMidMove = 1, kEvEnter = 2, kEvCancelOff = 3,   // kind 0x10 (flow schedule)
+  kEvReplace = 4, kEvCleanup = 5, kEvReplay = 6,
+  kStStart = 1, kStStop = 2,                        // kind 0x20
+  kErrTimeout = 1, kErrSocket = 2, kErrMdGap = 3,   // kind 0x30
+  kErrMalformed = 4, kErrMdReset = 5, kErrBookCheck = 6, kErrUnmatched = 7, kErrOeGap = 8,
+  kStatFlow = 1, kStatMd = 2,                       // kind 0x40
+};
+
+class Log {
+ public:
+  bool open(const std::string& path);
+  void close();
+  bool enabled() const { return f_ != nullptr; }
+  // message copy (kinds 0x01..0x04)
+  // A header record starts a datagram: it takes a new datagram id that the following msg()
+  // records of the same datagram carry (protocol.md "Log record", offset 14).
+  void hdr(bool out, uint64_t ts, uint32_t ip, uint16_t port, const tp::Header& h);
+  void msg(uint8_t kind, uint64_t ts, uint32_t ip, uint16_t port, const tp::Msg& m, uint32_t aux = 0);
+  // event record: up to 8 words in msg[], plus the three event words
+  void event(uint8_t kind, uint16_t code, uint32_t w20 = 0, uint16_t w24 = 0, uint32_t aux = 0,
+             const uint32_t* words = nullptr, int nwords = 0);
+  const std::string& path() const { return path_; }
+  uint32_t records() const { return seq_; }
+ private:
+  FILE* f_ = nullptr;
+  std::string path_;
+  uint32_t seq_ = 0;
+  uint16_t dgram_ = 0;
+  void put(tp::LogRecord& r);
+};
+extern Log g_log;
+std::string default_log_path();
+
+// ---- network ---------------------------------------------------------------------------------
+uint32_t parse_ip(const std::string& s);     // dotted quad or "localhost"; numeric host order; 0 on error
+std::string ip_str(uint32_t ip);
+
+// Order-entry session: one UDP socket "connected" to the exchange OE port.
+class OeSession {
+ public:
+  bool open(const Common& c);
+  // Sends msgs (1..40) in one datagram. Logs header + every message. Returns false on error.
+  bool send(const tp::Msg* msgs, int n);
+  // Waits up to timeout_ns for one datagram; appends its messages to out. Logs everything.
+  // Returns number of messages appended (0 on timeout), -1 on socket error.
+  int recv(std::vector<tp::Msg>& out, int64_t timeout_ns);
+  int fd() const { return fd_; }
+  uint32_t tx_seq() const { return tx_seq_; }
+  uint64_t tx_dgrams = 0, rx_dgrams = 0, rx_bad = 0;
+ private:
+  int fd_ = -1;
+  uint32_t peer_ip_ = 0;
+  uint16_t peer_port_ = 0;
+  uint32_t tx_seq_ = 0;
+  uint32_t rx_next_ = 0;   // expected seq of the next response message (0 = unknown)
+  uint8_t rx_epoch_ = 0;
+ public:
+  uint64_t rx_gaps = 0, rx_lost = 0;
+};
+
+int open_md_socket(const Common& c);  // bound to bind_ip:md_port, SO_REUSEADDR
+
+// ---- message building / formatting -----------------------------------------------------------
+tp::Msg make_enter(uint8_t side, uint8_t tif, uint16_t sym, uint16_t user, uint32_t token,
+                   uint32_t price, uint32_t qty);
+tp::Msg make_cancel(uint16_t sym, uint16_t user, uint32_t token, uint32_t ref);
+
+enum class Dir { Request, Response, Md };   // which message set a 32-byte message belongs to
+std::string fmt_msg(Dir d, const tp::Msg& m);
+std::string fmt_hdr(const tp::Header& h);
+std::string fmt_log(const tp::LogRecord& r);  // one line (without file prefix)
+std::string reason_str(uint8_t type, uint8_t reason);
+
+// ---- helpers ---------------------------------------------------------------------------------
+bool parse_u32(const std::string& s, uint32_t& v);
+bool parse_price(const std::string& s, uint32_t& ticks);  // "1234" ticks or "12.34" (x100)
+bool parse_qty_px(const std::string& s, uint32_t& qty, uint32_t& px);  // QTY@PRICE
+bool parse_side(const std::string& s, uint8_t& side);
+bool parse_tif(const std::string& s, uint8_t& tif);
+std::vector<std::string> split(const std::string& s, char sep);
+uint32_t next_token();
+extern volatile int g_stop;  // set by SIGINT/SIGTERM
+
+// ---- commands --------------------------------------------------------------------------------
+int cmd_order(Common& c, uint8_t side, std::vector<std::string>& args);
+int cmd_cancel(Common& c, std::vector<std::string>& args);
+int cmd_batch(Common& c, std::vector<std::string>& args);
+int cmd_flow(Common& c, std::vector<std::string>& args);
+int cmd_md(Common& c, std::vector<std::string>& args);
+int cmd_logdump(std::vector<std::string>& args);
+
+// Option parsing helper: removes "--name value" / "--flag" from args.
+struct Opts {
+  std::vector<std::string>& a;
+  explicit Opts(std::vector<std::string>& args) : a(args) {}
+  bool flag(const char* name);
+  bool str(const char* name, std::string& v);
+  bool u32(const char* name, uint32_t& v);
+  bool i64(const char* name, int64_t& v);
+  bool dbl(const char* name, double& v);
+  bool bad_left(const char* cmd);  // any "--x" left -> error message, true
+};
+
+// Response tracker shared by single/batch/replay/flow: follows each order by token.
+struct OrderState {
+  uint16_t sym = 0, user = 0;
+  uint8_t side = 0, tif = 0;
+  uint32_t price = 0, qty = 0, leaves = 0, ref = 0, filled = 0;
+  bool acked = false, done = false, cancel_sent = false;
+  uint64_t sent_ns = 0, ack_ns = 0;
+};
+struct Tracker {
+  std::map<uint32_t, OrderState> orders;          // by token
+  std::map<uint32_t, uint32_t> cancels;           // cancel token -> order ref
+  std::map<uint32_t, uint32_t> ref2tok;           // order ref -> token (acked orders)
+  uint64_t n_a = 0, n_e = 0, n_c = 0, n_j = 0, fill_qty = 0, unmatched = 0;
+  // Applies one response; returns token of the order it belongs to (0 = unknown).
+  uint32_t apply(const tp::Msg& m, uint64_t now);
+  bool all_done() const;
+  size_t open_count() const;
+  void prune_done();                              // drop finished orders (flow mode)
+};
+
+}  // namespace oec

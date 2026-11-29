@@ -1,7 +1,101 @@
 # order_client
 
-`oec`: C++ order entry client for zlab (single orders, CSV batches, flow mode, market data listener, log decode/merge). Part of the trading sim; see `ku5p_exchange/doc/architecture.md` and `ku5p_exchange/doc/protocol.md`.
-
-Status: spec only (phase 1). Nothing to build yet.
+`oec`: C++17 order entry client for zlab (single orders, CSV batches, flow mode, market data listener, log decode/merge). Part of the trading sim; see `ku5p_exchange/doc/architecture.md` and `ku5p_exchange/doc/protocol.md`.
 
 `include/trading_proto.h` is a byte-identical copy of the canonical `ku5p_exchange/include/trading_proto.h` (sha256 prefix `17bc4acf34d6d9b4`); change all three copies together.
+
+## Build
+
+On the build VM, in the `hw-cxx:1` image (node 0):
+
+    docker run --rm --cpuset-cpus=0-13 --cpuset-mems=0 -u $(id -u):$(id -g) -v $PWD:/w -w /w hw-cxx:1 make
+
+This produces `build/oec` and `build/oec-stub`, both static, so they run on zlab (Ubuntu 24.04) as they are. Don't build on the lab hosts.
+
+- `src/`: `oec`. `main.cpp` (CLI), `common.cpp` (clock, log file, UDP, decoding, response tracker), `orders.cpp` (buy/sell/cancel/batch), `flow.cpp`, `md.cpp`, `logdump.cpp`.
+- `test/stub.cpp`: `oec-stub`, a loopback stand-in for the exchange used to test `oec` before `exsim` existed. It is **not** a matching engine: orders never match. Options: `--port`, `--md-port`, `--drop-md N` (drops every Nth MD datagram), `--clear-after N` (CLEAR after N input messages), `--fill-ioc` (a canned full `'E'` for IOC orders). For real testing use `exsim` (`ku5p_exchange/model`).
+
+## Usage
+
+    oec [common options] COMMAND ...
+
+Common options: `--host IP` (10.30.0.1), `--port N` (9000), `--md-port N` (9100), `--bind IP` (local address, e.g. 10.30.0.2 on zlab), `--src-port N`, `--user N` (1), `--log FILE` (`oec-<date>.log`, appended), `--no-log`, `--wait MS` (200), `--timeout MS` (1000), `--quiet`.
+
+| command | what |
+|---|---|
+| `buy\|sell SYM QTY@PRICE [--ioc] [--user N] [--token T]` | one order; prints the request and every response (`->` / `<-`, with the latency of `'A'`/`'J'`) |
+| `cancel SYM REF [--user N] [--token T]` | cancel by order ref (from the `'A'`) |
+| `batch FILE.csv [--pack N] [--rate R]` | lines `side,symbol,qty,price,tif[,user,token]`; `#` comments and a `side,...` header are skipped; `--pack` = messages per datagram (1..40) |
+| `flow [options]` | liquidity (below) |
+| `flow --replay FILE.csv [--cleanup] [-v]` | timed replay (below) |
+| `md [--top] [--check] [--hb] [--duration S] [--count N] [--from IP]` | market data listener |
+| `log-dump [--offset NS] FILE [[--offset NS] FILE ...] [--kind 1,2] [--comp ex,tr,cl] [--rel] [--no-merge] [--raw]` | decode and merge logs |
+
+- **SYM** is the numeric symbol id (0..3). **PRICE** in integer ticks, or with a decimal point in units of 0.01 (`12.34` = 1234 ticks). Output shows ticks.
+- **Token:** if not given, a per-run counter seeded from the clock (milliseconds × 4096).
+- **Done:** a command ends when every order is settled: `'J'`, fully filled, IOC with its final `'C'`, or DAY with an `'A'`. Then it waits `--wait` ms for late fills. An order with no response within `--timeout` ms is a timeout (exit code 1, log kind 0x30).
+- **Source port and sessions:** the exchange keys sessions by (source IP, source port), and its 16-entry table is only emptied by `CLEAR`. So `oec` uses **fixed source ports**: 9001 for buy/sell/cancel/batch and 9002 for flow. Repeated runs therefore reuse one session. Two oec processes that send orders at the same time need different `--src-port`s. Responses to orders entered by an earlier run (late fills) show as `(unmatched)`.
+
+### flow
+
+Rests DAY orders on both sides of a drifting mid and keeps cancel/replacing them. Each message slot (1/rate) does one of the following, round-robin over the symbols:
+
+1. cancel an order that is no longer on the ladder;
+2. otherwise, enter an order at the first empty ladder level (best first, alternating sides);
+3. otherwise, with probability `--replace`, cancel a random resting order; its level is refilled once the `'C'` arrives.
+
+The mid moves ±1 tick at random, `--walk-hz` times per second per symbol. The ladder is `depth` levels per side: bids at `mid - spread/2 - i`, asks at `best bid + spread + i`, clamped to the band. When the run ends, every resting order is canceled (`--no-cleanup` keeps them). A status line is printed every `--stats-ms`.
+
+Options: `--syms 0,1` (0), `--mid T` (band middle), `--band-base T` (10000), `--spread T` (2), `--depth N` (5), `--size Q` (10; each order is random in size/2 .. 1.5·size), `--rate MSG/S` (100), `--duration S` (10), `--walk-hz F` (5), `--replace F` (1.0), `--seed N` (clock), `--flow-user N` (2), `-v` (print every message).
+
+Replay CSV:
+
+- `t_us,O,side,sym,qty,price[,tif[,user[,token]]]` enters an order.
+- `t_us,X,sym,REF` cancels. REF is an order ref, or `#N` for the order on line N of the same file (physical line number); if that order has no ref yet, the cancel is skipped and counted.
+
+Events are sent at `t_us` after the start. Replay leaves orders resting unless `--cleanup` is given.
+
+### md
+
+Binds `--md-port` and decodes every MD datagram. It prints one line per message, or a live top-of-book screen with `--top`.
+
+- **Sequence:** `seq` is the number of the first message. A forward jump is a gap: it is reported, logged (0x30 code 3) and makes the top of book unknown until the next `'Q'`. A `SNAPSHOT` datagram (the 1 ms heartbeat) carries the next number and doesn't consume it; its `'Q'`s refresh the top of book. Pass `--hb` to print snapshot lines.
+- **Epoch:** an epoch change (CLEAR) resets all state.
+- **`--check`:** keeps an L3 book from `'A'`/`'E'`/`'X'` and checks every `'Q'` against it, and every snapshot `'Q'` against the last sequenced `'Q'`. The L3 check stops after a gap.
+
+### log-dump
+
+Reads 64-byte records from any component (oec, exlog, trlog) and merges them by timestamp; the sort is stable, so equal timestamps keep file and log order. `--offset NS` applies to the next file, because the component clocks are not synchronised. `--rel` prints seconds from the first record. With several files, each line is prefixed with `[file index]`. Each file's `log_seq` gaps are reported on stderr, since a gap means replay is not exact. A log appended by several runs restarts `log_seq` at 1 at each run; that is not counted as a gap.
+
+## Log (component 3)
+
+Every OE datagram sent or received is logged: a header record (kind 0x05, code 1 = in, 2 = out), followed by one record per message (0x02 OE out, 0x01 OE in), all with the same `dgram_id`. In `md`, every MD datagram is logged the same way (0x05, then 0x04 per message, snapshots included, about 5 records per ms when idle). `ts` is the client clock: `CLOCK_REALTIME` ns; the header carries its low 48 bits. `peer_ip` is the numeric IPv4 (10.30.0.1 = 0x0A1E0001). `port` is 0, and `aux` is 0 on message copies.
+
+Event codes:
+
+| kind | code | meaning | w20 / w24 / aux / words |
+|---|---|---|---|
+| 0x10 | 1 | flow: mid move | sym / 0 / new mid / old mid |
+| 0x10 | 2 | flow: enter | token / sym / mid / sym, side, price, qty |
+| 0x10 | 3 | flow: cancel, off ladder | token / sym / ref / sym, side, price, leaves |
+| 0x10 | 4 | flow: cancel/replace | as 3 |
+| 0x10 | 5 | flow: cleanup | count, then one record per cancel as 3 |
+| 0x10 | 6 | replay event sent | line / `'O'`,`'X'` / token or ref |
+| 0x20 | 1 | start | flow: nsyms / user / duration ms / mid, spread, depth, size, rate, seed; replay: events / 1; md: md port |
+| 0x20 | 2 | stop | open orders / interrupted / skipped |
+| 0x30 | 1 | timeout | token / 0 = order, 1 = cancel, 2 = replay ref missing / ref |
+| 0x30 | 2 | socket error | errno / 0 send, 1 OE recv, 2 MD recv |
+| 0x30 | 3 | MD gap | expected / 0 gap, 1 backwards / lost / expected, got |
+| 0x30 | 4 | malformed datagram | bytes / count / src ip / magic, version |
+| 0x30 | 5 | MD epoch change | expected / old epoch / new epoch / old, new, seq |
+| 0x30 | 6 | L3 / snapshot check mismatch | seq / sym / ref or 1 |
+| 0x30 | 7 | unmatched OE response | type |
+| 0x30 | 8 | OE response seq gap | expected / 0 gap, 1 backwards / difference / expected, got, epoch |
+| 0x40 | 1 | flow stats (every --stats-ms) | open / 0 / elapsed ms / O, X, A, E, C, J, fill qty, timeouts |
+| 0x40 | 2 | md stats (1 s, and final with w24 = 1) | next seq / 0 or 1 / 0 / dgrams, msgs, snapshots, gaps, lost, resets, malformed, mismatches |
+
+## Status
+
+- Tested against `oec-stub` on localhost: every command, flow at 500 msg/s with MD loss and CLEAR injected, replay, and log-dump merging.
+- End to end against `exsim`: pending.
+- Not deployed to zlab yet.
