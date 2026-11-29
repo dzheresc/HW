@@ -1,7 +1,8 @@
 #!/bin/bash
 # remote.sh HOST [-c CONFIG] [-o LOCAL_OUT]: run trading_sim natively on a build-pool host (zlab: g++, no Xilinx).
 # Copies only what the run needs to a fresh ~/build/tsim-XXXX, runs under nice, fetches the output back and removes
-# the remote directory (also on Ctrl-C / a dropped connection: a trap kills the remote processes and removes it).
+# the remote directory (also on Ctrl-C / a dropped connection: a trap kills the run's own process group, recorded in
+# $R/pgid at start, and removes the directory; nothing is killed by name or pattern).
 # It refuses to start if the host is busy (load > 2), if any bench process (oec, exsim, trsim, exlog, trlog) runs,
 # or if a bench port (9000, 9100, 9001, 9002, 9200) or one of the sim's own ports (PORT_BASE, default 29000) is
 # bound: the sim binds 127.0.0.1 on PORT_BASE ports only, but a live bench session must never be disturbed.
@@ -31,10 +32,9 @@ R=$(ssh -o BatchMode=yes "$HOST" 'mkdir -p ~/build && mktemp -d ~/build/tsim-XXX
 SSH_PID=""
 cleanup() {
   [ -n "$SSH_PID" ] && kill "$SSH_PID" 2>/dev/null
-  # "[t]sim-XXXX/" matches the sim's processes but not this command's own shell (whose command line holds the
-  # pattern, not the path), so pkill doesn't kill itself before the rm
-  local pat="${R%/*}/[t]${R##*/t}/"
-  ssh -o BatchMode=yes "$HOST" "rm -rf '$R'; pkill -f '$pat' 2>/dev/null; true"
+  # the run's process group only (setsid at start wrote its PGID); TERM, a short grace, KILL, then the directory
+  ssh -o BatchMode=yes "$HOST" "pg=\$(cat '$R/pgid' 2>/dev/null); \
+    if [ -n \"\$pg\" ]; then kill -TERM -- -\$pg 2>/dev/null; sleep 1; kill -KILL -- -\$pg 2>/dev/null; fi; rm -rf '$R'"
 }
 trap 'cleanup; exit 130' INT TERM
 trap cleanup EXIT
@@ -45,7 +45,8 @@ tar -C "$(dirname "$OEC_DIR")" -c --exclude=build "$(basename "$OEC_DIR")" | ssh
 scp -q "$CONFIG" "$HOST:$R/run.conf"
 # in the background + wait: bash runs a trap only after a foreground command returns, but `wait` is interruptible,
 # so Ctrl-C / TERM cleans up at once instead of after the whole run
-ssh -o BatchMode=yes "$HOST" "cd $R && PORT_BASE=$PB OEC_DIR=$R/oec/$(basename "$OEC_DIR") ./trading_sim/run.sh --native -c $R/run.conf -o $R/out" &
+# setsid -w: the run is its own session and process group (PGID = the shell that writes it), and ssh still waits
+ssh -o BatchMode=yes "$HOST" "cd $R && setsid -w bash -c 'echo \$\$ > $R/pgid; exec env PORT_BASE=$PB OEC_DIR=$R/oec/$(basename "$OEC_DIR") ./trading_sim/run.sh --native -c $R/run.conf -o $R/out'" &
 SSH_PID=$!
 wait $SSH_PID
 RC=$?

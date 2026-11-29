@@ -26,12 +26,13 @@ rm -f "$B/exctl" "$B/trctl"; mkfifo "$B/exctl" "$B/trctl"
     < "$B/exctl" > "$OUT/exsim.out" 2>&1 ) &
 exec 3>"$B/exctl"
 sleep 0.3
-timeout $((DURATION + 10)) "$OEC" --host 127.0.0.1 --port $P_OE --bind 127.0.0.1 --md-port $P_MD_OEC --log "$L/md.log" md --check \
+# --foreground: timeout must not move oec into its own process group (remote.sh kills the run by its PGID)
+timeout --foreground $((DURATION + 10)) "$OEC" --host 127.0.0.1 --port $P_OE --bind 127.0.0.1 --md-port $P_MD_OEC --log "$L/md.log" md --check \
   --duration $((DURATION + 4)) > "$OUT/md.out" 2>&1 &
 MD_PID=$!
 sleep 0.5   # md must be bound before the first MD message
 T0=$(date +%s.%N)
-timeout $((DURATION + 15)) "$OEC" --host 127.0.0.1 --port $P_OE --bind 127.0.0.1 --src-port $P_FLOW --log "$L/flow.log" flow --syms $SYMS --duration $DURATION $FLOW_ARGS \
+timeout --foreground $((DURATION + 15)) "$OEC" --host 127.0.0.1 --port $P_OE --bind 127.0.0.1 --src-port $P_FLOW --log "$L/flow.log" flow --syms $SYMS --duration $DURATION $FLOW_ARGS \
   > "$OUT/flow.out" 2>&1 &
 FLOW_PID=$!
 sleep 1
