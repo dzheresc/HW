@@ -46,6 +46,14 @@ x ex-ip 10.20.0.7 > /dev/null 2>&1; x ex-mac 02:4B:55:00:02:07 > /dev/null 2>&1;
   && pass "ex-ip / ex-mac" || fail "ex-ip/mac" "rc $rc"
 out=$(x t2t-clear 2>&1); rc=$?
 [ $rc = 0 ] && [ "$(reg 0xEF8)" = 0 ] && [ "$(reg 0xEF0)" = 4294967295 ] && [ "$(reg 0xF18)" = 0 ] && pass "t2t-clear: count 0, min 0xFFFFFFFF, histogram zeroed" || fail "t2t-clear" "rc $rc: $out"
+setreg() { python3 -c "import struct,sys; b=bytearray(open('bar','rb').read()); struct.pack_into('<I', b, int(sys.argv[1],0), int(sys.argv[2],0)); open('bar','wb').write(b)" "$1" "$2"; }
+setreg 0xFFC 1   # fake: the next write is lost (write queue full)
+out=$(x rate 30 2>&1); rc=$?
+[ $rc = 1 ] && grep -q 'FAIL 0xE18 RATE.*write LOST' <<< "$out" && [ "$(reg 0xE18)" = 20 ] && [ "$(reg 0xFD0)" = 1 ] \
+  && pass "lost write (WR_LOST grew): reported, rc 1" || fail "write lost" "rc $rc: $out"
+out=$(x show 2>&1)
+grep -q "warning: STATUS says a register write was lost earlier (WR_LOST 1)" <<< "$out" && grep -q 'write lost)  WR_LOST 1' <<< "$out" \
+  && pass "sticky STATUS bit 1 warned on the next run" || fail "sticky" "$out"
 out=$(timeout 10 "$T" --fake-bar bar --expect-major 0x0005 show 2>&1); rc=$?
 [ $rc = 2 ] && grep -q 'is not k7_trader' <<< "$out" && pass "wrong VERSION family refused" || fail "identity" "rc $rc: $out"
 echo "$fails failed"; exit $fails

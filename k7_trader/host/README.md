@@ -5,7 +5,7 @@
 - It appends the raw 64-byte records to a file and/or decodes them to stdout.
 - It warns on `log_seq` gaps and reports `LOG_DROPS`.
 
-The core is `fpgalog.h` (sha256 prefix `a1b0c3e95d6d7077`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `trlog.cpp` only names the target.
+The core is `fpgalog.h` (sha256 prefix `363e3de5f2cd8621`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `trlog.cpp` only names the target.
 
 ## Build
 
@@ -43,7 +43,7 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
 
 - **Device check:** before touching the FIFO, trlog checks the PCI ID, the BAR0 ID register (0x000), the VERSION family (`VERSION >> 16` = `0x0011`) and MAGIC (0xE28 = "TRDR" (0x54524452)). It refuses any other design, because a `LOG_DATA` read on a wrong design could have side effects. `--expect-major 0xNNNN` overrides the family, for bring-up only.
 - **Link down:** a BAR that reads all-ones (link down) stops the tool.
-- **One drainer per card:** `LOG_DATA` pops and a `LOG_COUNT` read restarts the head record, so two readers would corrupt each other's records. The tool takes an exclusive `flock` on `/run/lock/fpgalog-<bdf>.lock` and refuses to run if another exlog/trlog holds it.
+- **One drainer per card:** `LOG_DATA` pops and a `LOG_COUNT` read restarts the head record, so two readers would corrupt each other's records. The tool takes an exclusive `flock` on `/run/lock/fpgalog-<bdf>.lock` for any run that touches the FIFO (drain, `--clear`, `--enable`) and refuses if another exlog/trlog holds it. `--stats` reads no FIFO register and runs without the lock, also next to a running drainer.
 - **Access width:** every register access is a single 32-bit volatile load or store; a 64-bit read of `LOG_DATA` would also hit the next register.
 - **Writes:** trlog writes only `LOG_CTRL`, and only with an explicit flag:
   - `--clear` sets LOG_CLEAR (bit 31): this empties the FIFO and zeroes LOG_DROPS, and the bit self-clears; log_seq continues.
@@ -104,7 +104,8 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
 
 - **Ordering:** `set` on an enabled symbol disables it first, writes the parameters, and re-enables it last. It stays disabled if a write was not applied or clip/max_pos is 0, so the strategy never trades on a half-written set.
 - **Read-back:** every RW write is read back, and a mismatch is `FAIL ... not applied`, exit 1.
-  - **Shell read-back:** on R3's shell as of #31, read-back shows the shadow register rather than the applied value. R3 is changing it to return the applied value; until then a pass only proves the write reached the shadow. Re-check when that lands.
+  - **Shell read-back:** since tx-k7-shell 4645433 the shell reads back the applied value.
+  - **Lost writes:** a write is also reported as **lost** if `WR_LOST` (0xFD0) grew during it (the 64-deep write queue was full; the shell logs 0x30/0x0120). A sticky STATUS bit 1 from an earlier loss is warned about at start.
 - **Write-only:** `T2T_CTRL` can't be read back; `t2t-clear` checks that `T2T_COUNT` is 0 afterwards.
 - **Validation:**
   - user 1..65535, with a note outside the bot range 100..109;
@@ -112,4 +113,4 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
   - ack-timeout ≥ 1.
 - **Other options:** `-n` is a dry run (reads, prints the planned writes, writes nothing); `-d BDF` picks the card.
 - **Logging:** the FPGA logs every write (0x20/0x0100), and `trlog` shows them by register name.
-- **Tests:** `./test_trctl.sh build/trctl` runs 12 fake-BAR cases, covering the masked fields, the T2T clear, and the set ordering in the dry run.
+- **Tests:** `./test_trctl.sh build/trctl` runs 14 fake-BAR cases, covering the masked fields, the T2T clear, the set ordering in the dry run, and a lost write (the fake's test knob 0xFFC loses the next write).

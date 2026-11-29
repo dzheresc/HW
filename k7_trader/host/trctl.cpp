@@ -1,6 +1,6 @@
 // trctl - control the k7_trader over BAR0 (R3's k7_trader/README.md "BAR0 registers").
-// Run on oldgamer as root. Every RW write is read back (once R3's shell reads back applied values,
-// a mismatch means the write was refused), and the FPGA logs every write (0x20/0x0100) for trlog.
+// Run on oldgamer as root. Every RW write is read back (the shell reads back the applied value since
+// tx-k7-shell 4645433) and checked against WR_LOST, and the FPGA logs every write (0x20/0x0100) for trlog.
 //   trctl show
 //   trctl set SYM [fv=T] [edge=T] [clip=Q] [max_pos=Q]   (a symbol that was enabled is disabled
 //                                                         first and re-enabled last)
@@ -16,7 +16,9 @@ using fpgalog::die;
 
 constexpr uint32_t R_KILL = 0xE10, R_USER = 0xE14, R_RATE = 0xE18, R_EX_MAC_LO = 0xE1C, R_EX_MAC_HI = 0xE20,
                    R_T2T_CTRL = 0xE24, R_STATUS = 0xE2C, R_T2T_SUM_HI = 0xE30, R_EX_IP = 0xE38, R_ACK_TIMEOUT = 0xE3C,
-                   R_T2T_MIN = 0xEF0, R_T2T_COUNT = 0xEF8;
+                   R_T2T_MIN = 0xEF0, R_T2T_COUNT = 0xEF8, R_WR_LOST = 0xFD0;
+constexpr uint32_t kStatusWrLost = 2;  // STATUS bit 1: sticky "a register write was lost"
+constexpr uint32_t R_FAKE_LOSE = 0xFFC;  // fake BAR only (reserved on the FPGA): nonzero = lose the next write
 constexpr uint32_t kNumSym = 4;
 uint32_t sym_base(uint32_t s) { return 0xE40 + 0x20 * s; }
 enum : uint32_t { kFv = 0x0, kEdge = 0x4, kClip = 0x8, kMaxPos = 0xC, kEnable = 0x10 };
@@ -27,8 +29,17 @@ bool writable(uint32_t off) {
   return off >= 0xE40 && off < 0xEC0 && (off & 0x1F) <= 0x10;
 }
 
-// Fake BAR: the trader's write semantics (masked fields; T2T_CTRL clears the stats and reads 0).
-void effects(volatile uint32_t* r, uint32_t off, uint32_t v, uint32_t) {
+// Fake BAR: the trader's write semantics (masked fields; T2T_CTRL clears the stats and reads 0), and a
+// test knob: when the reserved word 0xFFC is nonzero, the next write is lost as with a full write
+// queue (old value kept, WR_LOST + 1, STATUS bit 1 set).
+void effects(volatile uint32_t* r, uint32_t off, uint32_t v, uint32_t old) {
+  if (r[R_FAKE_LOSE / 4]) {
+    r[R_FAKE_LOSE / 4] = 0;
+    r[off / 4] = old;
+    r[R_WR_LOST / 4] = r[R_WR_LOST / 4] + 1;
+    r[R_STATUS / 4] = r[R_STATUS / 4] | kStatusWrLost;
+    return;
+  }
   if (off == R_KILL) r[off / 4] = v & 1;
   else if (off == R_USER) r[off / 4] = v & 0xFFFF;
   else if (off == R_EX_MAC_HI) r[off / 4] = v & 0xFFFF;
@@ -55,9 +66,9 @@ std::string nm(const char* f, uint32_t s) { return std::string(f) + "[" + std::t
 
 void show(fpgactl::Ctl& x) {
   uint32_t st = x.rd(R_STATUS);
-  std::printf("KILL %s  USER %u  RATE %u/ms  ACK_TIMEOUT %u us  STATUS 0x%x (SFP A link %s)\n",
+  std::printf("KILL %s  USER %u  RATE %u/ms  ACK_TIMEOUT %u us  STATUS 0x%x (SFP A link %s%s)  WR_LOST %u\n",
               (x.rd(R_KILL) & 1) ? "ON" : "off", x.rd(R_USER) & 0xFFFF, x.rd(R_RATE), x.rd(R_ACK_TIMEOUT), st,
-              (st & 1) ? "up" : "down");
+              (st & 1) ? "up" : "down", (st & kStatusWrLost) ? ", write lost" : "", x.rd(R_WR_LOST));
   std::printf("exchange %s  %s\n", fpgalog::ip_str(x.rd(R_EX_IP)).c_str(),
               fpgactl::mac_str(x.rd(R_EX_MAC_HI) & 0xFFFF, x.rd(R_EX_MAC_LO)).c_str());
   std::printf("sym        fv   edge   clip max_pos enable\n");
@@ -94,6 +105,10 @@ int main(int argc, char** argv) {
     std::string cmd = a[0];
     a.erase(a.begin());
     fpgactl::Ctl x = fpgactl::open_ctl(t, c);
+    x.lost_count = [&x] { return x.rd(R_WR_LOST); };
+    if (x.rd(R_STATUS) & kStatusWrLost)
+      std::fprintf(stderr, "trctl: warning: STATUS says a register write was lost earlier (WR_LOST %u); check "
+                           "settings with 'trctl show'\n", x.rd(R_WR_LOST));
     if (cmd == "show" && a.empty()) {
       show(x);
     } else if (cmd == "set" && a.size() >= 2) {

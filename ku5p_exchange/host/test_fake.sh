@@ -177,6 +177,18 @@ out2=$(timeout 10 "$TOOL" --fake-bar bar7 --fake-fifo recs -o /dev/null 2>&1); r
 if [ $rc = 2 ] && grep -q 'another drainer' <<< "$out" && [ $rc2 = 0 ]; then pass "second drainer refused while the first runs; free again afterwards"
 else fail "drainer lock" "rc $rc/$rc2: $out"; fi
 
+# 7e. --stats reads no FIFO register, so it runs while a drainer holds the lock.
+mkbar bar8 $ID $(printf '0x%04x0003' $MAJOR)
+timeout 10 "$TOOL" --fake-bar bar8 --fake-fifo recs --fake-visible 1 --follow --duration 2 -o /dev/null > /dev/null 2>&1 &
+D1=$!
+sleep 0.3
+out=$(timeout 10 "$TOOL" --fake-bar bar8 --stats 2>&1); rc=$?
+out2=$(timeout 10 "$TOOL" --fake-bar bar8 --clear 2>&1); rc2=$?
+wait $D1
+if [ $rc = 0 ] && ! grep -q 'another drainer' <<< "$out" && [ $rc2 = 2 ] && grep -q 'another drainer' <<< "$out2"; then
+  pass "--stats runs next to a drainer; --clear (a FIFO operation) is still refused"
+else fail "--stats lock" "rc $rc/$rc2: $out | $out2"; fi
+
 # 8. --enable: only the enabled kinds are logged (0x01 OE in = bit 0, 0x05 hdr = bit 4), plus the
 #    LOG_CTRL write itself (register writes are always logged), first.
 mkbar bar3 $ID $(printf '0x%04x0003' $MAJOR)

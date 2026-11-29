@@ -16,6 +16,9 @@ struct Ctl {
   std::unique_ptr<fpgalog::Bar> bar;
   bool dry = false, quiet = false;
   int failures = 0;
+  // Optional design counter of lost register writes (trader: WR_LOST); a write during which it grows
+  // is reported as lost even if the read-back happens to match.
+  std::function<uint32_t()> lost_count;
 
   uint32_t rd(uint32_t off) { return bar->rd(off); }
   // Writes `v` to `off` and reads it back. `expect` is the value the applied register must read
@@ -27,12 +30,15 @@ struct Ctl {
       return true;
     }
     uint32_t before = bar->rd(off);
+    uint32_t lost0 = lost_count ? lost_count() : 0;
     bar->wr(off, v);
     uint32_t got = bar->rd(off) & mask;
-    bool ok = got == want;
+    bool lost = lost_count && lost_count() != lost0;
+    bool ok = got == want && !lost;
     if (!quiet || !ok)
       std::printf("%s 0x%03X %-16s %u -> %u%s\n", ok ? "set " : "FAIL", off, name, before & mask, got,
-                  ok ? "" : (" (wrote " + std::to_string(v) + ", not applied)").c_str());
+                  lost ? " (write LOST: the design's write queue was full)"
+                       : ok ? "" : (" (wrote " + std::to_string(v) + ", not applied)").c_str());
     if (!ok) failures++;
     return ok;
   }

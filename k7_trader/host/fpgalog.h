@@ -588,15 +588,6 @@ inline int run(const Target& t, int argc, char** argv) {
     }
     std::unique_ptr<Bar> bar = open_bar(t, o.bdf, o.fake_bar, o.fake_fifo, o.visible, o.drop_every, o.preload);
 
-    // One drainer per card: LOG_DATA pops and a LOG_COUNT read restarts the head record, so two
-    // readers would corrupt each other's records. Advisory lock per device (per fake BAR file).
-    std::string lock_path = o.fake_bar.empty() ? "/run/lock/fpgalog-" + bar->where() + ".lock" : o.fake_bar + ".lock";
-    int lock_fd = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (lock_fd < 0) die("cannot open lock " + lock_path + ": " + strerror(errno));
-    if (flock(lock_fd, LOCK_EX | LOCK_NB) < 0)
-      die("another drainer (exlog/trlog) holds " + lock_path + " for this card; only one may read the log FIFO");
-    // (the lock is released when the process exits)
-
     // Identify the design before touching the FIFO (a LOG_DATA read pops a record).
     uint32_t ver = identify(*bar, t, o.expect_major);
     if (o.stats) {  // read-only: no FIFO access, no writes
@@ -605,6 +596,16 @@ inline int run(const Target& t, int argc, char** argv) {
       t.stats(*bar);
       return 0;
     }
+    // One drainer per card (taken only now: --stats above reads no FIFO register and runs lock-free
+    // next to a drainer): LOG_DATA pops and a LOG_COUNT read restarts the head record, so two
+    // readers would corrupt each other's records. Advisory lock per device (per fake BAR file).
+    std::string lock_path = o.fake_bar.empty() ? "/run/lock/fpgalog-" + bar->where() + ".lock" : o.fake_bar + ".lock";
+    int lock_fd = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lock_fd < 0) die("cannot open lock " + lock_path + ": " + strerror(errno));
+    if (flock(lock_fd, LOCK_EX | LOCK_NB) < 0)
+      die("another drainer (exlog/trlog) holds " + lock_path + " for this card; only one may read the log FIFO");
+    // (the lock is released when the process exits)
+
     // Optional control writes (the FPGA logs every one as kind 0x20 code 0x0100).
     if (o.enable >= 0 || o.clear) {
       uint32_t cur = bar->rd(R_LOG_CTRL) & kCtrlEnableMask;
