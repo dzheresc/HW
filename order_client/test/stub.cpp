@@ -55,6 +55,9 @@ static std::map<uint32_t, Order> book;   // ref -> resting order
 static std::map<std::tuple<uint32_t, uint16_t>, Sess> sessions;
 static uint32_t band_base = tp::kDefaultBandBase;
 
+static uint8_t last_buf[16 + 40 * 32];
+static size_t last_len = 0;
+
 static void send_dgram(int fd, const sockaddr_in& to, uint16_t magic, uint32_t seq, uint8_t flags,
                        const std::vector<tp::Msg>& m) {
   uint8_t buf[16 + 40 * 32];
@@ -69,6 +72,8 @@ static void send_dgram(int fd, const sockaddr_in& to, uint16_t magic, uint32_t s
   memcpy(buf, &h, 16);
   for (size_t i = 0; i < m.size(); i++) memcpy(buf + 16 + 32 * i, m[i].raw, 32);
   sendto(fd, buf, 16 + 32 * m.size(), 0, (const sockaddr*)&to, sizeof to);
+  memcpy(last_buf, buf, 16 + 32 * m.size());  // for --dup-every: a duplicate is byte-identical
+  last_len = 16 + 32 * m.size();
 }
 
 static tp::Msg top_of(uint16_t sym, uint64_t ts) {
@@ -153,8 +158,8 @@ int main(int argc, char** argv) {
     if (se.next == 0) se.next = seq_start;
     if (seq_restart_at && ++n_restart_count == seq_restart_at) se.next = 1;  // numbering restarts (same epoch)
     send_dgram(oe_fd, to, tp::kMagicOE, se.next, 0, msgs);  // seq assigned at send time
-    if (dup_every && ++n_resp_dgrams % dup_every == 0)
-      send_dgram(oe_fd, to, tp::kMagicOE, se.next, 0, msgs);  // injected duplicate (same seq)
+    if (dup_every && ++n_resp_dgrams % dup_every == 0)  // injected duplicate: the same bytes again
+      sendto(oe_fd, last_buf, last_len, 0, (const sockaddr*)&to, sizeof to);
     se.next += uint32_t(msgs.size());
   };
   uint64_t last_md = now_ns();

@@ -249,5 +249,16 @@ if [ $rc = 0 ] && grep -q 'responses: A 30 E 0 C 30 J 0, filled qty 0, unmatched
    && grep -q 'duplicate responses dropped 0' <<< "$out"; then pass "early restart (seq 1, few messages behind): resynced, not dropped"
 else fail "early restart" "rc $rc: $(grep -E 'responses|batch' <<< "$out")"; fi
 
+# 17. A duplicate of the seq-1 datagram (same header ts48) is a duplicate, not a restart: with every
+#     response datagram sent twice, each order is answered once and no restart is logged. (Case 16
+#     covers the other outcome: a new seq-1 datagram with a different ts48 is a restart.)
+start_stub --dup-every 1
+out=$(oec batch dup.csv --quiet 2>&1); rc=$?
+stop_stub > /dev/null
+nd=$(sed -n 's/.*duplicate responses dropped \([0-9]*\),.*/\1/p' <<< "$out")
+if [ $rc = 0 ] && grep -q 'responses: A 30 E 0 C 30 J 0, filled qty 0, unmatched 0, timeouts 0' <<< "$out" && grep -q 'seq restarts 0$' <<< "$out" && [ "${nd:-0}" -ge 30 ]; then
+  pass "duplicate of the seq-1 datagram (same ts48): dropped, no restart ($nd duplicates)"
+else fail "seq-1 duplicate" "rc $rc: $(grep -E 'responses|batch' <<< "$out")"; fi
+
 echo "$fails failed"
 exit $fails

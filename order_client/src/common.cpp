@@ -233,11 +233,16 @@ int OeSession::recv(std::vector<tp::Msg>& out, int64_t timeout_ns) {
   // The first datagram of a run only syncs (the session may have existed before this process).
   // Behind the expected seq by 1..1024 (same epoch) = duplicate or replay: dropped (logged, not
   // applied). Further behind = the exchange restarted its numbering: logged, resynced, processed.
-  // Ahead = gap: logged, then processed. Compared modulo 2^32. A datagram starting at seq 1 is
-  // always a restart (a fresh numbering), even when fewer than 1024 messages had been numbered.
+  // Ahead = gap: logged, then processed. Compared modulo 2^32. A datagram starting at seq 1 that is
+  // behind is a restart (fresh numbering) unless its header ts48 equals that of the last seq-1
+  // datagram of this session: then it is a duplicate of that datagram.
   constexpr uint32_t kDupWindow = 1024;
   int32_t ahead = int32_t(h.seq - rx_next_);
-  if (rx_next_ && h.epoch == rx_epoch_ && ahead < 0 && h.seq != 1 && uint32_t(-int64_t(ahead)) <= kDupWindow) {
+  uint64_t ts48 = tp::get_ts48(h);
+  if (h.epoch != rx_epoch_) have_seq1_ = false;
+  bool seq1_dup = h.seq == 1 && have_seq1_ && ts48 == seq1_ts48_;
+  if (rx_next_ && h.epoch == rx_epoch_ && ahead < 0 && (h.seq != 1 || seq1_dup) &&
+      (seq1_dup || uint32_t(-int64_t(ahead)) <= kDupWindow)) {
     rx_dups++;
     uint32_t w[4];
     memcpy(w, &h, sizeof h);
@@ -263,6 +268,7 @@ int OeSession::recv(std::vector<tp::Msg>& out, int64_t timeout_ns) {
   }
   rx_epoch_ = h.epoch;
   rx_next_ = h.seq + h.count;
+  if (h.seq == 1) have_seq1_ = true, seq1_ts48_ = ts48;
   for (int i = 0; i < h.count; i++) {
     tp::Msg m;
     memcpy(m.raw, buf + tp::kHdrBytes + i * 32, 32);

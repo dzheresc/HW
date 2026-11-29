@@ -92,6 +92,8 @@ class OeSession {
   uint32_t tx_seq_ = 0;
   std::map<uint32_t, uint64_t> pending_;  // request token -> send ns, for the first response's aux
   uint32_t rx_next_ = 0;   // expected seq of the next response message (0 = unknown)
+  bool have_seq1_ = false;  // ts48 of this session's last datagram that started at seq 1 (this epoch)
+  uint64_t seq1_ts48_ = 0;
   uint8_t rx_epoch_ = 0;
  public:
   uint64_t rx_gaps = 0, rx_lost = 0, rx_dups = 0, rx_restarts = 0;
