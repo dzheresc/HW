@@ -1,0 +1,162 @@
+// Strategy core STUB for k7_trader (tx_clk). Placeholder for the HLS `strategy` core, with the
+// same stream interface (k7_trader/README.md "Strategy core interface"):
+//   in   s_msg[255:0] + s_tag[127:0] + s_flags[15:0], valid/ready
+//        tag = {rx_ts_cycles[63:0], peer_ip[31:0], peer_port[15:0], dgram_id[15:0]}
+//        flags: [0] MD (else OE response) [1] first msg of its datagram [2] last [3] seq gap
+//               before this datagram [4] epoch change [5] snapshot [15:8] epoch
+//               ([3]/[4] are only set on the first message)
+//   out  orders o_msg[255:0] + o_aux[31:0] (rx_ts[31:0] of the causing 'Q') + o_auxv, valid/ready
+//   out  log records l_rec[511:0] (ts, component and log seq are filled in by the shell), valid/ready
+//   params (levels, tx_clk): per symbol fv, edge, clip (0 = disabled), max_pos, enable; kill, user,
+//        rate, ack_timeout_us;
+//        p_wr pulses after any parameter write, p_wr_sym = its symbol (4 = global)
+// What the stub does: the fair-value rule of architecture.md with clip and max_pos, the position
+// from 'E' responses, and tops marked unknown on a gap / epoch change. Not done here (the HLS
+// core will): the rate limit, the one-outstanding-order-per-symbol limit and the ack timeout.
+// One message at a time: accept, decide, hand out the outputs, then the next.
+`default_nettype none
+module tr_strat_stub (
+    input  wire         clk, rst,
+    input  wire         s_valid,
+    output wire         s_ready,
+    input  wire [255:0] s_msg,
+    input  wire [127:0] s_tag,
+    input  wire [15:0]  s_flags,
+    output reg          o_valid = 1'b0,
+    input  wire         o_ready,
+    output reg  [255:0] o_msg,
+    output reg  [31:0]  o_aux,
+    output reg          o_auxv,
+    output reg          l_valid = 1'b0,
+    input  wire         l_ready,
+    output reg  [511:0] l_rec,
+    input  wire [127:0] p_fv, p_edge, p_clip, p_maxpos,   // symbol s at [32s +: 32]
+    input  wire [3:0]   p_en,
+    input  wire         p_kill,
+    input  wire [15:0]  p_user,
+    input  wire [31:0]  p_rate,          // max orders per fixed 1 ms window; 0 blocks all
+    input  wire [31:0]  p_ack_to,        // ack_timeout_us: outstanding order with no final response
+    input  wire         p_wr,
+    input  wire [2:0]   p_wr_sym
+);
+    `include "tr_defs.vh"
+
+    reg [3:0]   known = 4'd0;
+    reg [3:0]   bv = 4'd0, av = 4'd0;
+    reg [31:0]  bpx [0:3], bqty [0:3], apx [0:3], aqty [0:3];
+    reg signed [31:0] pos [0:3];
+    reg [31:0]  token = 32'd1;
+    reg [3:0]   pw_pend = 4'd0;
+    integer i;
+    initial for (i = 0; i < 4; i = i + 1) begin
+        bpx[i] = 0; bqty[i] = 0; apx[i] = 0; aqty[i] = 0; pos[i] = 0;
+    end
+
+    localparam ST_IDLE = 2'd0, ST_EVAL = 2'd1, ST_OUT = 2'd2;
+    reg [1:0]   st = ST_IDLE;
+    reg [255:0] m;
+    reg [127:0] tg;
+    reg [15:0]  fl;
+    reg         from_pw = 1'b0;
+    reg [1:0]   pw_sym = 2'd0;
+
+    assign s_ready = (st == ST_IDLE) && (pw_pend == 4'd0);
+
+    wire [7:0]  m_type = m[7:0];
+    wire [15:0] m_sym  = m[47:32];
+    wire        is_q   = fl[0] && m_type == "Q" && m_sym < 16'd4;
+    wire        is_e   = ~fl[0] && m_type == "E" && m_sym < 16'd4;
+    wire [1:0]  s      = from_pw ? pw_sym : m_sym[1:0];
+
+    // the rule for symbol s, on the top as it is after this message
+    wire        t_bv  = is_q & ~from_pw ? m[8]  : bv[s];
+    wire        t_av  = is_q & ~from_pw ? m[9]  : av[s];
+    wire [31:0] t_bpx = is_q & ~from_pw ? m[95:64]   : bpx[s];
+    wire [31:0] t_bq  = is_q & ~from_pw ? m[127:96]  : bqty[s];
+    wire [31:0] t_apx = is_q & ~from_pw ? m[159:128] : apx[s];
+    wire [31:0] t_aq  = is_q & ~from_pw ? m[191:160] : aqty[s];
+    wire        t_known = (is_q & ~from_pw) | (known[s] & ~(~from_pw & fl[0] & fl[1] & (fl[3] | fl[4])));
+    wire [31:0] fv = p_fv[32*s +: 32], edg = p_edge[32*s +: 32], clip = p_clip[32*s +: 32],
+                mp = p_maxpos[32*s +: 32];
+    wire signed [33:0] ps = {{2{pos[s][31]}}, pos[s]};
+    wire signed [33:0] room_b = $signed({2'b00, mp}) - ps;      // can still buy
+    wire signed [33:0] room_s = $signed({2'b00, mp}) + ps;      // can still sell
+    wire        buy  = t_av && ({1'b0, t_apx} + {1'b0, edg} <= {1'b0, fv});
+    wire        sell = t_bv && ({1'b0, t_bpx} >= {1'b0, fv} + {1'b0, edg});
+    function [31:0] min3(input [31:0] a, input [31:0] b, input [33:0] c);
+        reg [31:0] x; begin
+            x = (a < b) ? a : b;
+            min3 = ($signed(c) <= 0) ? 32'd0 : (c[33:32] != 2'b00 || x < c[31:0]) ? x : c[31:0];
+        end
+    endfunction
+    wire [31:0] q_b = min3(t_aq, clip, room_b);
+    wire [31:0] q_s = min3(t_bq, clip, room_s);
+
+    reg [15:0]  code;
+    reg [31:0]  qty, px;
+    reg [7:0]   side;
+    always @* begin
+        qty = 32'd0;  px = 32'd0;  side = "B";
+        if (!p_en[s] || clip == 32'd0) code = D_DISABLED;     // clip 0 = disabled
+        else if (p_kill)     code = D_KILL;
+        else if (!t_known)   code = D_UNKNOWN;
+        else if (buy) begin
+            side = "B";  px = t_apx;  qty = q_b;  code = (q_b == 32'd0) ? D_POS_LIMIT : D_FIRED;
+        end else if (sell) begin
+            side = "S";  px = t_bpx;  qty = q_s;  code = (q_s == 32'd0) ? D_POS_LIMIT : D_FIRED;
+        end else             code = D_EDGE;
+    end
+    wire [255:0] order = {96'd0, qty, px, token, p_user, 14'd0, s, 8'd0, 8'd1, side, "O"};
+
+    always @(posedge clk) begin
+        if (p_wr && p_wr_sym < 3'd4) pw_pend[p_wr_sym[1:0]] <= 1'b1;
+        if (o_valid & o_ready) o_valid <= 1'b0;
+        if (l_valid & l_ready) l_valid <= 1'b0;
+        case (st)
+            ST_IDLE:
+                if (pw_pend != 4'd0) begin
+                    from_pw <= 1'b1;
+                    pw_sym  <= pw_pend[0] ? 2'd0 : pw_pend[1] ? 2'd1 : pw_pend[2] ? 2'd2 : 2'd3;
+                    pw_pend <= pw_pend & ~(pw_pend & (~pw_pend + 1'b1)) |
+                               ((p_wr && p_wr_sym < 3'd4) ? (4'd1 << p_wr_sym[1:0]) : 4'd0);
+                    st <= ST_EVAL;
+                end else if (s_valid) begin
+                    from_pw <= 1'b0;
+                    m <= s_msg;  tg <= s_tag;  fl <= s_flags;
+                    st <= ST_EVAL;
+                end
+            ST_EVAL: begin
+                if (~from_pw & fl[0] & fl[1] & (fl[3] | fl[4])) known <= 4'd0;
+                if (is_q & ~from_pw) begin
+                    known[s] <= 1'b1;  bv[s] <= m[8];  av[s] <= m[9];
+                    bpx[s] <= m[95:64];  bqty[s] <= m[127:96];  apx[s] <= m[159:128];  aqty[s] <= m[191:160];
+                end
+                if (is_e & ~from_pw) begin
+                    pos[s] <= (m[15:8] == "B") ? pos[s] + $signed(m[159:128]) : pos[s] - $signed(m[159:128]);
+                    l_valid <= 1'b1;
+                    l_rec <= lrec(64'd0, K_STATE, S_POSITION, tg[15:0], {30'd0, s}, 16'd0,
+                                  (m[15:8] == "B") ? pos[s] + m[159:128] : pos[s] - m[159:128], m);
+                    st <= ST_OUT;
+                end else if (from_pw | is_q) begin
+                    l_valid <= 1'b1;
+                    l_rec <= lrec(64'd0, K_DECISION, code, from_pw ? 16'd0 : tg[15:0], {30'd0, s}, 16'd0,
+                                  qty, code == D_FIRED ? order : m);
+                    if (code == D_FIRED) begin
+                        o_valid <= 1'b1;  o_msg <= order;
+                        o_aux <= tg[95:64];  o_auxv <= ~from_pw;
+                        token <= token + 1'b1;
+                    end
+                    st <= ST_OUT;
+                end else st <= ST_IDLE;
+            end
+            ST_OUT: if (~(o_valid & ~o_ready) & ~(l_valid & ~l_ready)) st <= ST_IDLE;
+            default: st <= ST_IDLE;
+        endcase
+        if (rst) begin
+            st <= ST_IDLE;  o_valid <= 1'b0;  l_valid <= 1'b0;  known <= 4'd0;  pw_pend <= 4'd0;
+            token <= 32'd1;
+            for (i = 0; i < 4; i = i + 1) pos[i] <= 0;
+        end
+    end
+endmodule
+`default_nettype wire
