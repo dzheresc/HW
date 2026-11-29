@@ -1,0 +1,789 @@
+// common.cpp - clock, log file, UDP sessions, message formatting, option helpers, tracker.
+#include "oec.h"
+#include <arpa/inet.h>
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstring>
+#include <ctime>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+namespace oec {
+
+volatile int g_stop = 0;
+Log g_log;
+
+uint64_t now_ns() {
+  timespec t;
+  clock_gettime(CLOCK_REALTIME, &t);
+  return uint64_t(t.tv_sec) * 1000000000ull + t.tv_nsec;
+}
+uint64_t mono_ns() {
+  timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return uint64_t(t.tv_sec) * 1000000000ull + t.tv_nsec;
+}
+
+// ---- log ---------------------------------------------------------------------------------------
+std::string default_log_path() {
+  time_t t = time(nullptr);
+  tm lt;
+  localtime_r(&t, &lt);
+  char b[64];
+  strftime(b, sizeof b, "oec-%Y%m%d.log", &lt);
+  return b;
+}
+
+bool Log::open(const std::string& path) {
+  f_ = fopen(path.c_str(), "ab");
+  if (!f_) {
+    fprintf(stderr, "oec: cannot open log %s: %s\n", path.c_str(), strerror(errno));
+    return false;
+  }
+  setvbuf(f_, nullptr, _IOFBF, 1 << 20);
+  path_ = path;
+  return true;
+}
+void Log::close() {
+  if (f_) fclose(f_);
+  f_ = nullptr;
+}
+void Log::put(tp::LogRecord& r) {
+  if (!f_) return;
+  r.component = tp::kCompClient;
+  r.port = 0;
+  r.log_seq = ++seq_;
+  fwrite(&r, sizeof r, 1, f_);
+}
+void Log::msg(uint8_t kind, uint64_t ts, uint32_t ip, uint16_t port, const tp::Msg& m, uint32_t aux) {
+  if (!f_) return;
+  tp::LogRecord r{};
+  r.ts = ts;
+  r.kind = kind;
+  r.dgram_id = dgram_;
+  r.peer_ip = ip;
+  r.peer_port = port;
+  r.aux = aux;
+  memcpy(r.msg, m.raw, 32);
+  put(r);
+}
+void Log::hdr(bool out, uint64_t ts, uint32_t ip, uint16_t port, const tp::Header& h) {
+  if (!f_) return;
+  tp::LogRecord r{};
+  r.ts = ts;
+  r.kind = tp::kLogHdr;
+  r.code = out ? kHdrOut : kHdrIn;
+  if (++dgram_ == 0) dgram_ = 1;
+  r.dgram_id = dgram_;
+  r.peer_ip = ip;
+  r.peer_port = port;
+  memcpy(r.msg, &h, sizeof h);
+  put(r);
+}
+void Log::event(uint8_t kind, uint16_t code, uint32_t w20, uint16_t w24, uint32_t aux,
+                const uint32_t* words, int nwords) {
+  if (!f_) return;
+  tp::LogRecord r{};
+  r.ts = now_ns();
+  r.kind = kind;
+  r.code = code;
+  r.peer_ip = w20;
+  r.peer_port = w24;
+  r.aux = aux;
+  if (words) memcpy(r.msg, words, 4 * (nwords > 8 ? 8 : nwords));
+  put(r);
+}
+
+// ---- network -----------------------------------------------------------------------------------
+uint32_t parse_ip(const std::string& s) {
+  if (s == "localhost") return 0x7f000001;
+  in_addr a;
+  if (inet_pton(AF_INET, s.c_str(), &a) != 1) return 0;
+  return ntohl(a.s_addr);
+}
+std::string ip_str(uint32_t ip) {
+  char b[20];
+  snprintf(b, sizeof b, "%u.%u.%u.%u", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
+  return b;
+}
+
+static bool bind_local(int fd, const std::string& ip, uint16_t port) {
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(port);
+  a.sin_addr.s_addr = ip.empty() ? htonl(INADDR_ANY) : htonl(parse_ip(ip));
+  if (bind(fd, (sockaddr*)&a, sizeof a) < 0) {
+    int e = errno;
+    fprintf(stderr, "oec: bind %s:%u: %s\n", ip.empty() ? "0.0.0.0" : ip.c_str(), port, strerror(e));
+    errno = e;
+    return false;
+  }
+  return true;
+}
+
+bool OeSession::open(const Common& c) {
+  peer_ip_ = parse_ip(c.host);
+  peer_port_ = c.port;
+  if (!peer_ip_) {
+    fprintf(stderr, "oec: bad --host %s (IPv4 address or localhost)\n", c.host.c_str());
+    return false;
+  }
+  fd_ = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd_ < 0) return false;
+  int sz = 4 << 20;
+  setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+  setsockopt(fd_, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+  enable_drop_count(fd_);
+  // Fixed source port = session key at the exchange. No SO_REUSEADDR: on Linux it would let a
+  // second oec bind the same UDP port silently and steal half of the responses.
+  if ((!c.bind_ip.empty() || c.src_port > 0) && !bind_local(fd_, c.bind_ip, uint16_t(c.src_port > 0 ? c.src_port : 0))) {
+    if (errno == EADDRINUSE)
+      fprintf(stderr, "oec: source port %d is in use: another oec for this user is running; use --src-port\n",
+              c.src_port);
+    return false;
+  }
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(peer_port_);
+  a.sin_addr.s_addr = htonl(peer_ip_);
+  if (connect(fd_, (sockaddr*)&a, sizeof a) < 0) {
+    fprintf(stderr, "oec: connect %s:%u: %s\n", c.host.c_str(), c.port, strerror(errno));
+    return false;
+  }
+  // count = 0 heartbeat: creates the session before the first order (no response).
+  return send(nullptr, 0);
+}
+
+bool OeSession::send(const tp::Msg* msgs, int n) {
+  uint8_t buf[tp::kHdrBytes + tp::kMaxMsgsPerDgram * tp::kMsgBytes];
+  tp::Header h{};
+  h.magic = tp::kMagicOE;
+  h.count = uint8_t(n);
+  h.version = tp::kVersion;
+  h.seq = ++tx_seq_;
+  h.epoch = 0;
+  h.flags = 0;
+  uint64_t t = now_ns();
+  tp::set_ts48(h, t);
+  memcpy(buf, &h, sizeof h);
+  if (n) memcpy(buf + sizeof h, msgs, size_t(n) * 32);
+  g_log.hdr(true, t, peer_ip_, peer_port_, h);
+  for (int i = 0; i < n; i++) {
+    g_log.msg(tp::kLogOeOut, t, peer_ip_, peer_port_, msgs[i]);
+    if (msgs[i].type == tp::kEnter || msgs[i].type == tp::kCancel) pending_[msgs[i].enter.token] = t;
+  }
+  if (pending_.size() > 100000) pending_.clear();  // requests that never got an answer
+  ssize_t r = ::send(fd_, buf, sizeof h + size_t(n) * 32, 0);
+  if (r < 0) {
+    fprintf(stderr, "oec: send: %s\n", strerror(errno));
+    g_log.event(tp::kLogError, kErrSocket, uint32_t(errno), 0, 0);
+    return false;
+  }
+  if (n) tx_dgrams++;
+  else tx_heartbeats++;
+  return true;
+}
+
+int OeSession::recv(std::vector<tp::Msg>& out, int64_t timeout_ns) {
+  if (timeout_ns < 0) timeout_ns = 0;
+  timespec ts{time_t(timeout_ns / 1000000000), long(timeout_ns % 1000000000)};
+  pollfd p{fd_, POLLIN, 0};
+  int pr = ppoll(&p, 1, &ts, nullptr);
+  if (pr <= 0) return pr < 0 && errno != EINTR ? -1 : 0;
+  uint8_t buf[2048];
+  uint32_t drops = sock_drops;
+  ssize_t r = recv_counted(fd_, buf, sizeof buf, nullptr, &drops);
+  uint64_t t = now_ns();
+  if (drops != sock_drops) {  // responses lost in the kernel before we could read them
+    g_log.event(tp::kLogError, kErrSockDrop, drops - sock_drops, 0, drops);
+    fprintf(stderr, "oec: receive socket dropped %u datagrams (buffer full; total %u)\n", drops - sock_drops, drops);
+    sock_drops = drops;
+  }
+  if (r < 0) {
+    if (errno == EINTR || errno == EAGAIN) return 0;
+    // ECONNREFUSED: nothing listens at the exchange port (localhost exsim not running).
+    fprintf(stderr, "oec: recv: %s\n", strerror(errno));
+    g_log.event(tp::kLogError, kErrSocket, uint32_t(errno), 1, 0);
+    return -1;
+  }
+  tp::Header h;
+  if (r < tp::kHdrBytes) {
+    rx_bad++;
+    g_log.event(tp::kLogError, kErrMalformed, uint32_t(r), 0, 0);
+    return 0;
+  }
+  memcpy(&h, buf, sizeof h);
+  g_log.hdr(false, t, peer_ip_, peer_port_, h);
+  if (h.magic != tp::kMagicOE || h.version != tp::kVersion || h.count > tp::kMaxMsgsPerDgram ||
+      r != tp::kHdrBytes + h.count * tp::kMsgBytes) {
+    rx_bad++;
+    uint32_t w[2] = {h.magic, h.version};
+    g_log.event(tp::kLogError, kErrMalformed, uint32_t(r), h.count, 0, w, 2);
+    if (!g_stop) fprintf(stderr, "oec: malformed OE datagram (%zd bytes, magic %04x, ver %u, count %u)\n",
+                         r, h.magic, h.version, h.count);
+    return 0;
+  }
+  rx_dgrams++;
+  // Per-session response numbering: seq = number of the first message; restarts at 1 per epoch.
+  // The first datagram of a run only syncs (the session may have existed before this process).
+  if (rx_next_ && h.epoch == rx_epoch_ && h.seq != rx_next_) {
+    uint32_t w[3] = {rx_next_, h.seq, h.epoch};
+    if (h.seq > rx_next_) rx_gaps++, rx_lost += h.seq - rx_next_;
+    g_log.event(tp::kLogError, kErrOeGap, rx_next_, h.seq > rx_next_ ? 0 : 1, h.seq - rx_next_, w, 3);
+    fprintf(stderr, "oec: OE response seq %s: expected %u, got %u\n", h.seq > rx_next_ ? "gap" : "went back",
+            rx_next_, h.seq);
+  } else if (rx_next_ && h.epoch != rx_epoch_ && !g_stop) {
+    fprintf(stderr, "oec: exchange epoch %u -> %u (CLEAR): session restarted\n", rx_epoch_, h.epoch);
+  }
+  rx_epoch_ = h.epoch;
+  rx_next_ = h.seq + h.count;
+  for (int i = 0; i < h.count; i++) {
+    tp::Msg m;
+    memcpy(m.raw, buf + tp::kHdrBytes + i * 32, 32);
+    // aux = ns from sending the request to its first response ('A'/'J' for 'O', 'C'/'J' for 'X';
+    // all of them echo the request's token at offset 8). The client clock is ns, not cycles.
+    uint32_t aux = 0;
+    if (m.type == tp::kAccepted || m.type == tp::kRejected || m.type == tp::kCanceled) {
+      auto it = pending_.find(m.accepted.token);
+      if (it != pending_.end()) {
+        aux = uint32_t(std::min<uint64_t>(t - it->second, 0xffffffffull));
+        pending_.erase(it);
+      }
+    }
+    g_log.msg(tp::kLogOeIn, t, peer_ip_, peer_port_, m, aux);
+    out.push_back(m);
+  }
+  return h.count;
+}
+
+void enable_drop_count(int fd) {
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_RXQ_OVFL, &one, sizeof one);
+}
+ssize_t recv_counted(int fd, void* buf, size_t n, sockaddr_in* src, uint32_t* drops) {
+  iovec iov{buf, n};
+  char ctl[CMSG_SPACE(sizeof(uint32_t))];
+  msghdr mh{};
+  mh.msg_name = src;
+  mh.msg_namelen = src ? sizeof *src : 0;
+  mh.msg_iov = &iov;
+  mh.msg_iovlen = 1;
+  mh.msg_control = ctl;
+  mh.msg_controllen = sizeof ctl;
+  ssize_t r = recvmsg(fd, &mh, 0);
+  if (r >= 0 && drops)
+    for (cmsghdr* cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm))
+      if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SO_RXQ_OVFL) memcpy(drops, CMSG_DATA(cm), sizeof *drops);
+  return r;
+}
+
+int open_md_socket(const Common& c) {
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) return -1;
+  // No SO_REUSEADDR: a second listener on the MD port would bind silently and the unicast
+  // datagrams would go to only one of them.
+  int sz = 8 << 20;
+  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+  enable_drop_count(fd);
+  if (!bind_local(fd, c.bind_ip, c.md_port)) {
+    if (errno == EADDRINUSE)
+      fprintf(stderr, "oec md: port %u is in use: another market data listener is running\n", c.md_port);
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+// ---- messages ----------------------------------------------------------------------------------
+tp::Msg make_enter(uint8_t side, uint8_t tif, uint16_t sym, uint16_t user, uint32_t token,
+                   uint32_t price, uint32_t qty) {
+  tp::Msg m{};
+  m.enter.type = tp::kEnter;
+  m.enter.side = side;
+  m.enter.tif = tif;
+  m.enter.symbol = sym;
+  m.enter.user = user;
+  m.enter.token = token;
+  m.enter.price = price;
+  m.enter.qty = qty;
+  return m;
+}
+tp::Msg make_cancel(uint16_t sym, uint16_t user, uint32_t token, uint32_t ref) {
+  tp::Msg m{};
+  m.cancel.type = tp::kCancel;
+  m.cancel.symbol = sym;
+  m.cancel.user = user;
+  m.cancel.token = token;
+  m.cancel.order_ref = ref;
+  return m;
+}
+
+static char pc(uint8_t c) { return c >= 32 && c < 127 ? char(c) : '?'; }
+static const char* tif_s(uint8_t t) { return t == tp::kDay ? "DAY" : t == tp::kIoc ? "IOC" : "tif?"; }
+
+std::string reason_str(uint8_t type, uint8_t r) {
+  if (type == tp::kCanceled) {
+    switch (r) {
+      case tp::kCxlUser: return "U user-cancel";
+      case tp::kCxlIoc: return "I ioc-remainder";
+      case tp::kCxlKilled: return "K killed";
+    }
+  } else {
+    switch (r) {
+      case tp::kRejSymbol: return "S bad-symbol";
+      case tp::kRejPrice: return "P price-band";
+      case tp::kRejQty: return "Q qty-0-or-too-big";
+      case tp::kRejSideTif: return "D side/tif";
+      case tp::kRejFull: return "F book-full";
+      case tp::kRejUnknownRef: return "R unknown-ref";
+      case tp::kRejNotOwner: return "W not-owner";
+      case tp::kRejHalted: return "H halted";
+      case tp::kRejType: return "T bad-type";
+    }
+  }
+  char b[16];
+  snprintf(b, sizeof b, "%c ?", pc(r));
+  return b;
+}
+
+static std::string hex32(const tp::Msg& m) {
+  std::string s;
+  char b[4];
+  for (int i = 0; i < 32; i++) {
+    snprintf(b, sizeof b, "%02x", m.raw[i]);
+    s += b;
+    if (i % 4 == 3 && i != 31) s += ' ';
+  }
+  return s;
+}
+
+std::string fmt_msg(Dir d, const tp::Msg& m) {
+  char b[256];
+  if (d == Dir::Request) {
+    if (m.type == tp::kEnter) {
+      auto& e = m.enter;
+      snprintf(b, sizeof b, "O enter   sym %u %c %s %u@%s user %u tok %u", e.symbol, pc(e.side),
+               tif_s(e.tif), e.qty, px_str(e.price).c_str(), e.user, e.token);
+    } else if (m.type == tp::kCancel) {
+      auto& x = m.cancel;
+      snprintf(b, sizeof b, "X cancel  sym %u ref %u user %u tok %u", x.symbol, x.order_ref, x.user, x.token);
+    } else {
+      snprintf(b, sizeof b, "%c ?req    %s", pc(m.type), hex32(m).c_str());
+    }
+  } else if (d == Dir::Response) {
+    switch (m.type) {
+      case tp::kAccepted: {
+        auto& a = m.accepted;
+        snprintf(b, sizeof b, "A accept  sym %u %c %s %u@%s user %u tok %u ref %u ts %llu", a.symbol,
+                 pc(a.side), tif_s(a.tif), a.qty, px_str(a.price).c_str(), a.user, a.token, a.order_ref,
+                 (unsigned long long)a.ts);
+        break;
+      }
+      case tp::kExecuted: {
+        auto& e = m.executed;
+        snprintf(b, sizeof b, "E exec    sym %u %c %u@%s %s user %u tok %u ref %u match %u leaves %u",
+                 e.symbol, pc(e.side), e.qty, px_str(e.price).c_str(),
+                 e.liquidity == tp::kLiqAdded ? "added" : e.liquidity == tp::kLiqRemoved ? "removed" : "liq?",
+                 e.user, e.token, e.order_ref, e.match_id, e.leaves);
+        break;
+      }
+      case tp::kCanceled: {
+        auto& c = m.canceled;
+        snprintf(b, sizeof b, "C cancel  sym %u qty %u reason %s user %u tok %u ref %u ts %llu", c.symbol,
+                 c.qty, reason_str(tp::kCanceled, c.reason).c_str(), c.user, c.token, c.order_ref,
+                 (unsigned long long)c.ts);
+        break;
+      }
+      case tp::kRejected: {
+        auto& j = m.rejected;
+        snprintf(b, sizeof b, "J reject  sym %u of '%c' reason %s user %u tok %u ts %llu", j.symbol,
+                 pc(j.rej_type), reason_str(tp::kRejected, j.reason).c_str(), j.user, j.token,
+                 (unsigned long long)j.ts);
+        break;
+      }
+      default:
+        snprintf(b, sizeof b, "%c ?resp   %s", pc(m.type), hex32(m).c_str());
+    }
+  } else {
+    switch (m.type) {
+      case tp::kMdAdd: {
+        auto& a = m.md_add;
+        snprintf(b, sizeof b, "A add     sym %u %c %u@%s ref %u ts %llu", a.symbol, pc(a.side), a.qty, px_str(a.price).c_str(),
+                 a.order_ref, (unsigned long long)a.ts);
+        break;
+      }
+      case tp::kMdExec: {
+        auto& e = m.md_exec;
+        snprintf(b, sizeof b, "E exec    sym %u %c %u@%s ref %u match %u ts %llu", e.symbol, pc(e.side), e.qty,
+                 px_str(e.price).c_str(), e.order_ref, e.match_id, (unsigned long long)e.ts);
+        break;
+      }
+      case tp::kMdCancel: {
+        auto& x = m.md_cancel;
+        snprintf(b, sizeof b, "X reduce  sym %u %c ref %u canceled %u remaining %u ts %llu", x.symbol,
+                 pc(x.side), x.order_ref, x.canceled, x.remaining, (unsigned long long)x.ts);
+        break;
+      }
+      case tp::kMdTop: {
+        auto& q = m.md_top;
+        char bid[40] = "--", ask[40] = "--";
+        if (q.flags & tp::kTopBidValid) snprintf(bid, sizeof bid, "%u@%s", q.bid_qty, px_str(q.bid_px).c_str());
+        if (q.flags & tp::kTopAskValid) snprintf(ask, sizeof ask, "%u@%s", q.ask_qty, px_str(q.ask_px).c_str());
+        snprintf(b, sizeof b, "Q top     sym %u bid %s ask %s ts %llu", q.symbol, bid, ask,
+                 (unsigned long long)q.ts);
+        break;
+      }
+      default:
+        snprintf(b, sizeof b, "%c ?md     %s", pc(m.type), hex32(m).c_str());
+    }
+  }
+  return b;
+}
+
+std::string fmt_hdr(const tp::Header& h) {
+  char b[128];
+  const char* mg = h.magic == tp::kMagicOE ? "OE" : h.magic == tp::kMagicMD ? "MD" : "??";
+  snprintf(b, sizeof b, "hdr %s(%04x) v%u count %u seq %u epoch %u flags %u%s ts48 %llu", mg, h.magic, h.version,
+           h.count, h.seq, h.epoch, h.flags, h.flags & tp::kFlagSnapshot ? "(snapshot)" : "",
+           (unsigned long long)tp::get_ts48(h));
+  return b;
+}
+
+static const char* comp_s(uint8_t c) {
+  return c == tp::kCompExchange ? "EX" : c == tp::kCompTrader ? "TR" : c == tp::kCompClient ? "CL" : "??";
+}
+
+std::string fmt_log(const tp::LogRecord& r) {
+  char b[512];
+  char pre[160];
+  snprintf(pre, sizeof pre, "%llu %s #%-7u p%u d%-5u ", (unsigned long long)r.ts, comp_s(r.component), r.log_seq,
+           r.port, r.dgram_id);
+  std::string s = pre;
+  tp::Msg m;
+  memcpy(m.raw, r.msg, 32);
+  // Which message set: OE requests flow client/trader -> exchange.
+  bool is_exch = r.component == tp::kCompExchange;
+  auto peer = [&]() {
+    char p[48];
+    snprintf(p, sizeof p, " [%s:%u]", ip_str(r.peer_ip).c_str(), r.peer_port);
+    return std::string(p);
+  };
+  switch (r.kind) {
+    case tp::kLogOeIn:
+      s += "OE-in   " + fmt_msg(is_exch ? Dir::Request : Dir::Response, m) + peer();
+      if (r.aux) s += r.component == tp::kCompClient ? " lat " + std::to_string(r.aux) + " ns"
+                                                     : " lat " + std::to_string(r.aux) + " cyc";
+      break;
+    case tp::kLogOeOut:
+      s += "OE-out  " + fmt_msg(is_exch ? Dir::Response : Dir::Request, m) + peer();
+      if (r.aux) s += " lat " + std::to_string(r.aux) + (r.component == tp::kCompClient ? " ns" : " cyc");
+      break;
+    case tp::kLogMdOut:
+      s += "MD-out  " + fmt_msg(Dir::Md, m) + peer();
+      break;
+    case tp::kLogMdIn:
+      s += "MD-in   " + fmt_msg(Dir::Md, m) + peer();
+      break;
+    case tp::kLogHdr: {
+      tp::Header h;
+      memcpy(&h, r.msg, sizeof h);
+      const char* dir = r.component == tp::kCompClient ? (r.code == kHdrOut ? "out" : r.code == kHdrIn ? "in " : "?  ")
+                                                        : "   ";
+      snprintf(b, sizeof b, "HDR-%s %s code %u", dir, fmt_hdr(h).c_str(), r.code);
+      s += b + peer();
+      break;
+    }
+    default: {
+      const char* k = r.kind == tp::kLogDecision ? "DECIDE" : r.kind == tp::kLogState ? "STATE "
+                    : r.kind == tp::kLogError ? "ERROR " : r.kind == tp::kLogStats ? "STATS " : "KIND? ";
+      const char* name = "";
+      if (r.kind == tp::kLogState && r.code == 0x0100) {  // PCIe register write (FPGA components)
+        snprintf(b, sizeof b, "STATE  reg write 0x%03X = 0x%X", r.peer_ip, r.aux);
+        s += b;
+        break;
+      }
+      if (r.component == tp::kCompClient) {
+        if (r.kind == tp::kLogDecision)
+          name = r.code == kEvMidMove ? "mid-move" : r.code == kEvEnter ? "enter" : r.code == kEvCancelOff ? "cancel-off-ladder"
+               : r.code == kEvReplace ? "replace" : r.code == kEvCleanup ? "cleanup" : r.code == kEvReplay ? "replay"
+               : r.code == kEvLateAck ? "late-ack-cancel" : "";
+        else if (r.kind == tp::kLogState) name = r.code == kStStart ? "start" : r.code == kStStop ? "stop" : "";
+        else if (r.kind == tp::kLogError)
+          name = r.code == kErrTimeout ? "timeout" : r.code == kErrSocket ? "socket" : r.code == kErrMdGap ? "md-gap"
+               : r.code == kErrMalformed ? "malformed" : r.code == kErrMdReset ? "md-seq-reset"
+               : r.code == kErrBookCheck ? "book-check" : r.code == kErrUnmatched ? "unmatched-response"
+               : r.code == kErrOeGap ? "oe-seq-gap" : r.code == kErrCancelRej ? "cancel-rejected"
+               : r.code == kErrCleanup ? "cleanup-incomplete" : r.code == kErrNotMd ? "not-md"
+               : r.code == kErrSockDrop ? "socket-drop" : "";
+        else if (r.kind == tp::kLogStats) name = r.code == kStatFlow ? "flow" : r.code == kStatMd ? "md" : "";
+      }
+      uint32_t w[8];
+      memcpy(w, r.msg, 32);
+      snprintf(b, sizeof b, "%s code %u %s w20 %u w24 %u aux %u words %u %u %u %u %u %u %u %u", k, r.code, name,
+               r.peer_ip, r.peer_port, r.aux, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+      s += b;
+    }
+  }
+  return s;
+}
+
+// ---- helpers -----------------------------------------------------------------------------------
+bool parse_u64(const std::string& s, uint64_t& v) {
+  // Base 10 (a leading zero is NOT octal: "010" = 10); "0x.." is accepted explicitly as hex.
+  if (s.empty() || s[0] == '-' || s[0] == '+' || s[0] == ' ') return false;
+  bool hex = s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
+  const char* p = s.c_str() + (hex ? 2 : 0);
+  if (!*p || !isxdigit((unsigned char)*p)) return false;
+  char* e;
+  errno = 0;
+  unsigned long long x = strtoull(p, &e, hex ? 16 : 10);
+  if (*e || errno) return false;
+  v = x;
+  return true;
+}
+bool parse_u32(const std::string& s, uint32_t& v) {
+  uint64_t x;
+  if (!parse_u64(s, x) || x > 0xffffffffull) return false;
+  v = uint32_t(x);
+  return true;
+}
+double g_tick = 0.01;
+static int g_tick_dec = 2;  // decimals shown for g_tick
+
+bool set_tick(const std::string& s) {
+  char* e;
+  double v = strtod(s.c_str(), &e);
+  if (*e || !(v > 0) || v > 1e6) return false;
+  g_tick = v;
+  size_t dot = s.find('.');
+  g_tick_dec = dot == std::string::npos ? 0 : int(s.size() - dot - 1);
+  return true;
+}
+bool parse_price(const std::string& s, uint32_t& t) {
+  if (s.find('.') == std::string::npos) return parse_u32(s, t);
+  char* e;
+  double v = strtod(s.c_str(), &e);
+  if (*e || s.empty() || v < 0) return false;
+  double ticks = v / g_tick, r = std::floor(ticks + 0.5);
+  if (std::fabs(ticks - r) > 1e-6 * std::max(1.0, r) || r > 4294967295.0) return false;  // not a tick multiple
+  t = uint32_t(r);
+  return true;
+}
+std::string px_str(uint32_t ticks) {
+  char b[48];
+  snprintf(b, sizeof b, "%u(%.*f)", ticks, g_tick_dec, ticks * g_tick);
+  return b;
+}
+bool parse_qty_px(const std::string& s, uint32_t& q, uint32_t& p) {
+  size_t at = s.find('@');
+  if (at == std::string::npos) return false;
+  return parse_u32(s.substr(0, at), q) && parse_price(s.substr(at + 1), p);
+}
+bool parse_side(const std::string& s, uint8_t& side) {
+  if (s == "B" || s == "b" || s == "buy" || s == "BUY") side = tp::kBuy;
+  else if (s == "S" || s == "s" || s == "sell" || s == "SELL") side = tp::kSell;
+  else return false;
+  return true;
+}
+bool parse_tif(const std::string& s, uint8_t& tif) {
+  if (s.empty() || s == "0" || s == "DAY" || s == "day") tif = tp::kDay;
+  else if (s == "1" || s == "IOC" || s == "ioc") tif = tp::kIoc;
+  else return false;
+  return true;
+}
+std::vector<std::string> split(const std::string& s, char sep) {
+  std::vector<std::string> v;
+  std::string cur;
+  for (char c : s) {
+    if (c == sep) {
+      v.push_back(cur);
+      cur.clear();
+    } else if (c != '\r' && c != '\n') {
+      cur += c;
+    }
+  }
+  v.push_back(cur);
+  for (auto& x : v) {  // trim
+    size_t a = x.find_first_not_of(" \t"), e = x.find_last_not_of(" \t");
+    x = a == std::string::npos ? "" : x.substr(a, e - a + 1);
+  }
+  return v;
+}
+static uint32_t g_tok = 0;
+static bool g_tok_set = false;
+void set_token_base(uint32_t base) {
+  g_tok = base;
+  g_tok_set = true;
+}
+uint32_t next_token() {
+  // Default: per-run counter seeded from the clock (milliseconds x 4096, mod 2^32): runs started
+  // >= 1 ms apart with < 4096 orders each get disjoint tokens (the pattern repeats every ~17.9 min).
+  if (!g_tok_set) set_token_base(uint32_t((now_ns() / 1000000ull) << 12));
+  return ++g_tok ? g_tok : ++g_tok;
+}
+
+// ---- options -----------------------------------------------------------------------------------
+bool Opts::flag(const char* n) {
+  for (size_t i = 0; i < a.size(); i++)
+    if (a[i] == n) {
+      a.erase(a.begin() + i);
+      return true;
+    }
+  return false;
+}
+bool Opts::str(const char* n, std::string& v) {
+  std::string pfx = std::string(n) + "=";
+  for (size_t i = 0; i < a.size(); i++) {
+    if (a[i] == n) {
+      if (i + 1 >= a.size()) {
+        fprintf(stderr, "oec: %s needs a value\n", n);
+        exit(2);
+      }
+      v = a[i + 1];
+      a.erase(a.begin() + i, a.begin() + i + 2);
+      return true;
+    }
+    if (a[i].compare(0, pfx.size(), pfx) == 0) {
+      v = a[i].substr(pfx.size());
+      a.erase(a.begin() + i);
+      return true;
+    }
+  }
+  return false;
+}
+static void die_opt(const char* n, const std::string& v) {
+  fprintf(stderr, "oec: bad value for %s: '%s'\n", n, v.c_str());
+  exit(2);
+}
+bool Opts::u32(const char* n, uint32_t& v) {
+  std::string s;
+  if (!str(n, s)) return false;
+  if (!parse_u32(s, v)) die_opt(n, s);
+  return true;
+}
+bool Opts::i64(const char* n, int64_t& v) {
+  std::string s;
+  if (!str(n, s)) return false;
+  char* e;
+  errno = 0;
+  v = strtoll(s.c_str(), &e, 10);
+  if (*e || s.empty() || errno) die_opt(n, s);
+  return true;
+}
+bool Opts::dbl(const char* n, double& v) {
+  std::string s;
+  if (!str(n, s)) return false;
+  char* e;
+  v = strtod(s.c_str(), &e);
+  if (*e || s.empty()) die_opt(n, s);
+  return true;
+}
+bool Opts::bad_left(const char* cmd) {
+  for (auto& x : a)
+    if (x.size() > 2 && x[0] == '-' && x[1] == '-') {
+      fprintf(stderr, "oec %s: unknown option %s\n", cmd, x.c_str());
+      return true;
+    }
+  return false;
+}
+
+// ---- tracker -----------------------------------------------------------------------------------
+// Responses are matched by token first; 'C'/'E' also by order ref (a 'C' answering an 'X' may carry
+// the cancel's token or the order's token; the spec only says "echoed").
+uint32_t Tracker::apply(const tp::Msg& m, uint64_t now) {
+  auto by_ref = [&](uint32_t ref) -> uint32_t {
+    auto it = ref2tok.find(ref);
+    return it == ref2tok.end() || !orders.count(it->second) ? 0 : it->second;
+  };
+  switch (m.type) {
+    case tp::kAccepted: {
+      n_a++;
+      auto it = orders.find(m.accepted.token);
+      if (it == orders.end()) break;
+      it->second.acked = true;
+      it->second.ref = m.accepted.order_ref;
+      it->second.ack_ns = now;
+      ref2tok[m.accepted.order_ref] = it->first;
+      return it->first;
+    }
+    case tp::kExecuted: {
+      n_e++;
+      fill_qty += m.executed.qty;
+      uint32_t tok = orders.count(m.executed.token) ? m.executed.token : by_ref(m.executed.order_ref);
+      if (!tok) break;
+      auto& o = orders[tok];
+      o.filled += m.executed.qty;
+      o.leaves = m.executed.leaves;
+      if (o.leaves == 0) o.done = true;
+      return tok;
+    }
+    case tp::kCanceled: {
+      n_c++;
+      uint32_t tok = by_ref(m.canceled.order_ref);
+      if (!tok && orders.count(m.canceled.token)) tok = m.canceled.token;
+      cancels.erase(m.canceled.token);
+      if (!tok) break;
+      orders[tok].done = true;
+      orders[tok].leaves = 0;
+      return tok;
+    }
+    case tp::kRejected: {
+      n_j++;
+      auto it = orders.find(m.rejected.token);
+      if (it != orders.end()) {
+        it->second.done = true;
+        return it->first;
+      }
+      auto c = cancels.find(m.rejected.token);
+      if (c != cancels.end()) {
+        uint32_t tok = by_ref(c->second);
+        cancels.erase(c);
+        if (tok) {
+          auto& o = orders[tok];
+          o.cancel_sent = false;
+          // 'R' with our own symbol: the ref is not live, the order is gone (filled/canceled/CLEAR).
+          // Anything else ('S', 'W', 'R' for another symbol): the order may still rest -> keep it.
+          if (m.rejected.reason == tp::kRejUnknownRef && m.rejected.symbol == o.sym) {
+            o.done = true;
+            o.leaves = 0;
+          } else {
+            o.cancel_rejects++;
+            uint32_t w[3] = {m.rejected.reason, m.rejected.symbol, o.ref};
+            g_log.event(tp::kLogError, kErrCancelRej, tok, o.sym, o.cancel_rejects, w, 3);
+          }
+        }
+        return tok ? tok : m.rejected.token;
+      }
+      break;
+    }
+  }
+  unmatched++;
+  return 0;
+}
+bool Tracker::all_done() const {
+  for (auto& kv : orders)
+    if (!kv.second.done) return false;
+  return cancels.empty();
+}
+void Tracker::prune_done() {
+  for (auto it = orders.begin(); it != orders.end();) {
+    if (it->second.done) {
+      if (it->second.acked) ref2tok.erase(it->second.ref);
+      it = orders.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+size_t Tracker::open_count() const {
+  size_t n = 0;
+  for (auto& kv : orders) n += !kv.second.done;
+  return n;
+}
+
+}  // namespace oec
