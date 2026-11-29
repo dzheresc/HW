@@ -5,9 +5,13 @@ B=$OUT/build
 mkdir -p "$B" "$OUT/logs"
 # config defaults, then the config file (bash syntax)
 DURATION=10; SYMS=0,1; FLOW_ARGS="--rate 500 --seed 7"; TRADER_ARGS=""; SCHEDULE=""; EX_SCHEDULE=""; EXSIM_ARGS=""
-MD_PORT_OEC=9100; MD_PORT_TRADER=9101; MERGE=full
+MERGE=full
+# Every process binds 127.0.0.1 on ports off the bench's defaults, so a sim never collides with a live bench
+# (9000/9100/9001/9002/9200): OE = PORT_BASE, oec md = +100, trader MD = +101, flow source = +2, trader source = +200.
+PORT_BASE=${PORT_BASE:-29000}
 source "$CONFIG"
 cp "$CONFIG" "$OUT/config.conf"
+P_OE=$PORT_BASE; P_MD_OEC=$((PORT_BASE + 100)); P_MD_TR=$((PORT_BASE + 101)); P_FLOW=$((PORT_BASE + 2)); P_TR=$((PORT_BASE + 200))
 echo "== build"
 cp -r "$OEC_DIR" "$B/order_client" && rm -rf "$B/order_client/build"
 make -s -C "$B/order_client" build/oec > "$B/oec.build.log" 2>&1 || { cat "$B/oec.build.log"; exit 2; }
@@ -18,20 +22,20 @@ OEC=$B/order_client/build/oec
 L=$OUT/logs
 echo "== run (${DURATION}s of flow)"
 rm -f "$B/exctl" "$B/trctl"; mkfifo "$B/exctl" "$B/trctl"
-( "$B/ex/exsim" --md-dest 127.0.0.1:$MD_PORT_OEC --md-dest 127.0.0.1:$MD_PORT_TRADER --log "$L/exsim.log" $EXSIM_ARGS \
+( "$B/ex/exsim" --bind 127.0.0.1 --port $P_OE --md-dest 127.0.0.1:$P_MD_OEC --md-dest 127.0.0.1:$P_MD_TR --log "$L/exsim.log" $EXSIM_ARGS \
     < "$B/exctl" > "$OUT/exsim.out" 2>&1 ) &
 exec 3>"$B/exctl"
 sleep 0.3
-timeout $((DURATION + 10)) "$OEC" --host 127.0.0.1 --md-port $MD_PORT_OEC --log "$L/md.log" md --check \
+timeout $((DURATION + 10)) "$OEC" --host 127.0.0.1 --port $P_OE --bind 127.0.0.1 --md-port $P_MD_OEC --log "$L/md.log" md --check \
   --duration $((DURATION + 4)) > "$OUT/md.out" 2>&1 &
 MD_PID=$!
 sleep 0.5   # md must be bound before the first MD message
 T0=$(date +%s.%N)
-timeout $((DURATION + 15)) "$OEC" --host 127.0.0.1 --log "$L/flow.log" flow --syms $SYMS --duration $DURATION $FLOW_ARGS \
+timeout $((DURATION + 15)) "$OEC" --host 127.0.0.1 --port $P_OE --bind 127.0.0.1 --src-port $P_FLOW --log "$L/flow.log" flow --syms $SYMS --duration $DURATION $FLOW_ARGS \
   > "$OUT/flow.out" 2>&1 &
 FLOW_PID=$!
 sleep 1
-( "$B/tr/trsim" --md-bind 127.0.0.1:$MD_PORT_TRADER --log "$L/trsim.log" $TRADER_ARGS < "$B/trctl" > "$OUT/trsim.out" 2>&1 ) &
+( "$B/tr/trsim" --host 127.0.0.1 --port $P_OE --bind 127.0.0.1 --src-port $P_TR --md-bind 127.0.0.1:$P_MD_TR --log "$L/trsim.log" $TRADER_ARGS < "$B/trctl" > "$OUT/trsim.out" 2>&1 ) &
 exec 4>"$B/trctl"
 # schedules: "t_s:command; ..." relative to the flow start, for trsim (SCHEDULE) and exsim (EX_SCHEDULE)
 play() {  # fd, schedule
@@ -66,7 +70,7 @@ case $MERGE in   # full: merged.txt; gz: merged.txt.gz (long runs: ~7 MB/s of te
   *)    echo "  skipped (decode later: oec log-dump logs/*.log)" ;;
 esac
 echo "== check"
-"$B/simcheck" --json "$OUT/summary.json" "$L/exsim.log" "$L/trsim.log" "$L/flow.log" "$L/md.log" | tee "$OUT/summary.txt"
+"$B/simcheck" --trader-port $P_TR --json "$OUT/summary.json" "$L/exsim.log" "$L/trsim.log" "$L/flow.log" "$L/md.log" | tee "$OUT/summary.txt"
 RC=${PIPESTATUS[0]}
 [ $FLOW_RC = 0 ] || { echo "FAIL: oec flow exited $FLOW_RC"; RC=1; }
 exit $RC

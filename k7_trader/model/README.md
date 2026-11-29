@@ -153,8 +153,8 @@ so v1 may need the log-control enable bit for kind 0x10, or to skip decisions on
 - OE responses follow protocol.md "Received OE responses": the per-session response seq is tracked
   (and reset on an epoch change). A datagram behind it is a duplicate or replay: it is dropped and
   logged 0x30/0x0119, so a fill can't count twice. One ahead of it is a gap: logged 0x30/0x011A, then
-  processed. More than 1024 behind, or back at seq 1 while behind, is an exchange restart: logged 0x30/0x011F,
-  resynced, processed.
+  processed. More than 1024 behind, or back at seq 1 while behind with a new header ts48, is an exchange restart:
+  logged 0x30/0x011F, resynced, processed. Seq 1 with the stored ts48 is a duplicate.
   `test_trsim.sh` checks every case.
 - R3's shell keeps pos/edge registers at F80/F90/FB0 and a 32-bin t2t histogram at F00–F7C. Those are read
   only, and trsim's register writes don't touch them.

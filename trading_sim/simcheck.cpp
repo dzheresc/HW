@@ -5,7 +5,8 @@
 //
 //   simcheck [--trader-port 9200] [--t2t-scale 1.0] [--max-violations 20] [--json FILE] LOG...
 //
-// --t2t-scale converts the trader's tick-to-trade aux to ns (1.0 for trsim, which logs ns; the K7 logs cycles).
+// --t2t-scale converts the trader's tick-to-trade aux to ns: 1.0 for trsim (it logs ns), `k7` = 6.4 for the K7 (it
+// logs counted cycles of its gated clock, 156.25 M per second, so ns = cycles * 32 / 5).
 #include <algorithm>
 #include <cstdarg>
 #include <cinttypes>
@@ -130,7 +131,7 @@ int main(int argc, char** argv) {
     std::string a = argv[i];
     auto val = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); } return argv[++i]; };
     if (a == "--trader-port") trader_port = uint16_t(std::strtoul(val().c_str(), nullptr, 0));
-    else if (a == "--t2t-scale") t2t_scale = std::strtod(val().c_str(), nullptr);
+    else if (a == "--t2t-scale") { std::string v = val(); t2t_scale = v == "k7" ? 32.0 / 5.0 : std::strtod(v.c_str(), nullptr); }
     else if (a == "--max-violations") V.max_print = std::atoi(val().c_str());
     else if (a == "--json") json = val();
     else if (a[0] == '-') { std::fprintf(stderr, "usage: simcheck [--trader-port P] [--t2t-scale F] [--max-violations N] [--json FILE] LOG...\n"); return 2; }

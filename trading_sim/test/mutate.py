@@ -3,6 +3,7 @@
 #   mutate.py IN_DIR OUT_DIR MUTATION      (files: exsim.log trsim.log flow.log md.log)
 import os, shutil, struct, sys
 src, dst, mut = sys.argv[1], sys.argv[2], sys.argv[3]
+TRADER = int(sys.argv[4]) if len(sys.argv) > 4 else 29200   # the trader's OE source port in these logs
 os.makedirs(dst, exist_ok=True)
 for f in os.listdir(src): shutil.copy(os.path.join(src, f), dst)
 def load(n): b = open(os.path.join(dst, n), 'rb').read(); return [bytearray(b[i:i+64]) for i in range(0, len(b), 64)]
@@ -39,5 +40,27 @@ elif mut == 'lost_record':     # a log record dropped (log_seq gap)
     t = load('trsim.log'); del t[len(t) // 2]; save('trsim.log', t, renumber=False)
 elif mut == 'socket_drop':     # the client's kernel socket dropped datagrams
     m = load('md.log'); r = bytearray(m[-1]); r[9] = 0x30; struct.pack_into('<H', r, 12, 12); struct.pack_into('<I', r, 20, 3); m.append(r); save('md.log', m)
+elif mut == 'pos_final':       # the trader's last position disagrees with the exchange's fills
+    t = load('trsim.log'); i = [k for k, r in enumerate(t) if kind(r) == 0x20 and code(r) == 3][-1]
+    p = struct.unpack_from('<i', t[i], 20)[0]; struct.pack_into('<i', t[i], 20, p - 1 if p > 0 else p + 1); save('trsim.log', t)
+elif mut == 'drop_resting_e':  # one resting OE 'E' (not to the trader) missing from the exchange log
+    e = load('exsim.log'); i = first(e, lambda r: kind(r) == 0x02 and mtype(r) == 'E' and chr(r[34]) == 'A' and struct.unpack_from('<H', r, 24)[0] != TRADER)
+    del e[i]; save('exsim.log', e)
+elif mut == 'clear_resting':   # a CLEAR-done record while orders still rest
+    e = load('exsim.log'); i = first(e, lambda r: kind(r) == 0x03 and mtype(r) == 'A')
+    r = bytearray(64); r[8] = 1; r[9] = 0x20; struct.pack_into('<H', r, 12, 1); e.insert(i + 1, r); save('exsim.log', e)
+elif mut in ('oe_gap', 'md_gap', 'tr_drop'):  # trader shell records: OE response gap, MD gap, transport drop
+    t = load('trsim.log'); r = bytearray(t[-1]); r[9] = 0x30
+    struct.pack_into('<H', r, 12, {'oe_gap': 0x011A, 'md_gap': 0x0118, 'tr_drop': 0x011B}[mut]); t.append(r); save('trsim.log', t)
+elif mut in ('client_l3', 'client_timeout', 'client_cleanup'):
+    f = 'md.log' if mut == 'client_l3' else 'flow.log'
+    m = load(f); r = bytearray(m[-1]); r[9] = 0x30
+    struct.pack_into('<H', r, 12, {'client_l3': 6, 'client_timeout': 1, 'client_cleanup': 10}[mut]); m.append(r); save(f, m)
+elif mut == 'ex_drop':         # an exchange transport drop
+    e = load('exsim.log'); r = bytearray(e[-1]); r[9] = 0x30; struct.pack_into('<H', r, 12, 0x0110); e.append(r); save('exsim.log', e)
+elif mut == 'tif_day':         # a trader order that is not IOC
+    t = load('trsim.log'); i = first(t, lambda r: kind(r) == 0x02 and mtype(r) == 'O'); t[i][34] = 0; save('trsim.log', t)
+elif mut == 'mixed':           # an exchange record spliced into the trader log
+    e = load('exsim.log'); t = load('trsim.log'); t.insert(len(t) // 2, bytearray(e[len(e) // 2])); save('trsim.log', t)
 else:
     raise SystemExit('unknown mutation ' + mut)

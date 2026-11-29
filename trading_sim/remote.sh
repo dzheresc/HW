@@ -1,7 +1,11 @@
 #!/bin/bash
 # remote.sh HOST [-c CONFIG] [-o LOCAL_OUT]: run trading_sim natively on a build-pool host (zlab: g++, no Xilinx).
-# Copies only what the run needs to a fresh ~/build/tsim-XXXX, refuses to start if the host is busy (load > 2),
-# runs under nice, fetches the output back and removes the remote directory. OEC_DIR as for run.sh.
+# Copies only what the run needs to a fresh ~/build/tsim-XXXX, runs under nice, fetches the output back and removes
+# the remote directory (also on Ctrl-C / a dropped connection: a trap kills the remote processes and removes it).
+# It refuses to start if the host is busy (load > 2), if any bench process (oec, exsim, trsim, exlog, trlog) runs,
+# or if a bench port (9000, 9100, 9001, 9002, 9200) or one of the sim's own ports (PORT_BASE, default 29000) is
+# bound: the sim binds 127.0.0.1 on PORT_BASE ports only, but a live bench session must never be disturbed.
+# OEC_DIR as for run.sh.
 set -u
 HOST=$1; shift
 HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/.." && pwd)
@@ -13,17 +17,27 @@ done
 OEC_DIR=$(cd "${OEC_DIR:-$ROOT/order_client}" && pwd)
 [ -n "$OUT" ] || OUT=$(mktemp -d /tmp/trading_sim.XXXXXX)
 mkdir -p "$OUT"
+PB=${PORT_BASE:-29000}
 load=$(ssh -o BatchMode=yes "$HOST" 'cut -d" " -f1 /proc/loadavg') || exit 2
 awk -v l="$load" 'BEGIN { exit !(l > 2) }' && { echo "remote.sh: $HOST is busy (load $load), not starting" >&2; exit 2; }
+busy=$(ssh -o BatchMode=yes "$HOST" "pgrep -a -x 'oec|exsim|trsim|exlog|trlog'; \
+  ss -Hlun | awk '{print \$4}' | grep -E ':(9000|9100|9001|9002|9200|$PB|$((PB + 2))|$((PB + 100))|$((PB + 101))|$((PB + 200)))\$'")
+if [ -n "$busy" ]; then
+  echo "remote.sh: $HOST has a bench (or another sim) running, not starting:" >&2
+  echo "$busy" | sed 's/^/  /' >&2
+  exit 2
+fi
 R=$(ssh -o BatchMode=yes "$HOST" 'mkdir -p ~/build && mktemp -d ~/build/tsim-XXXX') || exit 2
+cleanup() { ssh -o BatchMode=yes "$HOST" "pkill -f '$R/' 2>/dev/null; rm -rf '$R'"; }
+trap 'cleanup; exit 130' INT TERM
+trap cleanup EXIT
 echo "remote.sh: $HOST:$R (load $load)"
 tar -C "$ROOT" -c ku5p_exchange/model ku5p_exchange/include k7_trader/model k7_trader/include trading_sim \
   --exclude='*/build' | ssh -o BatchMode=yes "$HOST" "tar -C $R -x"
 tar -C "$(dirname "$OEC_DIR")" -c --exclude=build "$(basename "$OEC_DIR")" | ssh -o BatchMode=yes "$HOST" "mkdir -p $R/oec && tar -C $R/oec -x"
 scp -q "$CONFIG" "$HOST:$R/run.conf"
-ssh -o BatchMode=yes "$HOST" "cd $R && OEC_DIR=$R/oec/$(basename "$OEC_DIR") ./trading_sim/run.sh --native -c $R/run.conf -o $R/out"
+ssh -o BatchMode=yes "$HOST" "cd $R && PORT_BASE=$PB OEC_DIR=$R/oec/$(basename "$OEC_DIR") ./trading_sim/run.sh --native -c $R/run.conf -o $R/out"
 RC=$?
 ssh -o BatchMode=yes "$HOST" "tar -C $R/out -c --exclude=build ." | tar -C "$OUT" -x
-ssh -o BatchMode=yes "$HOST" "rm -rf $R"
 echo "remote.sh: output in $OUT, exit $RC"
 exit $RC

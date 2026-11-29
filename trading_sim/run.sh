@@ -35,4 +35,5 @@ fi
 case $NODE in 0) CPUS=0-13 ;; 1) CPUS=14-27 ;; *) echo "run.sh: --node 0|1" >&2; exit 2 ;; esac
 exec docker run --rm --cpuset-cpus=$CPUS --cpuset-mems=$NODE -u "$(id -u):$(id -g)" -e HOME=/tmp \
   -v "$ROOT:/x:ro" -v "$OEC_DIR:/oec:ro" -v "$OUT:/out" -v "$CONFIG:/config.conf:ro" \
-  -e ROOT=/x -e OEC_DIR=/oec -e OUT=/out -e CONFIG=/config.conf hw-cxx:1 bash /x/trading_sim/sim.sh
+  -e ROOT=/x -e OEC_DIR=/oec -e OUT=/out -e CONFIG=/config.conf -e PORT_BASE="${PORT_BASE:-29000}" hw-cxx:1 \
+  bash /x/trading_sim/sim.sh

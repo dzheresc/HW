@@ -103,6 +103,8 @@ struct TrSim {
   uint32_t oe_expect = 1;
   bool have_oe = false;
   uint32_t oe_dups = 0, oe_gaps = 0, oe_restarts = 0;
+  bool have_seq1 = false;  // ts48 of the last processed seq-1 OE datagram (protocol.md "Received OE responses")
+  uint64_t seq1_ts48 = 0;
   uint8_t epoch = 0;
   uint32_t expect = 0;
   uint32_t md_dgrams = 0, oe_rx = 0, tx = 0, drops = 0;
@@ -233,10 +235,13 @@ struct TrSim {
     const uint16_t id = next_dgram();
     log_hdr(h, kEvHdrIn, id, ip, port, ts);
     // response seq (protocol.md "Received OE responses"): behind = duplicate/replay, dropped; ahead = gap
-    if (!have_oe || h.epoch != oe_epoch) { have_oe = true; oe_epoch = h.epoch; oe_expect = 1; }
+    if (!have_oe || h.epoch != oe_epoch) { have_oe = true; oe_epoch = h.epoch; oe_expect = 1; have_seq1 = false; }
     if (h.count) {
       const int32_t d = int32_t(h.seq - oe_expect);
-      if (d < -1024 || (d < 0 && h.seq == 1)) {  // far behind, or back at 1: an exchange restart; resync, deliver
+      const uint64_t ts48 = tp::get_ts48(h);
+      // far behind, or back at seq 1 with a new header timestamp: an exchange restart; resync, deliver. A seq-1
+      // datagram with the stored timestamp is a byte-identical duplicate.
+      if (d < -1024 || (d < 0 && h.seq == 1 && !(have_seq1 && ts48 == seq1_ts48))) {
         oe_restarts++;
         tp::LogRecord r = rec(tp::kLogError, kEvOeRestart, ts);
         r.dgram_id = id; r.peer_ip = h.seq; r.peer_port = uint16_t(oe_expect); r.aux = h.count;
@@ -258,6 +263,7 @@ struct TrSim {
         if (!quiet) std::printf("!! OE response gap: seq %u, expected %u\n", h.seq, oe_expect);
       }
       oe_expect = h.seq + h.count;
+      if (h.seq == 1) { have_seq1 = true; seq1_ts48 = ts48; }
     }
     for (int i = 0; i < h.count; i++) {
       tp::Msg m;

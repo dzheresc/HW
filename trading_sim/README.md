@@ -23,9 +23,17 @@ folders and copies nothing out of them.
 
 - `run.sh` without `--native` runs everything in one `hw-cxx:1` container pinned to `--node` (default
   1), because the VM has no g++.
-- `remote.sh` copies only what the run needs to a fresh `~/build/tsim-XXXX` on the host. It refuses
-  to start if the load is above 2, runs natively under `nice`, fetches the output and removes the
-  remote directory.
+- `remote.sh` copies only what the run needs to a fresh `~/build/tsim-XXXX` on the host, runs natively
+  under `nice`, fetches the output and removes the remote directory. A trap also kills the remote
+  processes and removes the directory on Ctrl-C or a dropped connection.
+- `remote.sh` refuses to start (exit 2) when:
+  - the load is above 2;
+  - any bench process (`oec`, `exsim`, `trsim`, `exlog`, `trlog`) is running;
+  - a bench port (9000, 9100, 9001, 9002, 9200) or one of the sim's own ports is bound.
+
+  So a sim never disturbs a live bench session on zlab.
+- **Ports:** every process binds 127.0.0.1, on ports away from the bench defaults (`PORT_BASE`, default
+  29000): OE `PORT_BASE`, `oec md` +100, trader MD +101, flow source +2, trader source +200.
 - `OEC_DIR` overrides where `order_client` comes from (default `../order_client`).
 
 Exit codes: 0 means every invariant holds, 1 means a violation (or `oec flow` failed), 2 means a
@@ -59,7 +67,10 @@ Configs:
 
 ## simcheck
 
-    simcheck [--trader-port 9200] [--t2t-scale 1.0] [--max-violations 20] [--json FILE] LOG...
+    simcheck [--trader-port 9200] [--t2t-scale 1.0|k7|F] [--max-violations 20] [--json FILE] LOG...
+
+`--trader-port` is the trader's OE source port: 9200 on the lab network (the default), and `PORT_BASE + 200`
+in `run.sh` logs. `run.sh` passes it.
 
 Each file's component is identified from its records.
 
@@ -94,26 +105,35 @@ Each file's component is identified from its records.
 | transport drops | exchange 0x0110..0x0117, trader 0x0110..0x0117 and 0x011B..0x011E |
 | trader order | every trader order is IOC |
 
-`test/test_simcheck.sh SIMCHECK LOGDIR` takes a clean run's logs, applies one corruption at a time with
-`test/mutate.py`, and requires exit 1 with the right check flagged:
-- a duplicated fill;
-- a missing fill;
-- a lost MD `'A'`;
-- a crossed `'Q'`;
-- an MD seq jump;
-- a position past max_pos;
-- a dropped log record;
-- a client socket drop.
+`test/test_simcheck.sh SIMCHECK LOGDIR [TRADER_PORT]` takes a clean run's logs. It applies one corruption
+at a time with `test/mutate.py`, one per check (all 20 checks), and requires exit 1 with that check
+flagged. The clean logs must exit 0. The corruptions:
+- a duplicated fill, and a missing fill;
+- a lost MD `'A'`, a crossed `'Q'`, and an MD seq jump;
+- a position past max_pos, and a wrong final position;
+- a resting `'E'` deleted, and a CLEAR record while orders rest;
+- trader OE-gap, MD-gap and transport-drop records;
+- client L3, timeout and cleanup records, and a client socket drop;
+- an exchange transport drop;
+- a DAY trader order;
+- a dropped log record, and an exchange record spliced into the trader log.
 
-The clean logs must exit 0.
+`test/test_layout.py` builds logs by hand in the FPGA/spec record layouts:
+- trader 0x10 fired: `peer_ip` = fv, `peer_port` = side << 8 | symbol;
+- 0x20/1 and 0x20/3: `peer_ip` = position;
+- t2t `aux` in K7 cycles.
+
+It checks the decoded position, edge and t2t exactly, and that a wrong position is caught.
 
 ## FPGA logs
 
 `exlog` / `trlog` write the same 64-byte records, so the same command applies:
 
-    simcheck --t2t-scale 6.2 exlog.bin trlog.bin [oec logs...]
+    simcheck --t2t-scale k7 exlog.bin trlog.bin [oec logs...]
 
-On the K7, `aux` is in cycles (6.206 ns per counted edge). The FPGA loggers write the same header
+On the K7, `aux` is in counted cycles of the gated clock: 156.25 M per second, so ns = cycles × 32/5 = 6.4 ns
+per cycle (`k7`). That is not the 6.206 ns period of the 161.13 MHz clock, because one edge in 33 isn't
+counted. The FPGA loggers write the same header
 records (kind 0x05) and message copies as exsim and trsim, so every check applies unchanged. The
 exchange's fills to the trader are found by the trader's source port 9200, which is the same on the lab
 network. FPGA `ts` values are per-card clocks, so cross-component latencies are only meaningful with
