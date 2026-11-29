@@ -21,7 +21,10 @@ other VERSION; never `kill -9` it mid-test: the FPGA could still write to freed 
 The read window defaults to 16: each 128 B read can return as two completions, and the endpoint's completion buffer is
 believed to hold about 36 headers (PG054, not confirmed). Raise it only with that checked.
 
-## Build (oldgamer, Vivado 2017.4) and load
+## Build (Vivado 2024.2) and load
+`ip/*.xci` are still the 2017.4 copies from k7_cap, and this folder has no `upgrade_ip.tcl` yet. Upgrade them to 2024.2
+first: k7_cap's `upgrade_ip.tcl` works with its IP list cut to `pcie_x4 jtag_axi_m`. The results below came from a 2017.4 build on oldgamer.
+
     vivado -mode batch -source build.tcl
     g++ -O2 -std=c++17 -o hrtool host/hrtool.cpp
 Loading replaces the running image (volatile). `sudo ~/ku5p_pcie/bin/fpgaflash -b k7 reboot` returns to the flash image.
