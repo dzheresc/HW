@@ -64,19 +64,37 @@ All registers are 32-bit. Writes to this range are logged as kind 0x20 code 0x01
 | 0xE04 | `LOG_DATA` | RO | 32-bit reads only |
 | 0xE08 | `LOG_DROPS` | RO | |
 | 0xE0C | `LOG_CTRL` | RW | |
-| 0xE10 | `CLEAR` | WO | write 0x434C5221 ("CLR!") to run CLEAR; other values are ignored (and logged) |
-| 0xE14 | `SNAP_MS` | RW | MD snapshot period in ms, reset 1 |
+| 0xE10 | `CLEAR` | WO | write 0x434C5221 ("CLR!") to run CLEAR; other values are ignored (and logged); reads 0; CLEAR is done when `EPOCH` has incremented |
+| 0xE14 | `SNAP_MS` | RW | MD snapshot period in ms, 1..1000, reset 1; 0 = snapshots off (bring-up only; receivers then rely on sequenced `'Q'`s) |
 | 0xE28 | `MAGIC` | RO | 0x45584348 "EXCH" |
 | 0xE34 | `LOG_SEQ` | RO | last log sequence number assigned |
 | 0xE38 | `EPOCH` | RO | current epoch |
-| 0xE40 + 0x10·s | `BAND_BASE[s]` | RW | price band base of symbol s (0..3), reset 10000; applied only while the symbol's books are empty |
-| 0xE44 + 0x10·s | `HALT[s]` | RW | nonzero = halted |
+| 0xE40 + 0x10·s | `BAND_BASE[s]` | RW | price band base of symbol s (0..3), reset 10000; applied only while the symbol's books are empty and `base + 4095 ≤ 2^32-1`; **reads return the applied value**, so a refused write is visible as no change |
+| 0xE44 + 0x10·s | `HALT[s]` | RW | write: any nonzero 32-bit value = halt, 0 = resume; reads 1 / 0 (the applied state) |
 | 0xE80 + 0x10·l | `MD_DST_IP[l]` | RW | MD destination for lane l (0..3), IPv4 numeric |
-| 0xE84 + 0x10·l | `MD_DST_MAC_LO[l]` | RW | destination MAC bytes 0..3 |
-| 0xE88 + 0x10·l | `MD_DST_MAC_HI[l]` | RW | [15:0] MAC bytes 4..5, [31] enable |
+| 0xE84 + 0x10·l | `MD_DST_MAC_LO[l]` | RW | MAC[31:0], i.e. the last four bytes (02:4B:37:00:00:6E → 0x3700006E), same convention as ku5p_10g's port MAC registers |
+| 0xE88 + 0x10·l | `MD_DST_MAC_HI[l]` | RW | [15:0] MAC[47:32], the first two bytes (→ 0x024B); [31] enable |
 | 0xE8C + 0x10·l | `MD_DST_PORT[l]` | RW | UDP port, reset 9100 |
-| 0xF00–0xFFC | counters | RO | orders, fills, cancels, rejects per reason, resting, MD seq, per-lane rx/tx/drops (layout with the RTL) |
+| 0xE18–0xE24, 0xE2C–0xE30, 0xE3C, 0xEC0–0xEFC, 0xF28–0xF3C, 0xF80+36–0xFFC | reserved | RO 0 | writes ignored and not logged |
+| 0xF00 | `CNT_OE_IN` | RO | OE messages accepted into the engine |
+| 0xF04 | `CNT_ACCEPTED` | RO | `'A'` sent |
+| 0xF08 | `CNT_REJECTED` | RO | `'J'` sent |
+| 0xF0C | `CNT_FILLS` | RO | fills (match ids issued) |
+| 0xF10 | `CNT_CANCELED` | RO | `'C'` sent (all reasons) |
+| 0xF14 | `RESTING` | RO | orders resting now |
+| 0xF18 | `MD_SEQ` | RO | next MD sequence number |
+| 0xF1C | `CNT_MD_OUT` | RO | MD messages sent (sequenced, one copy counted) |
+| 0xF20 | `CNT_IN_DROPS` | RO | datagrams dropped: input FIFO full |
+| 0xF24 | `SESSIONS` | RO | session table entries in use |
+| 0xF40 + 0x10·l | `LANE_RX[l]` | RO | frames received on lane l |
+| 0xF44 + 0x10·l | `LANE_TX[l]` | RO | frames sent on lane l |
+| 0xF48 + 0x10·l | `LANE_DROP[l]` | RO | datagrams dropped by validation on lane l |
+| 0xF4C + 0x10·l | `LANE_FCS[l]` | RO | frames with a bad FCS on lane l |
+| 0xF80 + 4·i | `CNT_REJ[i]` | RO | `'J'` per reason, i = 0..8 for S, P, Q, D, F, R, W, H, T |
 
-Reset MD destinations: lane 1 → 10.20.0.1 (K7 SFP A), lane 2 → 10.30.0.2 (zlab ens6), both enabled;
-lanes 0 and 3 disabled. `exsim` accepts the same writes on stdin (`w <offset> <value>`) and logs them
+All counters are 32-bit, wrap, reset at power-up / reset (not by `CLEAR`, except `RESTING`, `MD_SEQ` and `SESSIONS`, which follow the state).
+
+Reset MD destinations, port 9100: lane 1 → 10.20.0.1 / 02:4B:37:00:00:6E (K7 SFP A, k7_link), lane 2 →
+10.30.0.2 / 24:8A:07:6E:19:B0 (zlab ens6), both enabled; lanes 0 and 3 disabled. A destination with an
+all-zero MAC is never sent to, even if enabled. `exsim` accepts the same writes on stdin (`w <offset> <value>`) and logs them
 the same way.
