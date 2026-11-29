@@ -140,3 +140,107 @@ So about 353 ns for the two link directions, or ~167 ns per direction once the K
 independent of frame size. KU5P B varies by 2-3 cycles (384-416 ns over all runs). On the first K7 build
 (prefill 2) the lost frames matched the K7's TX underflows one for one (0.05 % at 64 B, 2 % at 9000 B),
 which is how that bug was found.
+
+## MultiBoot (golden + update slot; plan step S0 = offline only, nothing written to flash)
+
+The KU5P has no JTAG: a bad image at flash address 0 can only be recovered with a cable on J4. The
+MultiBoot layout keeps a proven **golden** image at 0 that the card always boots, and puts new images
+(the exchange) in an **update** slot that is only started on request.
+
+**Layout** (MT25QU128, 16 MB, 3-byte addresses; the boundary is set only in `rtl/mb_layout.vh`, and
+`fpgaflash`'s `kUpdate` must match: `build.tcl mb=...` checks it before synthesis):
+
+| range | slot | content |
+|---|---|---|
+| 0x000000-0x67FFFF | golden (6.5 MB) | this design (v3 RTL + MultiBoot delta), VERSION 0x000A0004 |
+| 0x680000-0xFFFFFF | update (9.5 MB, 9961472 bytes) | exchange later; for tests this RTL, VERSION 0x000A0005 |
+
+Today's flash (2026-11-29) holds v3 (0x000A0003) **compressed**: 6469612 bytes (BITSTREAM.GENERAL.COMPRESS
+in top.xdc), ending at 0x62B7EB, below the boundary (344 KB of headroom). Writing the update slot does
+not touch it.
+
+**Golden-first**: power-on and REBOOT "BOOT" always load the golden (it has no NEXT_CONFIG jump).
+The host starts the update image explicitly with `fpgaflash -b ku5p reboot -s update` (REBOOT "UPDT",
+IPROG with WBSTAR = 0x680000). Why not a golden that jumps on by itself: an update image that configures
+fine but is functionally broken (PCIe dead) is not caught by fallback, and every power cycle would land
+in it again. With golden-first, a power cycle always returns to the golden. The cost: after a host power
+cycle the host runs `reboot -s update` once (~0.5 s, the BAR works straight after, as with today's reboot).
+"Reboot to golden" is REBOOT "BOOT" (or "GOLD", the same WBSTAR 0 in this layout) from the update image.
+A configuration error while loading the update slot (CRC, IDCODE, watchdog) falls back to the golden.
+
+**Registers added** (FEAT[2]; the rest as in ku5p_pcie): REBOOT 0x0FC also takes 0x55504454 "UPDT" and
+0x474F4C44 "GOLD"; 0x030 BOOTSTS (the configuration BOOTSTS register, read once through the ICAP after
+start-up), 0x034 BOOTINFO ([31] read done, [30] nothing returned, [15:8] nonzero words, [7:0] read cycle),
+0x038 MBADDR (the update-slot address the design uses). `fpgaflash ... bootsts` prints them.
+
+**Bitstream settings** (`build.tcl mb=golden|update`, output in `build_golden/` / `build_update/`):
+both COMPRESS, SPIx4, 51 MHz, CONFIGFALLBACK ENABLE; the update also TIMER_CFG 0x30000 (watchdog for its
+own load). What Vivado 2024.2 writes for xcku5p was checked by decoding bitstreams
+(`tools/mb_encoding.tcl` + `tools/mbparse.py`):
+- NEXT_CONFIG_ADDR 0x800000 + NEXT_CONFIG_REBOOT: WBSTAR 00800000 then CMD IPROG right after the sync word
+  (WBSTAR is the plain byte address with RS bits 0; fpga_reboot writes the same encoding).
+- CONFIGFALLBACK ENABLE: **no change in the packet stream** (identical to a bitstream without it; Vivado
+  logs "ConfigFallback is enabled for multi-boot bitstream" for the jumping image). So fallback cannot be
+  shown from the decoded packets; it has to be shown on hardware (S6).
+- TIMER_CFG 0x10000: TIMER register 40010000 (bit 30 = config watchdog on).
+
+**Offline checks (S0)**: `sim/run_mb_sim.sh` (Docker, see its header) runs tb_regs (register decode at
+DATA_W 64/128/256), tb_reboot (BOOTSTS read + DESYNC + IPROG word sequences for BOOT/UPDT/GOLD, the UPDT
+ICAP word asserted as the computed bit swap of MB_UPDATE_ADDR, a request before AVAIL deferred, RDWRB only
+switched with CSIB high) and tb_icap_unisim (on Xilinx's ICAPE3/SIM_CONFIGE3 model: a register read
+through the start-up path returns the model's IDCODE, and UPDT writes WBSTAR 00680000 into the model).
+The model leaves BOOTSTS at 0. The start-up read sends the bus width words 000000BB/11220044 before sync:
+the model ignores ICAP traffic without them; the IPROG sequence is unchanged from v3.
+`tools/mbparse.py IMAGE --check golden|update` decodes an image and fails a golden that IPROGs (or jumps
+anywhere but the update slot) and an update image that jumps on. `fpgaflash -b ku5p --dry-run ...` prints
+what a write or erase would do and runs the image checks without a device.
+
+**fpgaflash** (ku5p_pcie/host): `-s golden|update` names a slot; any erase/write in 0x000000-0x67FFFF needs
+`--golden`; a KU5P write is refused for a .bit, no sync word, an IDCODE other than 04a62093, an image larger
+than its slot, an update image that IPROGs, or a golden that jumps elsewhere. `reboot -s update` is refused
+unless MBADDR equals fpgaflash's layout and the slot reads back with a sync word and the KU5P IDCODE. One
+command per run: a write and a reboot are always separate invocations, and a write always verifies.
+
+### S0 results (2026-11-29, Vivado 2024.2, agentic VM node 0; nothing written to flash)
+
+| image | build | WNS / WHS | critical warnings | `.bin` size | ends at | slot |
+|---|---|---|---|---|---|---|
+| `build.tcl mb=golden` (VER 0x000A0004) | 28 min 34 s | +0.587 / +0.012 ns | 0 | 6381072 B | 0x615E0F | golden, 433 KB below 0x680000 |
+| `build.tcl mb=update` (VER 0x000A0005) | 27 min 49 s | +0.397 / +0.011 ns | 0 | 6224660 B | 0x680000 + 0x5EFB13 | update (9961472 B) |
+
+(gen_ip 2 min 51 s; golden: 19966 LUTs, 30656 FFs, 60.5 BRAM tiles.) Packet decode (`tools/mbparse.py`):
+both images have one sync word (0x50), IDCODE 04a62093, WBSTAR 0 and no IPROG; the only header
+difference is TIMER: 00000000 in the golden, 40030000 in the update (config watchdog on). Both pass
+`--check golden` / `--check update`. CONFIGFALLBACK does not appear in either packet stream (see above).
+`tools/mb_layout.tcl` (write_cfgmem) accepts the combined layout: golden 0x000000-0x615E0F, update
+0x680000-0xC6FB13, sync words at 0x000050 and 0x680050. `sim/run_mb_sim.sh`: all 5 PASS.
+
+### Hardware plan (S1-S7: each needs review and the user's go; not done)
+- **S1 rehearsal on the RK-XCKU5P-F** (same die, USB-C JTAG): required before S4 and for the blank-slot
+  tests. On 2026-11-29 the board is not connected to oldgamer or zlab (lsusb: only the Platform Cable on
+  the K7), and its flash part is not recorded here (the `squeeze` repo is not on the build VM). Either it
+  gets connected first, or the user accepts S4 without a rehearsal.
+- **S2**: heads-up to R3 / lab; a fresh full backup (`fpgaflash -b ku5p read`), verified against the file.
+- **Gate before S3**: the flash prefix must equal v3/top.bin (6469612 bytes from 0) and nothing bootable may
+  sit at or above 0x680000 (`fpgaflash read` of the slot, `mbparse.py --scan`: no sync word).
+- **S3**: `fpgaflash -b ku5p -s update write build_update/top.bin` (verified). No risk: nothing boots it.
+- **S4**: `fpgaflash -b ku5p -s golden --golden write build_golden/top.bin` (verified; the running image is
+  unaffected, so a failed write is redone or the backup restored **before** any reboot or power-off).
+  This is the only step that can brick the card (J4 cable). The golden is written once.
+- **S5**: `reboot` -> VER 0x000A0004 and `bootsts`; `reboot -s update` -> 0x000A0005; `reboot` -> golden.
+- **S6, fallback** (update slot only): a 64 KB erase mid-image (CRC error) and a K7 image (wrong IDCODE)
+  -> `reboot -s update` must land in the golden with BOOTSTS showing the fallback. A blank slot and a slot
+  cut before its sync word are tested on the RK board only. Open: whether an IPROG to a slot with no sync
+  word falls back (watchdog) or hangs until a power cycle; under golden-first a hang only follows an explicit
+  UPDT and a power cycle recovers it, which is acceptable but must be written down from the result.
+- **S7**: a real power-off (a host warm reboot / PERST# does not reconfigure the FPGA: the user or a remote
+  switch). Pass: after the cold boot the card enumerates with the golden.
+- **Proposal after S5, not part of S0**: write-protect the golden slot with the MT25Q BP[3:0]+TB bits,
+  cleared by fpgaflash only with `--golden`. The design drives D02 (W#) high in user mode (STARTUPE3 DO),
+  so SRWD cannot lock the register while it runs; check the board's W# wiring before doing it, and do not
+  if there is any doubt that it can be undone.
+
+**To confirm in UG570 before S3** (not checkable offline): the TIMER_CFG count unit (0x30000 is meant as
+about 2x the update load time: 6.47 MB at 51 MHz x4 is ~0.25 s), and that fallback is on for US+ SPI with
+this bitstream (it does not show in the packet stream). If the timer unit makes 0x30000 too short, the
+update load always falls back to the golden: the safe direction, visible in BOOTSTS.
