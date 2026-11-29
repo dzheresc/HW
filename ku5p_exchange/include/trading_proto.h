@@ -1,7 +1,7 @@
-// trading_proto.h - trading sim wire protocol v1 (see ku5p_exchange/doc/protocol.md).
+// trading_proto.h - trading sim wire protocol v1 rev 2 (see ku5p_exchange/doc/protocol.md).
 // Canonical copy: ku5p_exchange/include/. Byte-identical copies live in k7_trader/include/ and
 // order_client/include/; change all three together. Little-endian, packed, C++17, no dependencies,
-// usable from host C++ and from Vitis HLS (as plain structs; HLS code may use its own ap_uint views).
+// HOST-ONLY: Vitis HLS code must use ap_uint<256> views with the same byte offsets, not these structs.
 #pragma once
 #include <cstdint>
 
@@ -18,6 +18,13 @@ constexpr int kMaxMsgsPerDgram = 40;
 constexpr int kHdrBytes = 16;
 constexpr int kMsgBytes = 32;
 constexpr int kLogBytes = 64;
+constexpr uint32_t kMaxQty = (1u << 20) - 1;  // per order; 'Q' reject above
+constexpr int kOrderSlots = 16384;            // shared by all symbols
+constexpr int kSlotBits = 14;                 // order ref = generation << 14 | slot
+constexpr uint32_t kGenMax = (1u << 18) - 1;  // generation wraps kGenMax -> 1
+constexpr int kSessions = 16;
+constexpr uint32_t kDefaultBandBase = 10000;
+constexpr uint8_t kFlagSnapshot = 1;          // Header.flags bit 0 (MD heartbeat / snapshot)
 
 // Message types (byte 0)
 enum : uint8_t {
@@ -41,10 +48,12 @@ enum : uint8_t { kTopBidValid = 1, kTopAskValid = 2 };
 #pragma pack(push, 1)
 struct Header {        // 16 bytes
   uint16_t magic;      // kMagicOE / kMagicMD
-  uint8_t count;       // messages that follow (0 = heartbeat)
+  uint8_t count;       // messages that follow, 0..kMaxMsgsPerDgram
   uint8_t version;     // kVersion
   uint32_t seq;
-  uint64_t ts;
+  uint8_t epoch;       // exchange epoch (1 after reset, +1 per CLEAR, 255 -> 1); 0 from clients
+  uint8_t flags;       // kFlagSnapshot
+  uint8_t ts48[6];     // low 48 bits of the sender timestamp (ns), little-endian; see get_ts48/set_ts48
 };
 
 struct Enter {         // 'O'
@@ -126,7 +135,8 @@ enum : uint8_t {
 struct LogRecord {
   uint64_t ts;
   uint8_t component, kind, port, rsvd0;
-  uint16_t code, rsvd1;
+  uint16_t code;
+  uint16_t dgram_id;   // links message records to their datagram header record; 0 for events
   uint32_t log_seq;
   uint32_t peer_ip;    // message copies; else event word
   uint16_t peer_port;  // message copies; else event word
@@ -143,5 +153,17 @@ static_assert(sizeof(Enter) == 32 && sizeof(Cancel) == 32 && sizeof(Accepted) ==
 static_assert(sizeof(MdAdd) == 32 && sizeof(MdExec) == 32 && sizeof(MdCancel) == 32 &&
               sizeof(MdTop) == 32 && sizeof(Msg) == 32, "MD message size");
 static_assert(sizeof(LogRecord) == kLogBytes, "LogRecord");
+
+inline uint64_t get_ts48(const Header& h) {
+  uint64_t v = 0;
+  for (int i = 5; i >= 0; --i) v = (v << 8) | h.ts48[i];
+  return v;
+}
+inline void set_ts48(Header& h, uint64_t ns) {
+  for (int i = 0; i < 6; ++i) h.ts48[i] = uint8_t(ns >> (8 * i));
+}
+inline uint32_t make_ref(uint32_t gen, uint32_t slot) { return (gen << kSlotBits) | slot; }
+inline uint32_t ref_slot(uint32_t ref) { return ref & ((1u << kSlotBits) - 1); }
+inline uint32_t ref_gen(uint32_t ref) { return ref >> kSlotBits; }
 
 }  // namespace tp

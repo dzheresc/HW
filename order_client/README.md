@@ -4,4 +4,4 @@
 
 Status: spec only (phase 1). Nothing to build yet.
 
-`include/trading_proto.h` is a byte-identical copy of the canonical `ku5p_exchange/include/trading_proto.h` (sha256 prefix `2e9ef06ecd955cbc`); change all three copies together.
+`include/trading_proto.h` is a byte-identical copy of the canonical `ku5p_exchange/include/trading_proto.h` (sha256 prefix `ed959a51643d448a`); change all three copies together.

@@ -1,4 +1,4 @@
-# Trading sim protocol (v1)
+# Trading sim protocol (v1, rev 2)
 
 Canonical spec for `ku5p_exchange`, `k7_trader` and `order_client`. The C++ definitions are in
 `ku5p_exchange/include/trading_proto.h`. `k7_trader/include/` and `order_client/include/` hold
@@ -10,11 +10,16 @@ and a PR that changes one copy must change all three.
 - **Little-endian** for all multi-byte fields.
 - Every datagram is a **16-byte header** followed by `count` **32-byte messages** (max 40 per
   datagram). Fixed sizes keep the FPGA parsers to "4 beats of 64 bits per message".
-- Prices are `u32` ticks (tick size is a display convention, default 0.01). Quantities are `u32`.
-  `qty = 0` is invalid. Symbols are `u16` ids `0..NSYM-1` (v1: `NSYM = 4`).
+- Prices are `u32` ticks (tick size is a display convention, default 0.01). Quantities are `u32`,
+  valid range `1 .. 2^20-1` (1048575) per order; totals (level, top of book) are kept wider inside the
+  exchange and **saturate** at `2^32-1` on the wire. Symbols are `u16` ids `0..NSYM-1` (v1: `NSYM = 4`).
 - Reserved bytes are sent as 0 and ignored on receive.
-- Timestamps are `u64` nanoseconds since the sending FPGA's last reset or `CLEAR` (from its own
-  counter; the two FPGAs are not synchronised). `order_client` and `exsim` use `CLOCK_REALTIME` ns.
+- Timestamps are nanoseconds since the sending FPGA's last reset (from its own free-running
+  156.25 MHz cycle counter: `ns = cycles * 32 / 5`, truncated; **not** reset by `CLEAR`; the two FPGAs
+  are not synchronised). `order_client` and `exsim` use `CLOCK_REALTIME` ns. Message fields are
+  `u64`; the datagram header carries the low 48 bits.
+- HLS code must not use the packed structs or `union Msg` of `trading_proto.h` (host-only); it uses
+  `ap_uint<256>` messages with the same byte offsets (byte `i` = bits `8i+7 .. 8i`).
 - IPv4 addresses in log records and registers are the numeric value stored little-endian
   (10.30.0.1 = `0x0A1E0001`).
 
@@ -35,13 +40,19 @@ every copy). ARP/ping/UDP-echo port 7 keep working on all ports as in ku5p_10g /
 | off | size | field | notes |
 |---|---|---|---|
 | 0 | 2 | magic | `0x454F` "OE" for order entry (both directions), `0x444D` "MD" for market data |
-| 2 | 1 | count | number of 32-byte messages that follow (0 = heartbeat) |
+| 2 | 1 | count | number of 32-byte messages that follow, 0..40 |
 | 3 | 1 | version | 1 |
-| 4 | 4 | seq | OE client→exchange: client's own counter (echoed in no response; for logs). OE exchange→client: per-session response counter. MD: sequence number of the first message (messages are numbered consecutively, the first message after reset is 1) |
-| 8 | 8 | ts | sender timestamp (ns) when the datagram was built |
+| 4 | 4 | seq | see below |
+| 8 | 1 | epoch | exchange epoch: 1 after reset, +1 (wrapping 255 → 1) at every `CLEAR`; 0 in client→exchange datagrams |
+| 9 | 1 | flags | bit 0 `SNAPSHOT` (MD: this datagram is a heartbeat/snapshot, its messages are not sequenced) |
+| 10 | 6 | ts | low 48 bits of the sender timestamp (ns) when the datagram was built |
 
-An MD datagram with `count = 0` is a heartbeat, sent after 1 ms without market data; its `seq` is
-the next sequence number to be used. A gap in MD `seq` means lost data; v1 has no retransmission.
+`seq`:
+- **OE client → exchange:** the client's own counter (only logged).
+- **OE exchange → client:** per-session message counter of the first message in the datagram
+  (the first response message of a session in an epoch is 1; `'J'` counts like any message).
+- **MD:** sequence number of the first message (messages are numbered consecutively, the first
+  after reset or `CLEAR` is 1). In a `SNAPSHOT` datagram: the next sequence number to be used.
 
 ## Order entry: client → exchange
 
@@ -53,7 +64,7 @@ the next sequence number to be used. A gap in MD `seq` means lost data; v1 has n
 | 2 | 1 | tif: 0 = DAY (rest the remainder), 1 = IOC (cancel the remainder) |
 | 3 | 1 | reserved |
 | 4 | 2 | symbol |
-| 6 | 2 | user id (1..99 people / client tools, 100..109 bots) |
+| 6 | 2 | user id (convention: 1..99 people / client tools, 100..109 bots; not checked) |
 | 8 | 4 | token (client's id for this order, echoed in every response) |
 | 12 | 4 | limit price |
 | 16 | 4 | qty |
@@ -73,8 +84,15 @@ the next sequence number to be used. A gap in MD `seq` means lost data; v1 has n
 
 ## Order entry: exchange → client
 
-Every `'O'` gets exactly one `'A'` or `'J'`, then zero or more `'E'`, and for IOC or cancel a final
-`'C'`. Every `'X'` gets a `'C'` or a `'J'`. Responses keep the order of processing.
+- Every `'O'` gets exactly one `'A'` or `'J'`, then zero or more `'E'`. An IOC gets a final `'C'`
+  (reason `'I'`) **only if leaves > 0** after matching; a fully filled order gets no `'C'`.
+- Every `'X'` gets a `'C'` (reason `'U'`, `qty` = leaves at that moment) or a `'J'`. An order that is
+  already fully filled (or canceled) no longer exists: `'J'` `'R'`.
+- Order of OE responses produced by one input message: `'A'`/`'J'` of the input order first; then for
+  each fill, in matching order, the `'E'` to the resting order's session (liquidity `'A'`), then the
+  `'E'` to the aggressor (`'R'`); then the aggressor's `'C'` `'I'` if any. Each response goes to the
+  session that entered that order. Order is guaranteed **per session**; there is no ordering between
+  different sessions, or between OE and MD.
 
 ### `'A'` Accepted
 | off | size | field |
@@ -107,7 +125,7 @@ Every `'O'` gets exactly one `'A'` or `'J'`, then zero or more `'E'`, and for IO
 | 24 | 4 | match id (exchange-wide, same in the MD `'E'`) |
 | 28 | 4 | leaves qty (still open after this fill) |
 
-### `'C'` Canceled
+### `'C'` Canceled (token: the `'X'`'s token for reason `'U'`, the order's own token for `'I'`/`'K'`)
 | off | size | field |
 |---|---|---|
 | 0 | 1 | `'C'` |
@@ -136,9 +154,18 @@ Every `'O'` gets exactly one `'A'` or `'J'`, then zero or more `'E'`, and for IO
 
 ## Market data: exchange → feed (port 9100)
 
-Every book change produces L3 messages (`'A'`/`'E'`/`'X'`), followed by one `'Q'` for each symbol
-whose top of book changed, in the same datagram where possible. Consumers that only need the top
-of book (k7_trader v1) can ignore everything except `'Q'`.
+- Per input message, MD is: one `'E'` per fill (matching order), then `'A'` if a remainder rests,
+  or `'X'` for a cancel; then **one `'Q'` last**, if any of `flags`, `bid_px`, `bid_qty`, `ask_px`,
+  `ask_qty` of that symbol differs from before the message (a qty change at the best level counts).
+  An empty side has price and qty 0 and its valid bit clear.
+- An event's MD is packed into as few datagrams as possible (≤ 40 messages each); if it needs more,
+  the `'Q'` is in the last one. A datagram never mixes two epochs.
+- **Heartbeat / snapshot:** after 1 ms with no MD sent, and every 1 ms while idle, the exchange sends
+  to every destination a `SNAPSHOT` datagram holding one `'Q'` per symbol (`count = NSYM`), with
+  `seq` = next sequence number (not consumed). Its `'Q'`s are the current top of book.
+- Consumers that only need the top of book (k7_trader v1) can ignore everything except `'Q'`.
+  A consumer must treat its top of book as **unknown** after a sequence gap or an epoch change,
+  until the next `'Q'` for that symbol (sequenced or snapshot).
 
 ### `'A'` Add order (an order now rests in the book)
 | off | size | field |
@@ -183,7 +210,8 @@ of book (k7_trader v1) can ignore everything except `'Q'`.
 | 24 | 8 | ts |
 
 (A fill that empties a resting order is only an `'E'`; consumers remove the order when the
-cumulative executed qty reaches its qty. `'X'` is for cancels.)
+cumulative executed qty reaches its qty. `'X'` is for cancels; in v1 there is no modify, so
+`remaining` is always 0.)
 
 ### `'Q'` Top of book
 | off | size | field |
@@ -202,13 +230,69 @@ cumulative executed qty reaches its qty. `'X'` is for cancels.)
 ## Matching rules (exchange)
 - One book per symbol, **price-time priority**. A buy matches asks priced ≤ its limit, best price
   first, oldest first within a price; a sell matches bids ≥ its limit. Every fill is at the resting
-  order's price.
-- Each symbol has a price band `[base, base + 4095]` ticks (set over PCIe). Orders outside the band
-  are rejected `'P'`. Book capacity: at least 16384 resting orders in total; when full, `'F'`.
-- Self-matching is allowed (it's a sim). No market orders in v1 (send IOC at an extreme price).
-- A halted symbol (PCIe) rejects new orders with `'H'` but still accepts cancels.
-- `CLEAR` (PCIe) cancels every resting order (reason `'K'`, MD `'X'`), resets the MD sequence to 1
-  and the order ref / match id counters to 1.
+  order's price. Self-matching is allowed (it's a sim). No market orders (send IOC at an extreme price).
+- Each symbol has a price band `[base, base + 4095]` ticks (PCIe; default base 10000). Price 0 is
+  allowed if it is in the band. Changing `base` is only applied while both books of the symbol are
+  empty; otherwise it is ignored and logged (kind 0x30).
+- A halted symbol rejects new orders with `'H'`, still accepts cancels, and still sends `'Q'`.
+
+### Validation order (bit-exact: the first failing check wins)
+- `'O'`: `T` (unknown type) → `S` (symbol ≥ NSYM) → `D` (side not B/S or tif not 0/1) →
+  `Q` (qty 0 or > 2^20-1) → `H` (halted) → `P` (price outside band) → `F` (no free order slot).
+- `'X'`: `S` → `R` (ref not live, or its symbol ≠ the `'X'` symbol) → `W` (user ≠ owner).
+- User ids are not checked. A `'J'` consumes no order ref, match id or slot.
+
+### Order refs, slots and match ids (bit-exact)
+- Book capacity is **16384 order slots** shared by all symbols. Every `'O'` that passes the checks
+  above takes a slot at arrival, IOC included, so `'F'` is decided before matching; the slot is
+  freed when the order is fully filled, canceled or the IOC remainder is canceled.
+- Slot allocation: a LIFO free list of released slots; when it is empty, the next never-used slot
+  (0, 1, 2, …). Each slot has a generation counter (18 bits, 1 at first use, +1 at each reuse,
+  wrapping 2^18-1 → 1). **order ref = generation << 14 | slot** (never 0). Refs are opaque to clients.
+- Match id: +1 per fill, starting at 1 in each epoch.
+
+### Sessions
+- A session is keyed by **(lane, source IPv4, source UDP port)**; the exchange keeps that plus the
+  source MAC. The table has **16 entries**; an entry is created by the first valid OE datagram
+  (including `count = 0`) from a new key. Entries are only removed by `CLEAR`. If the table is full,
+  datagrams from a new key are dropped and logged (kind 0x30). Every resting order stores its
+  session index, which is where its `'E'`s and `'C'`s go. A session that stops sending keeps its
+  orders until they fill or `CLEAR`.
+- An OE datagram with `count = 0` is a client heartbeat: no response, but it creates the session.
+
+### `CLEAR` (PCIe)
+In order: every resting order is canceled (symbol ascending, bids then asks, best price first,
+oldest first): OE `'C'` reason `'K'` to its session and MD `'X'`, numbered in the **old** epoch;
+then one `'Q'` per symbol that had orders (old epoch). Then: epoch +1, MD seq, match id, slots
+(free list and generations), session table and per-session OE seq all restart. Timestamps and log
+sequence numbers do **not** restart.
+
+### Datagram validation and overload
+- Accepted only if: IPv4 with IHL = 5, not fragmented, UDP to 9000 (OE), `magic` = OE,
+  `version` = 1, `count` ≤ 40 and UDP length = `16 + 32 × count`. Otherwise the datagram is dropped
+  with a log record (kind 0x30) and a counter; no `'J'`. Received UDP checksums are ignored. A valid
+  datagram with an unknown message type gets `'J'` `'T'` for that message only.
+- The UDP payload starts at frame byte 42 (2 mod 8): the front end realigns it so that each 32-byte
+  message is exactly 4 beats of 64 bits.
+- The engine's input is a FIFO of at least 512 messages. If a datagram does not fit completely,
+  the **whole datagram is dropped** and logged (kind 0x30); there is no backpressure to the MAC
+  (10G has no flow control here). Inside the FPGA, the engine's outputs may stall the engine, never
+  drop.
+
+### Timestamps and latency points
+- Input timestamp: the cycle of the **first beat of the datagram** from the MAC (RX). Output: the
+  cycle the first beat of the datagram is handed to the MAC (TX). All messages produced by one
+  input message share that input message's processing timestamp in their `ts` fields.
+- Log `aux` latency (cycles of the component's 156.25 MHz clock): from the RX first beat of the
+  datagram that carried the input message to the TX first beat of the datagram that carries the
+  first output it caused (exchange: first OE response; trader: the order). 0 when not applicable.
+
+## PCIe register space (both FPGAs)
+The existing BAR0 map of ku5p_pcie / ku5p_10g (KU5P) and k7_link (K7) stays **unchanged**: VERSION,
+FEAT, SPI flash, REBOOT, TX/RX buffers, per-port registers (KU5P 0xC00–0xDFC). New trading
+registers go in **0xE00–0xFFC**; each component's README has the map. The BAR0 decode must not
+depend on the HLS cores (a hung core must never stall a BAR0 read, so `fpgaflash` always works);
+reads that reach into a core time out and return `0xDEADBEEF`.
 
 ## Logging (every component, everything)
 
@@ -223,16 +307,23 @@ goes to the host over PCIe; `order_client` writes the same records to a file.
 | 0 | 8 | ts (ns, the component's protocol clock) |
 | 8 | 1 | component: 1 exchange (ku5p_exchange), 2 trader (k7_trader), 3 client (order_client) |
 | 9 | 1 | kind: 0x01 OE in, 0x02 OE out, 0x03 MD out, 0x04 MD in, 0x05 datagram header (code 1 = in, 2 = out; the 16-byte header is in `msg[0..15]`, bytes 16..31 zero), 0x10 decision, 0x20 state change, 0x30 error / drop, 0x40 stats snapshot |
-| 10 | 1 | port / lane (FPGA port number; client: 0) |
+| 10 | 1 | port: KU5P lane 0..3, K7 SFP A = 0 / B = 1, client 0 |
 | 11 | 1 | reserved |
 | 12 | 2 | event code (kind-specific, table in each component's README; 0 for message copies) |
-| 14 | 2 | reserved |
-| 16 | 4 | log sequence number (per component, starts at 1; gaps = dropped records) |
+| 14 | 2 | datagram id (per component, +1 per datagram in or out; links message records to their header record; 0 for events) |
+| 16 | 4 | log sequence number (per component, starts at 1 at reset, never reset by `CLEAR`; gaps = dropped records) |
 | 20 | 4 | peer IPv4 address (message copies), else event word |
 | 24 | 2 | peer UDP port (message copies), else event word |
 | 26 | 2 | reserved |
 | 28 | 4 | aux: latency in clock cycles where meaningful (e.g. OE in → first response out, MD in → order out), else event word |
 | 32 | 32 | the **full** 32-byte protocol message (message copies), or event-specific words |
+
+Ordering: message-copy records are taken **at the engine boundary**: input messages when the engine
+accepts them, outputs when it emits them, so `log_seq` order is the processing order. A datagram's
+header record (0x05) comes immediately before its message records. Every PCIe write that changes
+behaviour (band, halt, `CLEAR`, MD destinations, trader parameters, log control) is logged as kind
+0x20 with address and value (`peer_ip` = address, `aux` = value). Replay is only exact when there is
+no log sequence gap; replay tools must refuse or warn on gaps.
 
 Required coverage, all enabled by default:
 - **exchange**: every OE message in and out, every MD message out, every datagram header in/out
@@ -250,7 +341,9 @@ Required coverage, all enabled by default:
 ### Transport to the host (FPGAs)
 
 - **v1 (PIO)**: records go into an on-chip FIFO (≥ 4096 records = 256 KB, URAM/BRAM) that the host
-  reads through BAR0 (`LOG_COUNT`, then `LOG_DATA` 16 × 32-bit reads per record). Full FIFO: the
+  reads through BAR0 (`LOG_COUNT`, then `LOG_DATA` 16 × 32-bit reads per record; the record is
+  popped when its 16th word is read; a single reader is assumed; reading `LOG_COUNT` restarts a
+  partial record at word 0). Full FIFO: the
   record is dropped and `LOG_DROPS` counts it; the log sequence gap shows where.
 - **v2 (DMA)**: bus-master DMA of records into a host ring buffer in hugepages (same mechanism as
   k7_cap capture / ku5p_ddr DMA). The host writes ring base and size; the FPGA writes records and

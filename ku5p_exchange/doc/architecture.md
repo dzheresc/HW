@@ -43,8 +43,14 @@ Three new projects, each a self-contained folder in HW (protocol: `doc/protocol.
 - PCIe registers: per-symbol band base / halt, `CLEAR`, MD destinations (ip/mac/port per lane),
   counters, log FIFO / DMA, VERSION, FEAT.
 - Must keep ku5p_pcie's PCIe endpoint, flash SPI and REBOOT working: the KU5P has **no JTAG**, so a
-  bad image can only be recovered with a cable on J4. Every image is checked in simulation and on
-  the bench before it is written to flash, and the previous flash image is backed up first.
+  bad image can only be recovered with a cable on J4. Gates before any exchange image is flashed:
+  1. **Bitstream compression + MultiBoot layout** (golden ku5p_10g/ku5p_pcie image at 0, the exchange
+     in the upper half, fallback to golden on a configuration error): the 16 MB flash cannot hold two
+     uncompressed images. This is its own task, done and tested with known images first.
+  2. ku5p_pcie's `tb` / `tb_reboot` simulations rerun against the exchange's BAR0 decode.
+  3. A current flash backup (2026-11-29: oldgamer `~/ku5p_flash_backup_ku5p10g_v3_2026-11-29.bin`).
+- Logging: the RTL logger taps the engine's input and output streams at the engine boundary (so
+  log order = processing order); the HLS core emits only decision / state records itself.
 
 ## k7_trader (fair-value arbitrage)
 
@@ -52,7 +58,9 @@ Three new projects, each a self-contained folder in HW (protocol: `doc/protocol.
   ignored in v1), OE responses to its own orders, and parameters from PCIe.
 - Per symbol parameters: `fv` (ticks), `edge` (ticks), `clip` (max qty per order), `max_pos`
   (|position| limit), `enable`. Global: `kill`, `user` id (default 100), max orders per ms.
-- Rule, evaluated on every `'Q'` and on every `fv`/parameter write (against the last `'Q'`):
+- The last `'Q'` per symbol is marked **unknown** on an MD sequence gap or an epoch change, and
+  nothing fires for that symbol until a fresh `'Q'` (sequenced or from the 1 ms snapshot).
+- Rule, evaluated on every `'Q'` and on every `fv`/parameter write (against the last known `'Q'`):
   - ask valid and `ask_px <= fv - edge` and `pos + q <= max_pos` → **IOC buy** `q = min(ask_qty, clip, max_pos - pos)` at `ask_px`;
   - bid valid and `bid_px >= fv + edge` and `pos - q >= -max_pos` → **IOC sell** `q = min(bid_qty, clip, max_pos + pos)` at `bid_px`;
   - at most **one outstanding order per symbol** (until its final `'C'`/`'J'` or a full fill), plus
