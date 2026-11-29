@@ -30,12 +30,12 @@ Deploy to oldgamer with `./deploy.sh` (`-n` first to see what it would do). It c
 Options:
 - `-d BDF`: pick the device when there are several.
 - `--clear`, `--enable K,...`: see Safety.
-- `--stats`: print the trader's BAR0 state and exit. Read-only: no FIFO access, no writes. Map: R3's `k7_trader/README.md`, tx-k7-shell d569355. It shows:
-  - STATUS, KILL, USER and RATE;
+- `--stats`: print the trader's BAR0 state and exit. Read-only: no FIFO access, no writes. Map: R3's `k7_trader/README.md`, tx-k7-shell 4645433. It shows:
+  - STATUS (bit 1 is the sticky "write lost"), WR_LOST, KILL, USER and RATE;
   - the counters at EC0..EEC;
-  - the per-symbol FV/EDGE/CLIP/MAX_POS/ENABLE (stride 0x20);
+  - per symbol: FV/EDGE/CLIP/MAX_POS/ENABLE (stride 0x20), POS (F80 + 4s, s32), and the realised EDGE_BUY / EDGE_SELL (F90 / FB0 + 8s, s64);
   - tick-to-trade count/min/max/mean in cycles and ns (6.4 ns per counted cycle);
-  - the non-zero 4-cycle histogram bins.
+  - the non-zero bins of the 32-bin, 4-cycle histogram (F00..F7C; bin 31 = 124 cycles and more).
 - `--batch N`: at most N records per `LOG_COUNT` read (default 256).
 - `--interval-us N`: poll interval while the FIFO is empty (default 1000).
 - `--quiet`.
