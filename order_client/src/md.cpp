@@ -197,6 +197,7 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
       }
       continue;
     }
+    if (h.count == 0) continue;  // sequenced but empty (not a snapshot): nothing to apply, seq unchanged
     last_ended_q = buf[tp::kHdrBytes + (h.count - 1) * 32] == tp::kMdTop;
     for (int i = 0; i < h.count; i++) {
       tp::Msg m;

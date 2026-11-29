@@ -140,5 +140,30 @@ stop_stub > /dev/null
 if "$OEC" log-dump lat.log 2>/dev/null | grep -q 'A accept.* lat [0-9]* ns'; then pass "aux latency on the first response"
 else fail "aux latency" "$("$OEC" log-dump lat.log 2>/dev/null | grep 'OE-in' | head -1)"; fi
 
+# 11. A sequenced MD datagram with count = 0 (not a snapshot): no out-of-bounds read, no seq change.
+#     Run with OEC_MD=build/oec-asan (inside hw-cxx:1) to have ASan check the read.
+start_stub
+MDBIN=${OEC_MD:-$OEC}
+timeout 10 "$MDBIN" --md-port "$((MP + 100))" --log md0.log md --check --duration 1.2 > md0.out 2>&1 &
+M1=$!
+sleep 0.3
+python3 - "$((MP + 100))" <<'PY'
+import socket, struct, sys, time
+port = int(sys.argv[1])
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def dg(seq, msgs, flags=0):
+    ts = time.time_ns() & ((1 << 48) - 1)
+    h = struct.pack('<HBBIBB', 0x444D, len(msgs), 2, seq, 1, flags) + ts.to_bytes(6, 'little')
+    s.sendto(h + b''.join(msgs), ('127.0.0.1', port))
+def q(sym):  # empty top of book
+    return struct.pack('<BBHHHIIIIQ', ord('Q'), 0, 0, sym, 0, 0, 0, 0, 0, 0)
+dg(1, [q(0)]); dg(2, []); dg(2, [q(1)]); dg(3, [])
+PY
+wait $M1; mrc=$?
+stop_stub > /dev/null
+if [ "$mrc" = 0 ] && grep -q '2 messages.* 0 gaps.* 0 backwards' md0.out && ! grep -q 'ERROR: AddressSanitizer\|runtime error' md0.out; then
+  pass "count=0 sequenced MD datagram ($( [ -n "$OEC_MD" ] && echo ASan || echo plain))"
+else fail "count=0 MD" "rc $mrc: $(grep -m2 -E 'md:|Sanitizer|runtime error' md0.out)"; fi
+
 echo "$fails failed"
 exit $fails

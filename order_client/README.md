@@ -24,7 +24,7 @@ This produces `build/oec` and `build/oec-stub`, both static, so they run on zlab
   - `--split-md`: a snapshot between an event's L3 and its `'Q'`.
 
   On SIGTERM the stub prints `resting N`.
-- `test/regress.sh [build dir]`: regression tests against the stub. Each case uses its own port pair; the exit code is the number of failures. Run it on node 0: `numactl --cpunodebind=0 --membind=0 test/regress.sh`.
+- `test/regress.sh [build dir]`: regression tests against the stub. Each case uses its own port pair; the exit code is the number of failures. Run it on node 0: `numactl --cpunodebind=0 --membind=0 test/regress.sh`. `make asan` builds `build/oec-asan` (ASan + UBSan, dynamic); inside `hw-cxx:1`, `OEC_MD=/w/build/oec-asan test/regress.sh /w/build` runs the md cases under the sanitizers.
 
 ## Usage
 
@@ -135,6 +135,6 @@ Event codes:
 
 ## Status
 
-- Tested against `oec-stub` on localhost: every command, flow at 500 msg/s with MD loss and CLEAR injected, replay, log-dump merging, and `test/regress.sh` (13 cases).
+- Tested against `oec-stub` on localhost: every command, flow at 500 msg/s with MD loss and CLEAR injected, replay, log-dump merging, and `test/regress.sh` (14 cases).
 - End to end against `exsim`: pending.
 - Not deployed to zlab yet.

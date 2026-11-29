@@ -19,10 +19,16 @@ build/oec: $(OBJ)
 build/oec-stub: test/stub.cpp include/trading_proto.h | build
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 
+# Sanitizer build (dynamic; run it inside hw-cxx:1): make asan
+build/oec-asan: $(SRC) src/oec.h include/trading_proto.h | build
+	$(CXX) -O1 -g -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ $(SRC)
+
+asan: build/oec-asan
+
 build:
 	mkdir -p build
 
 clean:
 	rm -rf build
 
-.PHONY: all clean
+.PHONY: all clean asan
