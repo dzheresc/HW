@@ -2,7 +2,7 @@
 
 The first live session runs oec on zlab against `ku5p_exchange` on the KU5P card, over KU5P QSFP lane 2 ↔ zlab ConnectX-3 port A (`ens6`).
 
-Sections 1-5 cover the client side and log capture; sections 6-8 add exchange control, the K7 trader and a first trading session. Loading or flashing the KU5P is a separate step with its own gates (architecture.md "Bench"). Nothing here changes the hardware.
+Sections 1-5 cover the client side and log capture; sections 6-8 add exchange control, the K7 trader and a first trading session. Loading or flashing the KU5P is a separate step with its own gates (architecture.md "Bench"). **Sections 1-5 change nothing on the FPGAs; sections 6-8 change FPGA state** (exchange and trader registers): see the ⚠ marks.
 
 **Session name:** pick it **once**, on the VM, and set the same value in every shell you use, including each zlab/oldgamer login:
 
@@ -217,6 +217,7 @@ The order is chosen so that the trader can't trade on half-written settings: kil
 
 - `set` on an enabled symbol disables it first and re-enables it last. It leaves the symbol disabled if any write was not applied or if clip/max_pos is 0.
 - Each step prints `set ... old -> new`. Any `FAIL` (exit 1): stop there, leave kill on, and check with `trctl show`.
+- **`kill off` may FAIL** until #31's kill-release fix lands in the loaded build: the release goes through the shell's write queue and can read back late or not at all. If `trctl kill off` reports FAIL, **don't retry it**. Leave the trader killed, note it in `notes.txt` and report it to the lead and R3; the session then runs without the trader (steps 1-2 of §8 only).
 
 ### 7.3 What to watch
 
@@ -244,7 +245,12 @@ Run the trader's drainer next to exlog. The two use separate per-card locks, so 
 
 Everything is in one session dir `$R` ("Session name" at the top), and every process has its own log. The prerequisites are merged: exctl/trctl (#39), trlog's trader map (#36) and simcheck (trading_sim, #38). The lead and R3 are told before step 1.
 
-Steps 3-4 expect the K7 build to carry the **HLS strategy core** (hls's `k7_trader/hls/strategy`, in progress). R3's shell (PR #31) currently carries a **stub core**, whose evaluations and orders follow the stub's rule instead. Check which core the loaded build has, the stub (R3's shell, PR #31) or the HLS strategy core, and treat the expectations below as those of the fair-value rule (architecture.md "k7_trader").
+**§8 as written requires the HLS strategy core** (hls's `k7_trader/hls/strategy`, in progress) in the loaded K7 build. That core enforces the rate limit, one outstanding order per symbol and the ack timeout. R3's shell (PR #31) currently carries a **stub core**, which has none of the three: with the parameters below it would keep firing and **overshoot max_pos**. Check which core the loaded build has before step 3.
+- **HLS strategy core loaded:** use the parameters as written.
+- **Only the stub is loaded:** in step 3 use `set 0 fv=12060 edge=2 clip=1 max_pos=5` and `rate 1`.
+  - **Expect** a possible overshoot of a few lots past 5, because orders are already in flight when the limit is reached.
+  - **Watch** `position sym 0 = ...` in trlog and run `trctl kill on` (step 5) as soon as the position reaches 5; don't wait for the limit to stop it.
+  - **Report** the overshoot in `notes.txt`. simcheck's |pos| ≤ max_pos check will flag it, and with the stub that is expected.
 
 1. **Exchange up:**
    - check with `exctl show` (bands 10000.., no halts, MD lanes 1+2 on, SNAP_MS 1) and `exlog --stats > stats-before.txt`;
@@ -254,20 +260,22 @@ Steps 3-4 expect the K7 build to carry the **HLS strategy core** (hls's `k7_trad
 3. **Trader on, with a mispriced fv:**
    - `trctl show` and `trlog --stats > tr-stats-before.txt`;
    - start `trlog -o tr.log --follow` (PID file);
-   - run 7.2 with `set 0 fv=12060 edge=2 clip=5 max_pos=50`. Every ask up to 12058 is now `fv − edge` or less: the trader should buy IOC at once.
+   - run 7.2 with `set 0 fv=12060 edge=2 clip=5 max_pos=50` (stub core: `clip=1 max_pos=5`, `rate 1`, see above). Every ask up to 12058 is now `fv − edge` or less: the trader should buy IOC at once.
 4. **Observe fills:**
    - `trlog` shows `fired` evaluations and positions rising by up to 5 per fill;
    - `md --top` shows the asks being taken and flow refilling them;
    - the flow status lines show `E` fills.
 
-   The position must stop at 50 (position-limit evaluations), and then no more orders go out for symbol 0.
+   With the HLS core the position must stop at 50 (position-limit evaluations), and then no more orders go out for symbol 0. With the stub, kill at 5 (above).
 5. **Kill:** `trctl kill on` (7.4). Check that `ORDERS` stays constant for a few seconds while flow keeps running.
 6. **Wind down:**
    - let flow finish (it cleans up its resting orders) and quit `md` (Ctrl-C, keep its summary);
    - `trlog --stats > tr-stats-after.txt` and `exlog --stats > stats-after.txt`;
    - stop both drainers by their PIDs (`sudo kill -INT $(cat $R/exlog.pid)`, the same for `trlog.pid`).
 
-   The trader's position of 50 stays as it is: that's the trader's state, not an open order.
+   The trader's position stays as it is: that's the trader's state, not an open order.
+   - **Leave the trader safe:** kill on (step 5) and every symbol disabled (`trctl enable 0 off`, and the same for any other symbol used). `trctl show` must then read KILL ON and all four symbols off; copy that output into `notes.txt`.
+   - **Hand the K7 back to R3:** tell R3 the session is over. Include the trader's final state (kill on, all symbols disabled, the final positions from `trlog --stats`), and that our trlog has stopped (its PID file is in `$R`).
 7. **Collect** both session dirs on the VM (section 5), then:
 
        cd ~/tsim
