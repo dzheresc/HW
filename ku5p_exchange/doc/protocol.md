@@ -279,7 +279,7 @@ and per-session OE seq all restart. Slot generations, timestamps and log sequenc
 restart.
 
 ### Datagram validation and overload
-- Accepted only if: IPv4 with IHL = 5, not fragmented, UDP to 9000 (OE), `magic` = OE,
+- Accepted only if: IPv4 with IHL = 5, IP total length = 20 + UDP length, not fragmented, UDP to 9000 (OE), `magic` = OE,
   `version` = 2, `count` ≤ 40 and UDP payload = `16 + 32 × count` bytes (UDP length field
   = `8 + 16 + 32 × count`; the frame may be longer because of Ethernet padding to 60 bytes, which is
   ignored). The same rule applies to every received datagram (exchange, trader, `oec`). Otherwise the datagram is dropped
