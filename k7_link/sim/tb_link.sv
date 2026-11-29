@@ -1,6 +1,8 @@
 // link_port against a tester MAC over XGMII. The reference model rebuilds each expected reply
 // from scratch (full ICMP checksum), in order; any unexpected transmit is an error.
 // Runs: directed accept/refuse cases, bad FCS, then line-rate bursts of random pings.
+// With +define+HB the DUT also sends an ARP heartbeat every HB_P cycles; each must arrive
+// intact and whole between replies (counted apart from the replies).
 `timescale 1ns/1ps
 module tb_link;
     localparam [47:0] DMAC = 48'h02_4B_37_00_01_01, HMAC = 48'hB8_CE_F6_11_22_33;
@@ -15,7 +17,12 @@ module tb_link;
     wire [63:0] h2d_dx = corrupt ? h2d_d ^ 64'h0000_0100_0000_0000 : h2d_d;
     wire [255:0] st;  wire st_tgl, act;
 
-    link_port #(.LOCAL_MAC(DMAC), .LOCAL_IP(DIP), .SNAP_BITS(6)) dut (
+`ifdef HB
+    localparam integer HB_P = 3000;
+`else
+    localparam integer HB_P = 0;
+`endif
+    link_port #(.LOCAL_MAC(DMAC), .LOCAL_IP(DIP), .SNAP_BITS(6), .HB_PERIOD(HB_P), .HB_TPA(HIP)) dut (
         .tx_clk(clk), .tx_rst(rst), .rx_clk(tclk), .rx_rst(rst),
         .xgmii_txd(d2h_d), .xgmii_txc(d2h_c), .xgmii_rxd(h2d_dx), .xgmii_rxc(h2d_c),
         .st(st), .st_tgl(st_tgl), .act(act));
@@ -33,7 +40,8 @@ module tb_link;
 
     typedef byte unsigned frame_t[$];
     frame_t exp_q[$], sent, got;
-    integer errors = 0, replies = 0;
+    integer errors = 0, replies = 0, hbs = 0;
+    frame_t hb_exp;
 
     function automatic bit [15:0] csum(frame_t f, int from, int to);   // bytes [from, to)
         bit [31:0] s = 0;
@@ -107,7 +115,11 @@ module tb_link;
 
     always @(posedge tclk) if (rv) begin
         for (int j = 0; j < 8; j++) if (rk[j]) got.push_back(rd[8*j +: 8]);
-        if (rl) begin
+        if (rl && HB_P != 0 && got == hb_exp) begin
+            hbs = hbs + 1;
+            if (ru) begin errors++; $display("ERROR: bad FCS on heartbeat"); end
+            got.delete();
+        end else if (rl) begin
             replies = replies + 1;
             if (ru) begin errors++; $display("ERROR: bad FCS on reply"); end
             if (exp_q.size() == 0) begin errors++; $display("%t ERROR: unexpected frame, %0d bytes", $time, got.size()); end
@@ -127,6 +139,10 @@ module tb_link;
     realtime t0;
     frame_t f;  reg [15:0] cc;
     initial begin
+        put(hb_exp, 48'hFFFFFFFFFFFF, 6); put(hb_exp, DMAC, 6); put(hb_exp, 16'h0806, 2);
+        put(hb_exp, 64'h0001_0800_0604_0001, 8); put(hb_exp, DMAC, 6); put(hb_exp, DIP, 4);
+        put(hb_exp, 0, 6); put(hb_exp, HIP, 4);
+        hb_exp = pad(hb_exp);
         #200 rst = 0;
         settle(300);
         if (replies != 0) begin errors++; $display("ERROR: transmit before any request"); end
@@ -189,7 +205,11 @@ module tb_link;
         settle(200);
         $display("counters: rx_good %0d bad_fcs %0d bad_frame %0d ovf %0d arp %0d ping %0d udp %0d tx %0d; replies seen %0d",
             st[31:0], st[63:32], st[95:64], st[127:96], st[159:128], st[191:160], st[223:192], st[255:224], replies);
-        if (st[255:224] != replies || st[159:128] + st[191:160] + st[223:192] != replies) begin errors++; $display("ERROR: counters"); end
+        $display("heartbeats %0d", hbs);
+        if (HB_P != 0 && hbs < 20) begin errors++; $display("ERROR: too few heartbeats"); end
+        if (HB_P == 0 && hbs != 0) begin errors++; $display("ERROR: heartbeat with HB off"); end
+        if (st[255:224] - replies - hbs > (HB_P != 0) ||   // a heartbeat may still be on the wire
+            st[159:128] + st[191:160] + st[223:192] != replies) begin errors++; $display("ERROR: counters"); end
         if (errors == 0) $display("PASS"); else $display("FAIL, %0d errors", errors);
         $finish;
     end

@@ -6,7 +6,11 @@
 module link_port #(
     parameter [47:0] LOCAL_MAC = 48'd0,
     parameter [31:0] LOCAL_IP  = 32'd0,
-    parameter integer SNAP_BITS = 16      // counter snapshot period: 2^SNAP_BITS tx_clk cycles
+    parameter integer SNAP_BITS = 16,     // counter snapshot period: 2^SNAP_BITS tx_clk cycles
+    // Heartbeat: every HB_PERIOD tx_clk cycles, broadcast an ARP request "who has HB_TPA, tell
+    // LOCAL_IP" (0 = off; the port then only replies). Sent between reply frames, never inside one.
+    parameter integer HB_PERIOD = 0,
+    parameter [31:0]  HB_TPA    = 32'd0
 ) (
     input  wire        tx_clk, tx_rst, rx_clk, rx_rst,
     output wire [63:0] xgmii_txd,
@@ -20,6 +24,7 @@ module link_port #(
 );
     wire [63:0] rxd, txd;  wire [7:0] rxk, txk;
     wire rxv, rxr, rxl, rxu, txv, txr, txl, txu;
+    wire [63:0] etd;  wire [7:0] etk;  wire etv, etr, etl, etu;   // echo_core output
     wire e_good, e_fcs, e_bad, e_ovf, e_tx, e_arp, e_icmp, e_udp;
 
     eth_mac_10g_fifo #(
@@ -45,9 +50,62 @@ module link_port #(
     echo_core #(.LOCAL_MAC(LOCAL_MAC), .LOCAL_IP(LOCAL_IP)) u_echo (
         .clk(tx_clk), .rst(tx_rst),
         .s_tdata(rxd), .s_tkeep(rxk), .s_tvalid(rxv), .s_tready(rxr), .s_tlast(rxl), .s_tuser(rxu),
-        .m_tdata(txd), .m_tkeep(txk), .m_tvalid(txv), .m_tready(txr), .m_tlast(txl), .m_tuser(txu),
+        .m_tdata(etd), .m_tkeep(etk), .m_tvalid(etv), .m_tready(etr), .m_tlast(etl), .m_tuser(etu),
         .ev_arp(e_arp), .ev_icmp(e_icmp), .ev_udp(e_udp)
     );
+
+    // ---- heartbeat ARP request, 42 bytes in 6 words (the MAC pads it to 60) ----
+    // wire byte n of the frame
+    function [7:0] hb_byte(input integer n);
+        begin
+            if (n < 6)       hb_byte = 8'hFF;
+            else if (n < 12) hb_byte = LOCAL_MAC[8*(11-n) +: 8];
+            else if (n < 14) hb_byte = (n == 12) ? 8'h08 : 8'h06;
+            else if (n < 22) hb_byte = {8'h00, 8'h01, 8'h08, 8'h00, 8'h06, 8'h04, 8'h00, 8'h01} >> (8*(21-n));
+            else if (n < 28) hb_byte = LOCAL_MAC[8*(27-n) +: 8];
+            else if (n < 32) hb_byte = LOCAL_IP[8*(31-n) +: 8];
+            else if (n < 38) hb_byte = 8'h00;
+            else if (n < 42) hb_byte = HB_TPA[8*(41-n) +: 8];
+            else             hb_byte = 8'h00;
+        end
+    endfunction
+    function [63:0] hb_word(input integer w);
+        integer j;
+        begin
+            for (j = 0; j < 8; j = j + 1) hb_word[8*j +: 8] = hb_byte(8*w + j);
+        end
+    endfunction
+
+    reg        hb_pend = 1'b0, hb_act = 1'b0, e_mid = 1'b0;
+    reg [2:0]  hb_w = 3'd0;
+    reg [31:0] hb_cnt = 32'd0;
+    wire hb_start = hb_pend & ~hb_act & ~e_mid;
+    wire sel_hb   = (HB_PERIOD != 0) & (hb_act | hb_start);
+    reg [63:0] hb_d;
+    always @* case (hb_w)
+        3'd0: hb_d = hb_word(0);  3'd1: hb_d = hb_word(1);  3'd2: hb_d = hb_word(2);
+        3'd3: hb_d = hb_word(3);  3'd4: hb_d = hb_word(4);  default: hb_d = hb_word(5);
+    endcase
+    assign txd = sel_hb ? hb_d : etd;
+    assign txk = sel_hb ? ((hb_w == 3'd5) ? 8'h03 : 8'hFF) : etk;
+    assign txv = sel_hb ? 1'b1 : etv;
+    assign txl = sel_hb ? (hb_w == 3'd5) : etl;
+    assign txu = sel_hb ? 1'b0 : etu;
+    assign etr = ~sel_hb & txr;
+    always @(posedge tx_clk) begin
+        if (tx_rst || HB_PERIOD == 0) begin
+            hb_pend <= 1'b0;  hb_act <= 1'b0;  hb_w <= 3'd0;  hb_cnt <= 32'd0;  e_mid <= 1'b0;
+        end else begin
+            if (hb_cnt == HB_PERIOD - 1) begin hb_cnt <= 32'd0; hb_pend <= 1'b1; end
+            else hb_cnt <= hb_cnt + 1'b1;
+            if (~sel_hb & etv & txr) e_mid <= ~etl;
+            if (hb_start) begin hb_act <= 1'b1; hb_pend <= 1'b0; end
+            if (sel_hb & txr) begin
+                hb_w <= (hb_w == 3'd5) ? 3'd0 : hb_w + 1'b1;
+                if (hb_w == 3'd5) hb_act <= 1'b0;
+            end
+        end
+    end
 
     reg [255:0] c = 256'd0;
     reg [SNAP_BITS-1:0] snap_cnt = 0;

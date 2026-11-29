@@ -2,7 +2,7 @@
 //
 // Register map (32-bit words, byte offsets):
 //   0x000 ID       RO  0x4B375043 ("K7PC")
-//   0x004 VERSION  RO  0x00050000 (k7_link)
+//   0x004 VERSION  RO  0x00050001 (k7_link, port A heartbeat)
 //   0x008 STATUS   RO  [0] busy  [1] CS asserted
 //   0x00C CTRL     RW  [7:0] SCK half period in clk cycles (min 4, reset 8 = 15.6 MHz at 250 MHz)
 //   0x010 XFER     WO  [10:0] byte count (1..1024), [31] keep CS asserted after
@@ -78,7 +78,7 @@ module spi_regs (
       case (addr[11:10])
         2'b00: case (addr[9:2])
           8'h00: rdata <= 32'h4B375043;
-          8'h01: rdata <= 32'h00050000;   // k7_link
+          8'h01: rdata <= 32'h00050001;   // k7_link
           8'h02: rdata <= {30'd0, ~spi_cs_n, busy_o};
           8'h03: rdata <= {24'd0, half};
           8'h05: rdata <= scratch;

@@ -14,7 +14,7 @@
 namespace {
 
 constexpr uint32_t kMagic = 0x4B375043;    // "K7PC"
-constexpr uint32_t kVersion = 0x00050000;  // k7_link
+constexpr uint32_t kVersion = 0x00050000;  // k7_link (any 0x0005xxxx minor)
 constexpr uint32_t kEthStat = 0x020;
 constexpr uint32_t kEthRates = 0x024;
 
@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   const auto* bar = static_cast<const volatile uint32_t*>(map);
-  if (bar[0] != kMagic || bar[1] != kVersion) {
+  if (bar[0] != kMagic || (bar[1] >> 16) != (kVersion >> 16)) {
     std::fprintf(stderr, "not k7_link: ID %08x VERSION %08x\n", bar[0], bar[1]);
     return 1;
   }
