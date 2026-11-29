@@ -1,6 +1,13 @@
 # match_engine (HLS): design note
 
-Status: design note for review. No code yet.
+Status (2026-11-29): v0 implemented. It is functional and not yet tuned for throughput.
+- C-sim: 300k randomized messages bit-exact against `tb/ref_lite.h`.
+- Co-sim: 3k messages, PASS.
+- csynth meets 6.4 ns (est.).
+- verif's golden model is not wired in yet (`tb/model_adapter.h`).
+
+The design note below predates spec rev 2. Where they differ, the "v0 as built" section and
+protocol.md are authoritative.
 
 This is the ku5p_exchange matching engine. It is a Vitis HLS 2024.2 C++ core, free-running
 (`ap_ctrl_none`), and targets xcku5p-ffvb676-1-e (the part ku5p_10g builds for) at
@@ -142,3 +149,81 @@ and URAM read paths. I'll register between stages, and the HLS schedule absorbs 
 - Until verif's model lands, the model call is a stub, and the TB checks only invariants (one
   `A`/`J` per `O`, fill qty conservation, book never crossed).
 - Co-sim: the same TB with a shorter stream (~10k messages). C-sim: millions.
+
+## v0 as built (spec rev 2)
+
+Files:
+- `me_types.h`: stream word formats, CTRL types, log event codes.
+- `match_engine.cpp`: the core.
+- `tb/tb_match_engine.cpp`: random stimulus and comparison.
+- `tb/ref_lite.h`: a small reference written straight from protocol.md, used until verif's model lands.
+- `tb/model_adapter.h`: hook for verif's model.
+- `hls_config.cfg`, `hls_config_cosim.cfg`, `run.sh`.
+
+Changes from the note above, following spec rev 2:
+- The validation order is T,S,D,Q,H,P,F; H comes before P.
+- Qty is limited to 1..2^20-1, so `leaves` is 20 bits and the level total is 34 bits.
+- Each order stores a 4-bit session index instead of the full peer address, so the order table
+  is 106 b and fits 2 URAM columns (8 URAM).
+- `'C'` `'I'` is sent only when leaves > 0.
+- A generation counter is set to 1 at first use and wraps 2^18-1 → 1. CLEAR resets only the
+  high-water mark, so it needs no gen sweep.
+
+Stream words (`me_types.h`):
+- `in`: `[255:0]` msg, `[257:256]` src (0 OE, 1 CTRL), `[261:258]` session, `[265:262]` lane.
+- `oe_out`: msg, `[259:256]` session, `[260]` last, `[261]` epoch.
+- `md_out`: msg, `[256]` last, `[257]` snapshot, `[258]` epoch.
+- `log_out`: the 64-byte record, with `log_seq`/`dgram_id` 0.
+- `now_ns`: ap_none, sampled once per input message. All outputs of that message carry it.
+
+An **epoch** beat (msg = 0, last = 1) closes CLEAR on both oe_out and md_out. The back end bumps
+the epoch and restarts MD seq, sessions and OE seqs at that point.
+
+CTRL messages (byte 0; the register block writes them into the input stream):
+
+| type | fields | effect |
+|---|---|---|
+| `'K'` | - | CLEAR: `C 'K'` + MD `X` per resting order (sym asc, bids then asks, best first, oldest first), one `Q` per symbol that had orders, epoch beats, log 0x20/1 |
+| `'B'` | sym @4 (u16), base @12 (u32) | band base. Applied only if both books are empty (log 0x20/2), otherwise ignored (log 0x30/1) |
+| `'H'` | sym @4, byte 1 = 1 halt / 0 resume | log 0x20/3 |
+| `'S'` | - | snapshot: one `Q` per symbol on md_out with the snapshot bit set (for the 1 ms heartbeat) |
+| other | | log 0x30/2 |
+
+Engine log records (kind/code; the RTL logger makes every message copy):
+
+| kind | code | meaning | peer_ip | peer_port | aux |
+|---|---|---|---|---|---|
+| 0x20 | 1 | CLEAR done | 1 (next match id) | 0 | orders canceled |
+| 0x20 | 2 | band base set | base | symbol | 0 |
+| 0x20 | 3 | halt changed | 1 halted / 0 resumed | symbol | 0 |
+| 0x20 | 4 | book full (first `'F'` since a slot was last free) | 0 | symbol | 16384 |
+| 0x30 | 1 | band change ignored (orders resting, or symbol ≥ NSYM) | base | symbol | 0 |
+| 0x30 | 2 | unknown CTRL type, or halt for symbol ≥ NSYM | type | symbol | 0 |
+
+Every record has component 1, port = the input's lane, and the input message in bytes 32..63.
+
+### Results (2026-11-29, agentic VM node 1)
+
+| step | result | time |
+|---|---|---|
+| C-sim, ME_N=300000, seed 1 | PASS, bit-exact vs ref_lite | 48 s |
+| C-synth, xcku5p-ffvb676-1-e, 6.4 ns | slack +0.13 ns (est.) | 81 s |
+| Co-sim, ME_N=3000 (ap_ctrl_hs variant) | PASS. Latency min/avg/max 6/21/117 cycles, total 66775 cycles | 154 s |
+
+The C-sim run covered:
+- 200k `A`, 228k `E`, 10k `C 'I'`, 24k `C 'U'`, 48k `C 'K'`;
+- every reject reason, including 40 `'F'` with the book at 16384 resting;
+- 7 CLEARs, band changes (applied and ignored), halts, snapshots.
+
+A mutation check (level qty not written back on a partial fill) fails at input 35.
+
+csynth estimate:
+- 16 URAM (25 %), 42 BRAM36 (4 %), 14.8k LUT (6 %), 19.7k FF (4 %), 0 DSP.
+- The match loop runs at II = 8 per fill; the note estimated 4. Fill tuning comes next.
+
+Co-sim needs `ap_ctrl_hs`: Vitis rejects co-sim of an `ap_ctrl_none` design that has a scalar
+port. `hls_config_cosim.cfg` sets `-DME_CTRL_HS` and builds into `work_cosim/`. The IP itself
+(`hls_config.cfg`) is `ap_ctrl_none`.
+
+Run: `./run.sh csim|csynth|cosim|package|all`, with `ME_N` and `ME_SEED` for the TB and
+`NODE=0|1` for pinning.
