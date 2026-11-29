@@ -115,8 +115,15 @@ static void trader_stats(fpgalog::Bar& b) {
   std::printf("\n");
 }
 
+// RW/WO registers of the trader's BAR0 map (writes to them are logged as 0x20/0x0100).
+static bool trader_writable(uint32_t off) {
+  if (off == 0xE0C || (off >= 0xE10 && off <= 0xE24) || off == 0xE38 || off == 0xE3C) return true;
+  if (off >= 0xE40 && off < 0xEC0) return (off & 0x1F) <= 0x10;  // FV, EDGE, CLIP, MAX_POS, ENABLE [s]
+  return false;
+}
+
 int main(int argc, char** argv) {
   const fpgalog::Target t{"trlog", "k7_trader", 0x10EE, 0x7022, 0x4B375043 /* "K7PC" */, kTraderVerMajor, kTraderMagic,
-                          tp::kCompTrader, trader_stats, trader_describe};
+                          tp::kCompTrader, trader_stats, trader_describe, trader_writable};
   return fpgalog::run(t, argc, argv);
 }

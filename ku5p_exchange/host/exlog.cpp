@@ -84,8 +84,16 @@ static std::string exchange_describe(const tp::LogRecord& r) {
   return b;
 }
 
+// RW/WO registers of the exchange's BAR0 map (writes to them are logged as 0x20/0x0100).
+static bool exchange_writable(uint32_t off) {
+  if (off == 0xE0C || off == 0xE10 || off == 0xE14) return true;            // LOG_CTRL, CLEAR, SNAP_MS
+  if (off >= 0xE40 && off < 0xE80) return (off & 0xF) == 0 || (off & 0xF) == 4;  // BAND_BASE[s], HALT[s]
+  if (off >= 0xE80 && off < 0xEC0) return true;                             // MD_DST_*[l]
+  return false;
+}
+
 int main(int argc, char** argv) {
   const fpgalog::Target t{"exlog", "ku5p_exchange", 0x10EE, 0x9021, 0x4B555043 /* "KUPC" */, kExchangeVerMajor, kExchangeMagic,
-                          tp::kCompExchange, exchange_stats, exchange_describe};
+                          tp::kCompExchange, exchange_stats, exchange_describe, exchange_writable};
   return fpgalog::run(t, argc, argv);
 }

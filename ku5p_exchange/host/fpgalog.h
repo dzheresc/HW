@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -62,6 +63,8 @@ struct Target {
   // Design-specific text for event records (kinds 0x10..0x40, incl. register names in 0x20/0x0100);
   // return "" to use the generic decoding.
   std::string (*describe)(const tp::LogRecord&) = nullptr;
+  // RW/WO registers in 0xE00..0xFFC (the BAR0 map); used by the fake BAR to log register writes.
+  bool (*writable)(uint32_t off) = nullptr;
 };
 
 inline const Target* g_target = nullptr;  // set by run(); used by fmt_record()
@@ -204,9 +207,10 @@ class FakeBar : public Bar {
     } else {
       p_[off / 4] = v;
     }
-    // Every PCIe write is logged: kind 0x20 code 0x0100, peer_ip = offset, aux = value. It takes the
-    // next log_seq; later records from the file are renumbered after it.
-    if (!enabled(tp::kLogState)) return;  // kind 0x20 disabled (after this very write): not logged
+    // A write to a RW/WO register in 0xE00..0xFFC is always logged, whatever LOG_CTRL says (after it
+    // takes effect): kind 0x20 code 0x0100, peer_ip = offset, aux = value. It takes the next log_seq;
+    // later records from the file are renumbered after it. Other offsets are not logged.
+    if (off < 0xE00 || off > 0xFFC || !writable_ || !writable_(off)) return;
     tp::LogRecord r{};
     r.component = component_;
     r.kind = tp::kLogState;
@@ -217,7 +221,8 @@ class FakeBar : public Bar {
     seq_shift_++;
     fifo_.push_back(r);
   }
-  uint8_t component_ = 0;  // for the register-write records (set by the front end)
+  uint8_t component_ = 0;              // for the register-write records (set by run())
+  bool (*writable_)(uint32_t) = nullptr;  // the design's RW/WO registers (set by run())
   std::vector<std::pair<uint32_t, uint32_t>> writes;
   std::string where() const override { return "fake " + file_; }
 
@@ -529,6 +534,7 @@ inline int run(const Target& t, int argc, char** argv) {
       {
         auto* fb = new FakeBar(o.fake_bar, o.fake_fifo, o.visible, o.drop_every, o.preload);
         fb->component_ = t.component;
+        fb->writable_ = t.writable;
         bar.reset(fb);
       }
     } else {
@@ -551,6 +557,15 @@ inline int run(const Target& t, int argc, char** argv) {
       }
       bar.reset(new SysfsBar(bdf));
     }
+
+    // One drainer per card: LOG_DATA pops and a LOG_COUNT read restarts the head record, so two
+    // readers would corrupt each other's records. Advisory lock per device (per fake BAR file).
+    std::string lock_path = o.fake_bar.empty() ? "/run/lock/fpgalog-" + bar->where() + ".lock" : o.fake_bar + ".lock";
+    int lock_fd = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lock_fd < 0) die("cannot open lock " + lock_path + ": " + strerror(errno));
+    if (flock(lock_fd, LOCK_EX | LOCK_NB) < 0)
+      die("another drainer (exlog/trlog) holds " + lock_path + " for this card; only one may read the log FIFO");
+    // (the lock is released when the process exits)
 
     // Identify the design before touching the FIFO (a LOG_DATA read pops a record).
     uint32_t id = bar->rd(R_ID), ver = bar->rd(R_VER);
@@ -634,6 +649,7 @@ inline int run(const Target& t, int argc, char** argv) {
         std::memcpy(&r, w, sizeof r);
         n++;
         if (r.component != t.component) other_comp++;
+        // log_seq is u32; a wrap (2^32 records) would look like one huge gap. Not reachable in v1.
         if (have_seq && r.log_seq != last_seq + 1) {
           uint32_t miss = r.log_seq > last_seq ? r.log_seq - last_seq - 1 : 0;
           // A LOG_CLEAR discards the FIFO; its own register-write record comes right after the gap.

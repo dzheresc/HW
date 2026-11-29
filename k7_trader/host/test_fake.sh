@@ -157,12 +157,34 @@ if [ $rc = 0 ] && grep -q 'gap 10 -> 20 explained by LOG_CLEAR (9 records cleare
   pass "gap ending at a LOG_CLEAR record: explained (rc 0); other gap: loss (rc 1)"
 else fail "LOG_CLEAR gap" "rc $rc/$rc2: $(tail -1 <<< "$out") | $(tail -1 <<< "$out2")"; fi
 
-# 8. --enable: only the enabled kinds are logged (0x01 OE in = bit 0, 0x05 hdr = bit 4).
+# 7c. --enable without 0x20 together with --clear: the LOG_CLEAR write is still logged (register
+#     writes are logged whatever LOG_CTRL says), so the FPGA's gap stays explainable.
+mkbar bar6 $ID $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 30 "$TOOL" --fake-bar bar6 --fake-fifo recs --fake-preload 500 --enable 0x01 --clear --decode 2>&1 > dec7c); rc=$?
+first=$(head -1 dec7c)
+if [ $rc = 0 ] && grep -q 'reg write 0xE0C LOG_CTRL = 0x80000001 (LOG_CLEAR)' <<< "$first" && [ "$(awk '{print $6}' dec7c | sort -u | tr '\n' ' ')" = "OE-in STATE " ]; then
+  pass "--enable 0x01 --clear: clear record logged although 0x20 is disabled, then only OE-in"
+else fail "--enable 0x01 --clear" "rc $rc, first: $first; $(tail -1 <<< "$out")"; fi
+
+# 7d. One drainer per card: a second exlog/trlog on the same device is refused while the first runs.
+mkbar bar7 $ID $(printf '0x%04x0003' $MAJOR)
+timeout 10 "$TOOL" --fake-bar bar7 --fake-fifo recs --fake-visible 1 --follow --duration 2 -o /dev/null > /dev/null 2>&1 &
+D1=$!
+sleep 0.3
+out=$(timeout 10 "$TOOL" --fake-bar bar7 --fake-fifo recs -o /dev/null 2>&1); rc=$?
+wait $D1
+out2=$(timeout 10 "$TOOL" --fake-bar bar7 --fake-fifo recs -o /dev/null 2>&1); rc2=$?
+if [ $rc = 2 ] && grep -q 'another drainer' <<< "$out" && [ $rc2 = 0 ]; then pass "second drainer refused while the first runs; free again afterwards"
+else fail "drainer lock" "rc $rc/$rc2: $out"; fi
+
+# 8. --enable: only the enabled kinds are logged (0x01 OE in = bit 0, 0x05 hdr = bit 4), plus the
+#    LOG_CTRL write itself (register writes are always logged), first.
 mkbar bar3 $ID $(printf '0x%04x0003' $MAJOR)
 out=$(timeout 30 "$TOOL" --fake-bar bar3 --fake-fifo recs --enable 0x01,0x05 --decode 2>&1 > dec8); rc=$?
 kinds=$(awk '{print $6}' dec8 | sort -u | tr '\n' ' ')
-if [ "$(reg bar3 0xE0C)" = 0x11 ] && [ "$kinds" = "HDR OE-in " ] && [ "$(wc -l < dec8)" = $((N / 2)) ] && [ $rc = 0 ] && ! grep -q 'WARNING log_seq gap' <<< "$out"; then
-  pass "--enable 0x01,0x05: LOG_CTRL 0x11, only OE-in and HDR records ($((N / 2))), no false gaps"
+if [ "$(reg bar3 0xE0C)" = 0x11 ] && [ "$kinds" = "HDR OE-in STATE " ] && [ "$(wc -l < dec8)" = $((N / 2 + 1)) ] && [ $rc = 0 ] \
+   && head -1 dec8 | grep -q 'reg write 0xE0C LOG_CTRL = 0x11$' && ! grep -q 'WARNING log_seq gap' <<< "$out"; then
+  pass "--enable 0x01,0x05: LOG_CTRL 0x11 logged, then only OE-in and HDR records ($((N / 2))), no false gaps"
 else fail "--enable" "rc $rc, LOG_CTRL $(reg bar3 0xE0C), kinds '$kinds', $(wc -l < dec8) lines: $(tail -1 <<< "$out")"; fi
 "$TOOL" --fake-bar bar3 --enable 0x07 > /dev/null 2>&1; [ $? = 2 ] && pass "--enable rejects a non-kind" || fail "--enable 0x07" "accepted"
 
