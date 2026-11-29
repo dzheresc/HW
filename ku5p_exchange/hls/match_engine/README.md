@@ -254,7 +254,11 @@ The C-sim run covered:
 - all 16 sessions on random fixed lanes, CTRL from random lanes, and cancels from another session
   of the same user (`C 'U'` goes to the sender).
 
-A mutation check (level qty not written back on a partial fill) fails at input 35.
+Mutation checks: each one is a deliberately broken engine, and the TB must fail.
+- Level qty not written back on a partial fill: fails at input 35.
+- CLEAR emits each symbol's `Q` right after that symbol's cancels, instead of after every
+  symbol's cancels: fails at input 25000, the first CLEAR (seed 1, against ref_lite and the
+  model, origin/main e9dfee0+).
 
 csynth estimate:
 - 16 URAM (25 %), 42 BRAM36 (4 %), 14.8k LUT (6 %), 20.1k FF (4 %), 0 DSP.
