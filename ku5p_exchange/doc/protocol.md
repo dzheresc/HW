@@ -282,7 +282,8 @@ cumulative executed qty reaches its qty. `'X'` is for cancels; in v1 there is no
 ### `CLEAR` (PCIe)
 In order: every resting order is canceled (symbol ascending, bids then asks, best price first,
 oldest first): OE `'C'` reason `'K'` to its session and MD `'X'`, numbered in the **old** epoch;
-then one `'Q'` per symbol that had orders (old epoch). Then: epoch +1, MD seq, match id, the free
+then, after **all** the cancels of **every** symbol, one `'Q'` per symbol that had orders, in symbol
+order (old epoch), so the MD of a CLEAR is `X X … X Q Q …`, never interleaved per symbol. Then: epoch +1, MD seq, match id, the free
 list and high-water mark, the session table (it lives in the RTL front end, which `CLEAR` resets too)
 and per-session OE seq all restart. Slot generations, timestamps and log sequence numbers do **not**
 restart.

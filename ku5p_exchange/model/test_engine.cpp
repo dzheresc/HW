@@ -553,6 +553,14 @@ static void test_ctrl() {
   CHECK_EQ(h.me.band_base(2), 3000u);
   CHECK_EQ(rec().kind, tp::kLogState); CHECK_EQ(rec().code, kEvBand); CHECK_EQ(rec().peer_ip, 3000u);
   CHECK_EQ(rec().peer_port, 2);
+  // the method wrappers take the same path: symbol >= NSYM never indexes a book
+  CHECK(!h.me.set_band(tp::kNumSymbols, 3000, h.now, h.out));
+  CHECK_EQ(h.out.log.size(), 1u); CHECK_EQ(h.out.log[0].kind, tp::kLogError); CHECK_EQ(h.out.log[0].code, kEvBandIgnored);
+  CHECK_EQ(h.out.log[0].peer_port, tp::kNumSymbols);
+  h.me.set_halt(0xFFFF, true, h.now, h.out);
+  CHECK_EQ(h.out.log.size(), 1u); CHECK_EQ(h.out.log[0].kind, tp::kLogError); CHECK_EQ(h.out.log[0].code, kEvBadCtrl);
+  CHECK_EQ(h.out.log[0].peer_port, 0xFFFF);
+  for (uint16_t s = 0; s < tp::kNumSymbols; s++) CHECK(!h.me.halted(s) || s == 1);
   ctrl(kCtrlBand, 7, 0, 3000);                             // symbol >= NSYM: ignored
   CHECK_EQ(rec().kind, tp::kLogError); CHECK_EQ(rec().code, kEvBandIgnored); CHECK_EQ(rec().peer_port, 7);
   h.O(tp::kSell, 2, 3100, 4);
