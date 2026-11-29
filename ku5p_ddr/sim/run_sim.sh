@@ -13,6 +13,12 @@ rm -rf xsim.dir
 $V/bin/xvlog -sv tb_ddr.sv ../rtl/ddr_ctrl.v ../rtl/ddr_dma.v ../rtl/ddr_bridge.v ../rtl/ddr_memtest.v \
   $V/data/verilog/src/glbl.v > xvlog.out 2>&1 || { cat xvlog.out; exit 1; }
 $V/bin/xelab -debug off -L xpm tb_ddr glbl -s tb_ddr > xelab.out 2>&1 || { cat xelab.out; exit 1; }
-$V/bin/xsim tb_ddr -R > xsim.out 2>&1 || true
-grep -v "^#\|^INFO\|^Vivado\|^\*\*\*\|^Copyright\|^$\|Time resolution\|^source\|^ *$\|^  \*\*" xsim.out
-if grep -q "TEST PASSED" xsim.out; then echo PASS; else echo FAIL; exit 1; fi
+rc=0; $V/bin/xsim tb_ddr -R > xsim.out 2>&1 || rc=$?
+grep -v "^#\|^INFO\|^Vivado\|^\*\*\*\|^Copyright\|^$\|Time resolution\|^source\|^ *$\|^  \*\*" xsim.out || true
+# PASS needs: xsim exit 0, the TB's own TEST PASSED line, and no failure or simulator error line
+if [ $rc -eq 0 ] && grep -q "TEST PASSED" xsim.out && ! grep -q "TEST FAILED" xsim.out \
+   && ! grep -Eq "^(ERROR|FATAL|Fatal|Error)" xsim.out; then
+  echo PASS
+else
+  echo "FAIL (xsim exit $rc)"; exit 1
+fi
