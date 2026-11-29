@@ -52,6 +52,18 @@ out=$(x md 0 ip=10.40.0.2 mac=02:AA:BB:CC:DD:EE port=9200 on 2>&1); rc=$?
 x snap-ms 2000 > /dev/null 2>&1; r1=$?; x snap-ms 5 > /dev/null 2>&1; r2=$?
 [ $r1 = 2 ] && [ $r2 = 0 ] && [ "$(reg 0xE14)" = 5 ] && pass "snap-ms: 2000 refused, 5 applied" || fail "snap-ms" "$r1 $r2 $(reg 0xE14)"
 x log-ctrl 0x01,0x05 > /dev/null 2>&1; [ "$(reg 0xE0C)" = 17 ] && pass "log-ctrl 0x01,0x05 -> 0x11" || fail "log-ctrl" "$(reg 0xE0C)"
+# The lane-disable write fails: abort before writing any field (MD could go to a half-written dest).
+setreg 0xFFC 1
+out=$(x md 2 ip=10.30.0.77 2>&1); rc=$?
+[ $rc = 1 ] && grep -q 'ABORT: lane 2 could not be disabled; no field written' <<< "$out" && [ "$(reg 0xEA0)" = $((0x0A1E0002)) ] && [ $(( $(reg 0xEA8) >> 31 )) = 1 ] \
+  && pass "lane disable fails: md aborts, no field written, rc 1" || fail "lane abort" "rc $rc: $out"
+# One writer per card: a second exctl is refused while clear --yes waits; show still runs.
+timeout 10 "$T" --fake-bar bar --fake-apply-delay-us 3000000 clear --yes > /dev/null 2>&1 &
+W1=$!; sleep 0.2
+out=$(x halt 0 on 2>&1); r1=$?; x show > /dev/null 2>&1; r2=$?
+wait $W1
+[ $r1 = 2 ] && grep -q 'another exctl/trctl is writing to this card' <<< "$out" && [ $r2 = 0 ] && [ "$(reg 0xE44)" = 0 ] \
+  && pass "writer lock: second writer refused, show still runs" || fail "writer lock" "$r1/$r2: $out"
 setreg 0xE28 0x54524452; out=$(x show 2>&1); rc=$?
 [ $rc = 2 ] && grep -q 'is not ku5p_exchange' <<< "$out" && pass "wrong MAGIC (a trader) refused" || fail "identity" "rc $rc: $out"
 echo "$fails failed"; exit $fails

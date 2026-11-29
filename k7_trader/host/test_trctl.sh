@@ -23,7 +23,7 @@ out=$(x show 2>&1); rc=$?
 [ $rc = 0 ] && grep -q 'KILL off  USER 100  RATE 1/ms  ACK_TIMEOUT 1000 us' <<< "$out" && grep -q 'exchange 10.20.0.2  02:4B:55:00:02:01' <<< "$out" \
   && pass "show at reset" || fail "show" "$out"
 out=$(x enable 1 on 2>&1); rc=$?
-[ $rc = 2 ] && grep -q 'clip and max_pos must be > 0' <<< "$out" && [ "$(reg 0xE70)" = 0 ] && pass "enable refused while clip/max_pos are 0" || fail "enable guard" "rc $rc: $out"
+[ $rc = 2 ] && grep -q 'fv, clip and max_pos must all be > 0' <<< "$out" && [ "$(reg 0xE70)" = 0 ] && pass "enable refused while clip/max_pos are 0" || fail "enable guard" "rc $rc: $out"
 out=$(x set 1 fv=12050 edge=2 clip=5 max_pos=50 2>&1); rc=$?
 [ $rc = 0 ] && [ "$(reg 0xE60)" = 12050 ] && [ "$(reg 0xE64)" = 2 ] && [ "$(reg 0xE68)" = 5 ] && [ "$(reg 0xE6C)" = 50 ] && [ "$(reg 0xE70)" = 0 ] \
   && pass "set 1: four parameters read back, stays disabled" || fail "set" "rc $rc: $out"
@@ -35,7 +35,7 @@ order=$(grep -o '[A-Z_]*\[1\] *= 0x[0-9A-F]*' <<< "$out" | tr -s ' ' | tr '\n' '
 out=$(x set 1 edge=3 2>&1); rc=$?
 [ $rc = 0 ] && [ "$(reg 0xE64)" = 3 ] && [ "$(reg 0xE70)" = 1 ] && pass "set edge=3 while enabled: applied, re-enabled" || fail "set enabled" "rc $rc: $out"
 out=$(x set 1 clip=0 2>&1); rc=$?
-[ "$(reg 0xE70)" = 0 ] && grep -q 'left symbol 1 DISABLED: clip or max_pos is 0' <<< "$out" && pass "clip=0 leaves the symbol disabled" || fail "clip=0" "$out"
+[ "$(reg 0xE70)" = 0 ] && grep -q 'left symbol 1 DISABLED: fv, clip or max_pos is 0' <<< "$out" && pass "clip=0 leaves the symbol disabled" || fail "clip=0" "$out"
 x kill on > /dev/null 2>&1; k1=$(reg 0xE10); x kill off > /dev/null 2>&1; k0=$(reg 0xE10)
 [ "$k1" = 1 ] && [ "$k0" = 0 ] && pass "kill on/off" || fail "kill" "$k1 $k0"
 x user 70000 > /dev/null 2>&1; r1=$?; x rate 0 > /dev/null 2>&1; r2=$?; x user 101 > /dev/null 2>&1; r3=$?; x rate 20 > /dev/null 2>&1; r4=$?
@@ -65,6 +65,29 @@ grep -q "warning: STATUS says a register write was lost earlier (WR_LOST 1)" <<<
 setreg 0xFFC 1
 out=$(timeout 10 "$T" --fake-bar bar --fake-apply-delay-us 2000 user 105 2>&1); rc=$?
 [ $rc = 1 ] && grep -q 'FAIL 0xE14 USER.*write LOST' <<< "$out" && [ "$(reg 0xFD0)" = 2 ] && pass "lost write found while polling a lagging read-back" || fail "lost + lag" "rc $rc: $out"
+# fv must be > 0 to enable: fv = 0 (reset) with a small edge would sell down to -max_pos.
+x set 3 clip=5 max_pos=10 > /dev/null 2>&1
+out=$(x enable 3 on 2>&1); rc=$?
+[ $rc = 2 ] && grep -q 'fv, clip and max_pos must all be > 0' <<< "$out" && [ "$(reg 0xEB0)" = 0 ] && pass "enable refused while fv is 0" || fail "fv=0 enable" "rc $rc: $out"
+x set 0 fv=100 clip=5 max_pos=10 > /dev/null 2>&1; x enable 0 on > /dev/null 2>&1
+out=$(x set 0 fv=0 2>&1)
+[ "$(reg 0xE50)" = 0 ] && grep -q 'left symbol 0 DISABLED: fv, clip or max_pos is 0' <<< "$out" && pass "set fv=0 on an enabled symbol leaves it disabled" || fail "fv=0 set" "$out"
+# The disabling write is lost: abort before writing any parameter (the symbol may still trade).
+x set 0 fv=100 > /dev/null 2>&1; x enable 0 on > /dev/null 2>&1; e0=$(reg 0xE44); setreg 0xFFC 1
+out=$(x set 0 edge=9 2>&1); rc=$?
+[ $rc = 1 ] && grep -q 'ABORT: symbol 0 could not be disabled; no parameter written' <<< "$out" && [ "$(reg 0xE44)" = "$e0" ] && [ "$(reg 0xE50)" = 1 ] \
+  && pass "disable lost: set aborts, no parameter written, rc 1" || fail "disable lost" "rc $rc: $out"
+# t2t-clear: the clear applies later than the write; the count is polled for ~100 ms.
+python3 -c "import struct; b=bytearray(open('bar','rb').read()); struct.pack_into('<I', b, 0xEF8, 6); open('bar','wb').write(b)"
+out=$(timeout 10 "$T" --fake-bar bar --fake-apply-delay-us 50000 t2t-clear 2>&1); rc=$?
+[ $rc = 0 ] && [ "$(reg 0xEF8)" = 0 ] && pass "t2t-clear with a 50 ms lag: count polled to 0" || fail "t2t lag" "rc $rc: $out"
+# One writer per card: a second trctl is refused while one writes; show and drainers are not locked.
+python3 -c "import struct; b=bytearray(open('bar','rb').read()); struct.pack_into('<I', b, 0xEF8, 6); open('bar','wb').write(b)"
+timeout 10 "$T" --fake-bar bar --fake-apply-delay-us 400000 t2t-clear > /dev/null 2>&1 &
+W1=$!; sleep 0.03
+out=$(x kill on 2>&1); r1=$?; out2=$(x show 2>&1); r2=$?
+wait $W1
+[ $r1 = 2 ] && grep -q 'another exctl/trctl is writing to this card' <<< "$out" && [ $r2 = 0 ] && pass "writer lock: second writer refused, show still runs" || fail "writer lock" "$r1/$r2: $out"
 out=$(timeout 10 "$T" --fake-bar bar --expect-major 0x0005 show 2>&1); rc=$?
 [ $rc = 2 ] && grep -q 'is not k7_trader' <<< "$out" && pass "wrong VERSION family refused" || fail "identity" "rc $rc: $out"
 echo "$fails failed"; exit $fails

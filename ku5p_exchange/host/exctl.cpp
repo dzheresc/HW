@@ -33,7 +33,13 @@ bool writable(uint32_t off) {
 }
 
 // Fake BAR: the exchange's write semantics (applied values read back).
+// Test knob (fake only, 0xFFC is reserved on the FPGA): nonzero = the next write is not applied.
 void effects(volatile uint32_t* r, uint32_t off, uint32_t v, uint32_t old) {
+  if (r[0xFFC / 4]) {
+    r[0xFFC / 4] = 0;
+    r[off / 4] = old;
+    return;
+  }
   if (off == R_CLEAR) {  // WO, reads 0; "CLR!" runs CLEAR: the book empties, epoch + 1
     r[off / 4] = 0;
     if (v == kClearMagic) {
@@ -99,7 +105,7 @@ int main(int argc, char** argv) {
     if (a.empty() || a[0] == "-h" || a[0] == "--help") return usage();
     std::string cmd = a[0];
     a.erase(a.begin());
-    fpgactl::Ctl x = fpgactl::open_ctl(t, c);
+    fpgactl::Ctl x = fpgactl::open_ctl(t, c, cmd != "show");
     if (cmd == "show" && a.empty()) {
       show(x);
     } else if (cmd == "band" && a.size() == 2) {
@@ -147,7 +153,10 @@ int main(int argc, char** argv) {
       bool final_on = have_en ? en : was_on;
       bool change = have_ip || have_mac || have_port;
       // Disable first while the destination changes, enable last (never send MD to a half-written one).
-      if (change && was_on) x.wr(md_mac_hi(l), hi & ~kMdEnable, ("MD_DST_MAC_HI[" + std::to_string(l) + "]").c_str());
+      if (change && was_on && !x.wr(md_mac_hi(l), hi & ~kMdEnable, ("MD_DST_MAC_HI[" + std::to_string(l) + "]").c_str())) {
+        std::printf("ABORT: lane %u could not be disabled; no field written, lane left as it was\n", l);
+        return 1;
+      }
       if (have_ip) x.wr(md_ip(l), ip, ("MD_DST_IP[" + std::to_string(l) + "]").c_str());
       if (have_mac) x.wr(md_mac_lo(l), mlo, ("MD_DST_MAC_LO[" + std::to_string(l) + "]").c_str());
       if (have_port) x.wr(md_port(l), port, ("MD_DST_PORT[" + std::to_string(l) + "]").c_str());

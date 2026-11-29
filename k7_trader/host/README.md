@@ -98,19 +98,20 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
 
     trctl show                                     kill, user, rate, ack timeout, link, exchange IP/MAC, per-symbol parameters
     trctl set SYM [fv=T] [edge=T] [clip=Q] [max_pos=Q]
-    trctl enable SYM on|off                        on needs clip > 0 and max_pos > 0
+    trctl enable SYM on|off                        on needs fv, clip and max_pos > 0 (fv = 0, the reset value, would sell down to -max_pos)
     trctl kill on|off                              global kill switch (orders dropped by the kill gate)
     trctl user N | rate N | ack-timeout US | ex-ip A.B.C.D | ex-mac XX:XX:XX:XX:XX:XX | t2t-clear
 
-- **Ordering:** `set` on an enabled symbol disables it first, writes the parameters, and re-enables it last. It stays disabled if a write was not applied or clip/max_pos is 0, so the strategy never trades on a half-written set.
+- **Ordering:** `set` on an enabled symbol disables it first, writes the parameters, and re-enables it last. It stays disabled if a write was not applied or fv/clip/max_pos is 0, so the strategy never trades on a half-written set. If the disabling write itself fails or is lost, `set` aborts before writing any parameter and exits 1.
 - **Read-back:** every RW write is read back, and a mismatch is `FAIL ... not applied`, exit 1. The read-back is polled for up to 10 ms, because a write is applied a little after it is issued (on the trader about 0.2 µs, longer when its write queue is busy; a kill release goes through the same queue). Only then is a mismatch a failure. Tests use `--fake-apply-delay-us N` for this lag.
   - **Shell read-back:** since tx-k7-shell 4645433 the shell reads back the applied value.
   - **Lost writes:** a write is also reported as **lost** if `WR_LOST` (0xFD0) grew or STATUS bit 1 became set during it (the 64-deep write queue was full; the shell logs 0x30/0x0120). A sticky STATUS bit 1 from an earlier loss is warned about at start.
-- **Write-only:** `T2T_CTRL` can't be read back; `t2t-clear` checks that `T2T_COUNT` is 0 afterwards.
+- **Write-only:** `T2T_CTRL` can't be read back; `t2t-clear` polls `T2T_COUNT` for up to 100 ms until it reads 0 (the clear applies later, and the count is a periodic snapshot).
 - **Validation:**
   - user 1..65535, with a note outside the bot range 100..109;
   - rate ≥ 1 (use `kill` / `enable off` to stop trading);
   - ack-timeout ≥ 1.
+- **One writer per card:** writing commands take an exclusive lock, `/run/lock/fpgactl-<bdf>.lock`, so two exctl/trctl processes can't interleave their write sequences. `show`, dry runs and the drainer (its own lock) run alongside.
 - **Other options:** `-n` is a dry run (reads, prints the planned writes, writes nothing); `-d BDF` picks the card.
 - **Logging:** the FPGA logs every write (0x20/0x0100), and `trlog` shows them by register name.
-- **Tests:** `./test_trctl.sh build/trctl` runs 17 fake-BAR cases, covering the masked fields, the T2T clear, the set ordering in the dry run, and a lost write (the fake's test knob 0xFFC loses the next write).
+- **Tests:** `./test_trctl.sh build/trctl` runs 22 fake-BAR cases, covering the masked fields, the T2T clear, the set ordering in the dry run, and a lost write (the fake's test knob 0xFFC loses the next write).

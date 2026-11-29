@@ -101,7 +101,8 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
 
 - **Read-back:** every write to an RW register is read back, and the registers read the **applied** value. The read-back is polled for up to 10 ms, because a write is applied a little after it is issued (on the trader about 0.2 µs, longer when its write queue is busy; a kill release goes through the same queue). Only then is a mismatch a failure. Tests use `--fake-apply-delay-us N` for this lag. A mismatch is printed as `FAIL ... not applied` and gives exit 1; for example, a band change while orders rest.
 - **Write-only:** `CLEAR` (`"CLR!"`) can't be read back. `exctl clear` waits until `EPOCH` changes instead, and needs `--yes`.
-- **MD destinations:** a lane that is enabled is disabled first while its fields change and re-enabled last. If any field was not applied, it stays disabled.
+- **MD destinations:** a lane that is enabled is disabled first while its fields change and re-enabled last. If any field was not applied, it stays disabled. If the disabling write fails, `md` aborts before writing any field and exits 1.
+- **One writer per card:** writing commands take an exclusive lock, `/run/lock/fpgactl-<bdf>.lock`, so two exctl/trctl processes can't interleave their write sequences. `show`, dry runs and exlog (its own lock) run alongside.
 - **Other options:** `-n` prints the planned writes and writes nothing (reads still happen); `-d BDF` picks the card.
 - **Logging:** the FPGA logs every write (kind 0x20 code 0x0100), so `exlog` shows the session's changes by register name.
-- **Tests:** `./test_exctl.sh build/exctl` runs 13 fake-BAR cases. The fake models the applied-value semantics: the band is refused while RESTING > 0, HALT reads 1/0, CLEAR reads 0 and bumps EPOCH, SNAP_MS is clamped.
+- **Tests:** `./test_exctl.sh build/exctl` runs 15 fake-BAR cases. The fake models the applied-value semantics: the band is refused while RESTING > 0, HALT reads 1/0, CLEAR reads 0 and bumps EPOCH, SNAP_MS is clamped.

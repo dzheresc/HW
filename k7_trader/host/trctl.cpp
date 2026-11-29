@@ -4,7 +4,7 @@
 //   trctl show
 //   trctl set SYM [fv=T] [edge=T] [clip=Q] [max_pos=Q]   (a symbol that was enabled is disabled
 //                                                         first and re-enabled last)
-//   trctl enable SYM on|off      on needs clip > 0 and max_pos > 0
+//   trctl enable SYM on|off      on needs fv, clip and max_pos > 0
 //   trctl kill on|off            global kill switch (orders dropped by the kill gate)
 //   trctl user N | rate N | ack-timeout US | ex-ip A.B.C.D | ex-mac XX:..:XX | t2t-clear
 // Common: -d BDF, -n (dry run), -q, --fake-bar FILE (tests), --expect-major 0xNNNN (bring-up).
@@ -86,7 +86,7 @@ int usage() {
                "usage: trctl [-d BDF] [-n] [-q] COMMAND\n"
                "  show\n"
                "  set SYM [fv=T] [edge=T] [clip=Q] [max_pos=Q]   per-symbol parameters (ticks / lots)\n"
-               "  enable SYM on|off                             on needs clip > 0 and max_pos > 0\n"
+               "  enable SYM on|off                             on needs fv, clip and max_pos > 0\n"
                "  kill on|off                                   global kill switch\n"
                "  user N | rate N | ack-timeout US | ex-ip A.B.C.D | ex-mac XX:XX:XX:XX:XX:XX | t2t-clear\n"
                "  test: --fake-bar FILE;  bring-up: --expect-major 0xNNNN\n");
@@ -104,7 +104,7 @@ int main(int argc, char** argv) {
     if (a.empty() || a[0] == "-h" || a[0] == "--help") return usage();
     std::string cmd = a[0];
     a.erase(a.begin());
-    fpgactl::Ctl x = fpgactl::open_ctl(t, c);
+    fpgactl::Ctl x = fpgactl::open_ctl(t, c, cmd != "show");
     x.lost_count = [&x] { return x.rd(R_WR_LOST); };
     x.lost_flag = [&x] { return (x.rd(R_STATUS) & kStatusWrLost) != 0; };
     if (x.rd(R_STATUS) & kStatusWrLost)
@@ -126,20 +126,26 @@ int main(int argc, char** argv) {
       }
       // Never let the strategy trade on a half-written parameter set: disable first, enable last.
       bool was_on = x.rd(b + kEnable) & 1;  // reads are safe in a dry run too
-      if (was_on) x.wr(b + kEnable, 0, nm("ENABLE", s).c_str(), 1);
+      if (was_on && !x.wr(b + kEnable, 0, nm("ENABLE", s).c_str(), 1)) {
+        // The symbol may still be enabled: writing parameters now could make it trade on a half-written set.
+        std::printf("ABORT: symbol %u could not be disabled; no parameter written, symbol left as it was\n", s);
+        return 1;
+      }
       for (auto& x2 : f)
         if (x2.v >= 0) x.wr(b + x2.off, uint32_t(x2.v), nm(kRegName[&x2 - f], s).c_str());
       if (was_on) {
         if (x.failures) std::printf("left symbol %u DISABLED: a parameter was not applied\n", s);
-        else if (x.rd(b + kClip) == 0 || x.rd(b + kMaxPos) == 0)
-          std::printf("left symbol %u DISABLED: clip or max_pos is 0\n", s);
+        else if (x.rd(b + kFv) == 0 || x.rd(b + kClip) == 0 || x.rd(b + kMaxPos) == 0)
+          std::printf("left symbol %u DISABLED: fv, clip or max_pos is 0\n", s);
         else x.wr(b + kEnable, 1, nm("ENABLE", s).c_str(), 1);
       }
     } else if (cmd == "enable" && a.size() == 2) {
       uint32_t s = parse_sym(a[0]), b = sym_base(s);
       bool on = fpgactl::onoff(a[1]);
-      if (on && (x.rd(b + kClip) == 0 || x.rd(b + kMaxPos) == 0))
-        die("symbol " + std::to_string(s) + ": clip and max_pos must be > 0 before enabling (trctl set first)");
+      // fv = 0 (the reset value) with a small edge would sell at the touch down to -max_pos.
+      if (on && (x.rd(b + kFv) == 0 || x.rd(b + kClip) == 0 || x.rd(b + kMaxPos) == 0))
+        die("symbol " + std::to_string(s) + ": fv, clip and max_pos must all be > 0 before enabling (trctl set first; "
+            "fv = 0 would sell down to -max_pos)");
       x.wr(b + kEnable, on ? 1 : 0, nm("ENABLE", s).c_str(), 1);
     } else if (cmd == "kill" && a.size() == 1) {
       x.wr(R_KILL, fpgactl::onoff(a[0]) ? 1 : 0, "KILL", 1);
@@ -165,7 +171,8 @@ int main(int argc, char** argv) {
       x.wr(R_EX_MAC_HI, hi, "EX_MAC_HI", 0xFFFF);
     } else if (cmd == "t2t-clear" && a.empty()) {
       x.wo(R_T2T_CTRL, 1, "T2T_CTRL");
-      if (!x.dry && x.rd(R_T2T_COUNT) != 0) {
+      // The clear applies some time after the write, and the count is a periodic snapshot: poll ~100 ms.
+      if (!x.dry && !x.wait_for(100, [&] { return x.rd(R_T2T_COUNT) == 0; })) {
         std::printf("FAIL T2T_COUNT still %u after the clear\n", x.rd(R_T2T_COUNT));
         return 1;
       }

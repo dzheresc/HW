@@ -102,9 +102,20 @@ inline Common parse_common(std::vector<std::string>& a) {
   }
   return c;
 }
-inline Ctl open_ctl(const fpgalog::Target& t, const Common& c) {
+// `writer`: the command writes registers. Writers take an exclusive lock per card
+// (/run/lock/fpgactl-<bdf>.lock; <fake bar>.ctl.lock in tests), so two exctl/trctl processes can't
+// interleave their write sequences. Read-only commands, dry runs and drainers (their own lock) don't.
+inline Ctl open_ctl(const fpgalog::Target& t, const Common& c, bool writer) {
   Ctl x{t, fpgalog::open_bar(t, c.bdf, c.fake_bar, "", 0, 0, 0, c.fake_delay_us)};
   uint32_t ver = fpgalog::identify(*x.bar, t, c.expect_major);
+  if (writer && !c.dry) {
+    std::string lp = c.fake_bar.empty() ? "/run/lock/fpgactl-" + x.bar->where() + ".lock" : c.fake_bar + ".ctl.lock";
+    int fd = open(lp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) die("cannot open lock " + lp + ": " + strerror(errno));
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0)
+      die("another exctl/trctl is writing to this card (" + lp + "); run one writer at a time");
+    // released when the process exits
+  }
   x.dry = c.dry;
   x.quiet = c.quiet;
   if (!c.quiet) std::fprintf(stderr, "%s: %s on %s, VERSION 0x%08x%s\n", t.tool, t.design, x.bar->where().c_str(), ver,
