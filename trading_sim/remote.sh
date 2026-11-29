@@ -28,16 +28,28 @@ if [ -n "$busy" ]; then
   exit 2
 fi
 R=$(ssh -o BatchMode=yes "$HOST" 'mkdir -p ~/build && mktemp -d ~/build/tsim-XXXX') || exit 2
-cleanup() { ssh -o BatchMode=yes "$HOST" "pkill -f '$R/' 2>/dev/null; rm -rf '$R'"; }
+SSH_PID=""
+cleanup() {
+  [ -n "$SSH_PID" ] && kill "$SSH_PID" 2>/dev/null
+  # "[t]sim-XXXX/" matches the sim's processes but not this command's own shell (whose command line holds the
+  # pattern, not the path), so pkill doesn't kill itself before the rm
+  local pat="${R%/*}/[t]${R##*/t}/"
+  ssh -o BatchMode=yes "$HOST" "rm -rf '$R'; pkill -f '$pat' 2>/dev/null; true"
+}
 trap 'cleanup; exit 130' INT TERM
 trap cleanup EXIT
 echo "remote.sh: $HOST:$R (load $load)"
-tar -C "$ROOT" -c ku5p_exchange/model ku5p_exchange/include k7_trader/model k7_trader/include trading_sim \
-  --exclude='*/build' | ssh -o BatchMode=yes "$HOST" "tar -C $R -x"
+tar -C "$ROOT" -c --exclude='*/build' ku5p_exchange/model ku5p_exchange/include k7_trader/model k7_trader/include \
+  trading_sim | ssh -o BatchMode=yes "$HOST" "tar -C $R -x"
 tar -C "$(dirname "$OEC_DIR")" -c --exclude=build "$(basename "$OEC_DIR")" | ssh -o BatchMode=yes "$HOST" "mkdir -p $R/oec && tar -C $R/oec -x"
 scp -q "$CONFIG" "$HOST:$R/run.conf"
-ssh -o BatchMode=yes "$HOST" "cd $R && PORT_BASE=$PB OEC_DIR=$R/oec/$(basename "$OEC_DIR") ./trading_sim/run.sh --native -c $R/run.conf -o $R/out"
+# in the background + wait: bash runs a trap only after a foreground command returns, but `wait` is interruptible,
+# so Ctrl-C / TERM cleans up at once instead of after the whole run
+ssh -o BatchMode=yes "$HOST" "cd $R && PORT_BASE=$PB OEC_DIR=$R/oec/$(basename "$OEC_DIR") ./trading_sim/run.sh --native -c $R/run.conf -o $R/out" &
+SSH_PID=$!
+wait $SSH_PID
 RC=$?
+SSH_PID=""
 ssh -o BatchMode=yes "$HOST" "tar -C $R/out -c --exclude=build ." | tar -C "$OUT" -x
 echo "remote.sh: output in $OUT, exit $RC"
 exit $RC

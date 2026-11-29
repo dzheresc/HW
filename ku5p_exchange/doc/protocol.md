@@ -396,7 +396,8 @@ PCIe/register block as kind 0x20 **code 0x0100 "register write"** with `peer_ip`
 record when it is written and a code-2 record when the engine applies it. Register-write records are
 **always** logged, independent of `LOG_CTRL`. Records of a kind disabled in `LOG_CTRL` are not
 generated at all and consume no `log_seq`, so disabling a kind never shows up as a gap; register-write
-records (0x0100) are always generated. The logged writes are exactly the trading registers in
+records (0x0100) are always generated. Records dropped because an internal source queue is full count in `LOG_DROPS` but
+consume no `log_seq` (no gap); drains must compare `LOG_DROPS` before and after (exlog / trlog do). The logged writes are exactly the trading registers in
 0xE00–0xFFC (log control included); SPI-flash, REBOOT and the other pre-existing registers are
 **not** logged, so `fpgaflash` cannot flood the log. A `LOG_CTRL` / `LOG_CLEAR` write is logged
 **after** it takes effect, so the record of a `LOG_CLEAR` follows the gap it explains.
