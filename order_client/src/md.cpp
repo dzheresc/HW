@@ -47,7 +47,7 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
   o.str("--from", from);
   if (o.bad_left("md")) return 2;
   if (!a.empty()) {
-    fprintf(stderr, "usage: oec md [--top] [--check] [--hb] [--duration S] [--count N] [--from IP] [--quiet]\n");
+    fputs(cmd_usage("md").c_str(), stderr);
     return 2;
   }
   uint32_t from_ip = from.empty() ? 0 : parse_ip(from);

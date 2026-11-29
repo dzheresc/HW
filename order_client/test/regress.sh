@@ -260,5 +260,19 @@ if [ $rc = 0 ] && grep -q 'responses: A 30 E 0 C 30 J 0, filled qty 0, unmatched
   pass "duplicate of the seq-1 datagram (same ts48): dropped, no restart ($nd duplicates)"
 else fail "seq-1 duplicate" "rc $rc: $(grep -E 'responses|batch' <<< "$out")"; fi
 
+# 18. Option drift: every option the source parses is in `oec --help` or some `oec CMD --help`, and
+#     in README.md; `oec CMD --help` prints without running the command (no log, no socket).
+SRC=$(cd "$(dirname "$OEC")/../src" && pwd)
+parsed=$(grep -ohE '(flag|str|u32|i64|dbl)\("--?[a-z0-9-]+"' "$SRC"/*.cpp | sed -E 's/.*\("//; s/"$//';
+         grep -ohE 's == "--[a-z-]+"' "$SRC"/logdump.cpp | sed -E 's/.*"(--[a-z-]+)"/\1/')
+mkdir -p helpdir; cd helpdir || exit 1
+helps=$("$OEC" --help 2>&1; for c in buy sell cancel batch flow md log-dump; do timeout 2 "$OEC" $c --help 2>&1; echo "rc=$?"; done)
+cd ..
+missing=""; for o in $(sort -u <<< "$parsed"); do grep -qe "$o\b" <<< "$helps" || missing="$missing $o"; done
+undoc=""; for o in $(sort -u <<< "$parsed"); do grep -qe "$o\b" "$SRC/../README.md" || undoc="$undoc $o"; done
+if [ -z "$missing" ] && [ -z "$undoc" ] && [ "$(grep -c '^rc=0$' <<< "$helps")" = 7 ] && [ -z "$(ls helpdir)" ]; then
+  pass "every parsed option ($(sort -u <<< "$parsed" | wc -l)) is in --help and README; CMD --help runs nothing"
+else fail "option drift" "not in --help:${missing:- -} not in README:${undoc:- -} helpdir: $(ls helpdir | tr '\n' ' ')"; fi
+
 echo "$fails failed"
 exit $fails

@@ -139,6 +139,9 @@ int cmd_batch(Common& c, std::vector<std::string>& args);
 int cmd_flow(Common& c, std::vector<std::string>& args);
 int cmd_md(Common& c, std::vector<std::string>& args);
 int cmd_logdump(std::vector<std::string>& args);
+// Usage text of one command ("buy", "flow", ...): the one source for `oec CMD --help` and the
+// commands' own usage errors. Empty for an unknown command.
+std::string cmd_usage(const std::string& cmd);
 
 // Option parsing helper: removes "--name value" / "--flag" from args.
 struct Opts {

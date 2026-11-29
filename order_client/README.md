@@ -34,7 +34,7 @@ This produces `build/oec` and `build/oec-stub`, both static, so they run on zlab
 
     oec [common options] COMMAND ...
 
-Common options: `--host IP` (10.30.0.1), `--port N` (9000), `--md-port N` (9100), `--bind IP` (local address, e.g. 10.30.0.2 on zlab), `--src-port N` (9000 + user), `--user N` (1; flow 2), `--tick T` (0.01), `--log FILE` (`oec-<date>.log`, appended), `--no-log`, `--wait MS` (200), `--timeout MS` (1000), `--quiet`.
+Common options: `--host IP` (10.30.0.1), `--port N` (9000), `--md-port N` (9100), `--bind IP` (local address, e.g. 10.30.0.2 on zlab), `--src-port N` (9000 + user), `--user N` (1; flow 2), `--tick T` (0.01), `--log FILE` (`oec-<date>.log`, appended), `--no-log`, `--wait MS` (200), `--timeout MS` (1000), `--quiet` (`-q`). `oec COMMAND --help` prints that command's options without running it.
 
 | command | what |
 |---|---|
@@ -77,7 +77,7 @@ The mid moves ±1 tick at random, `--walk-hz` times per second per symbol. The l
 - **Rejected cancel:** a `'J'` `'R'` to a cancel means the order is gone. Any other `'J'` keeps the order, which is retried later. After 3 rejected cancels the order is left alone and reported.
 - **Cleanup:** when the run ends (`--no-cleanup` skips this), every open order is canceled, including orders acked during cleanup, until nothing is open or nothing has progressed for max(2 s, 2 × `--timeout`). A cleanup that leaves orders open says how many and why (never acked, cancel unanswered, cancel rejected 3×), logs 0x30 code 10, and exits 1.
 
-Options: `--syms 0,1` (0), `--mid T` (band middle), `--band-base T` (10000), `--spread T` (2), `--depth N` (5), `--size Q` (10; each order is random in size/2 .. 1.5·size), `--rate MSG/S` (100), `--duration S` (10), `--walk-hz F` (5), `--replace F` (1.0), `--seed N` (clock; see Determinism below), `-v` (print every message). Flow trades as user 2 (source port 9002) unless `--user` is given.
+Options: `--syms 0,1` (0), `--mid T` (band middle), `--band-base T` (10000), `--spread T` (2), `--depth N` (5), `--size Q` (10; each order is random in size/2 .. 1.5·size), `--rate MSG/S` (100), `--duration S` (10), `--walk-hz F` (5), `--replace F` (1.0), `--seed N` (clock; see Determinism below), `-v` / `--verbose` (print every message). Flow trades as user 2 (source port 9002) unless `--user` is given.
 
 Replay CSV:
 
@@ -150,7 +150,7 @@ Event codes:
 
 ## Status
 
-- `test/regress.sh`: 20 cases against `oec-stub` (fault injection), all pass; 10 runs in a row clean on node 0.
+- `test/regress.sh`: 21 cases against `oec-stub` (fault injection), all pass (4 parallel runs on node 0, 2026-11-29).
 - `test/e2e-exsim.sh EXSIM [OUT] [SECONDS]`: end to end against `exsim` (ku5p_exchange/model, tx-model e3bc3e6) on localhost ports 29000/29100. All 22 checks pass (2026-11-29, node 0):
   - every command: DAY rest, IOC full fill (no `'C'`), IOC partial (`'E'` then `'C'` `'I'`), rejects P/S/Q/H/W/R, cancel `'C'` `'U'`, halt/resume, batch, replay, and CLEAR (`'C'` `'K'` to the live session, MD epoch change);
   - flow for 60 s at 1000 msg/s on 4 symbols, with an IOC taker (user 3, 20/s): 30168 O and 29716 X at 994 msg/s, 1047 fills, 0 timeouts, nothing open after cleanup, exsim `live 0` and `drops 0`. The 3 `'J'` `'R'` were cancels racing a full fill;

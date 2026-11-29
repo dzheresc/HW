@@ -62,9 +62,7 @@ int cmd_logdump(std::vector<std::string>& a) {
     }
   }
   if (files.empty()) {
-    fprintf(stderr,
-            "usage: oec log-dump [--offset NS] FILE [[--offset NS] FILE ...] [--kind 1,2,..] [--comp ex,tr,cl]\n"
-            "                    [--rel] [--no-merge] [--raw]\n");
+    fputs(cmd_usage("log-dump").c_str(), stderr);
     return 2;
   }
   int rc = 0;
