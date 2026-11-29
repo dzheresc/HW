@@ -66,5 +66,7 @@ elif mut == 'rate_burst':      # three extra orders in the same 1 ms window as o
     t = load('trsim.log'); i = first(t, lambda r: kind(r) == 0x02 and mtype(r) == 'O')
     for _ in range(3): t.insert(i + 1, bytearray(t[i]))
     save('trsim.log', t)
+elif mut == 'fault_record':    # an exsim test-fault record in a run that doesn't expect faults
+    e = load('exsim.log'); r = bytearray(e[-1]); r[9] = 0x30; struct.pack_into('<H', r, 12, 0x0130); struct.pack_into('<I', r, 28, 3); e.append(r); save('exsim.log', e)
 else:
     raise SystemExit('unknown mutation ' + mut)

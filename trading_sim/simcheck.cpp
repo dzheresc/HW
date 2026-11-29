@@ -244,7 +244,10 @@ int main(int argc, char** argv) {
         epoch++;
         ex_epochs++;
       }
-      if (r.kind == tp::kLogError && r.code == 0x0130) ex_fault[r.aux]++;  // exsim fault injection (scenarios)
+      if (r.kind == tp::kLogError && r.code == 0x0130) {  // exsim test fault: a violation unless the scenario expects it
+        ex_fault[r.aux]++;
+        V.add("test faults injected", "exsim injected a test fault (aux %u: 1 OE drop, 2 OE delay, 3 MD drop)", r.aux);
+      }
       if (r.kind == tp::kLogState && r.code == 2) ex_band_set++;            // engine: band base applied
       if (r.kind == tp::kLogState && r.code == 3) ex_halts++;               // engine: halt changed
       if (r.kind == tp::kLogError && r.code == 1) ex_band_ignored++;        // engine: band write ignored
@@ -439,6 +442,7 @@ int main(int argc, char** argv) {
                           "exchange MD seq", "exchange MD vs L3 replay", "exchange CLEAR", "OE responses complete",
                           "client L3 check", "client timeouts", "client cleanup", "socket drops", "log records lost",
                           "exchange transport drop", "trader transport drop", "trader order", "trader rate",
+                          "test faults injected",
                           "mixed components"};
   for (auto c : checks) {
     auto it = V.count.find(c);
@@ -506,6 +510,8 @@ int main(int argc, char** argv) {
       else { name = rest.substr(0, rest.find(' ')); range = rest.substr(name.size()); }
       while (!range.empty() && range[0] == ' ') range.erase(0, 1);
       double v;
+      // a scenario that lists any fault.* metric expects the injected faults
+      if (kind == "metric" && name.rfind("fault.", 0) == 0) listed.insert("test faults injected");
       if (kind == "check") { listed.insert(name); v = double(V.count.count(name) ? V.count[name] : 0); }
       else if (kind == "metric") {
         if (!M.count(name)) { std::printf("  MISS  unknown metric %s\n", name.c_str()); misses++; continue; }

@@ -475,6 +475,10 @@ struct ExSim {
     // startup configuration, logged as state changes like the PCIe writes on the FPGA
     for (auto& bd : bands) { me->set_band(bd.first, bd.second, now_ns(), out); for (auto& r : out.log) write_log(r); }
     for (auto hs : halts) { me->set_halt(hs, true, now_ns(), out); for (auto& r : out.log) write_log(r); }
+    if (drop_oe_every || delay_oe_us || drop_md_every)  // never silent: a fault option left on fails a normal run
+      std::fprintf(stderr, "exsim: *** TEST FAULT INJECTION ON: drop-oe-every %u, delay-oe-us %u, drop-md-every %u%s, "
+                           "fault port %u (logged as 0x30/0x0130) ***\n", drop_oe_every, delay_oe_us, drop_md_every,
+                   drop_md_lane >= 0 ? (":" + std::to_string(drop_md_lane)).c_str() : "", fault_port);
     if (!quiet) {
       std::printf("exsim: OE %s:%u, MD ->", ip_str(bind_ip).c_str(), port);
       for (auto& d : md_dst) std::printf(" %s:%u", ip_str(d.ip).c_str(), d.port);

@@ -1,6 +1,6 @@
 #!/bin/bash
 # test_simcheck.sh SIMCHECK LOG_DIR [TRADER_PORT]: simcheck must pass the clean logs and catch each corruption with the
-# right check (one planted corruption per check, all 21 checks). TRADER_PORT is the trader's source port in the logs (29200 for run.sh logs). Also runs test_layout.py.
+# right check (one planted corruption per check, all 22 checks). TRADER_PORT is the trader's source port in the logs (29200 for run.sh logs). Also runs test_layout.py.
 set -u
 SC=$1 LOGS=$2 TP=${3:-29200} HERE=$(cd "$(dirname "$0")" && pwd)
 T=$(mktemp -d /tmp/simcheck_test.XXXXXX)
@@ -36,6 +36,7 @@ tr_drop trader transport drop
 tif_day trader order
 mixed mixed components
 rate_burst trader rate
+fault_record test faults injected
 LIST
 python3 "$HERE/test_layout.py" "$SC" || fail=1
 rm -rf "$T"

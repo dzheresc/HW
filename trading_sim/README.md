@@ -93,7 +93,12 @@ instead of by exsim, and the expect files apply unchanged.
 
 Fault injection is a test-only exsim feature: `--drop-oe-every N`, `--delay-oe-us US` and `--drop-md-every
 N[:LANE]`, applied to responses to `--fault-port` (the trader). Every injected fault is logged as
-0x30/0x0130, and `simcheck` counts it under `fault.*`, not as a violation.
+0x30/0x0130, exsim prints a banner when any fault option is on, and `simcheck` counts the faults under
+`fault.*`. Any fault record is also the violation "test faults injected", unless the expect file lists a
+`fault.*` metric, so a fault option left on in a normal run fails it. Throughput metrics in the expect files
+carry ±50% bands around the observed medians; exact metrics (limits, operator actions, zeros) stay exact.
+Scenarios that aren't about timeouts run with `--ack-timeout 20000`, so one slow response under load
+can't time an order out. `ack_timeout` and `oe_drop` keep 1 ms.
 
 Expect file syntax: one line each, `#` for comments.
 
@@ -143,6 +148,7 @@ Each file's component is identified from its records.
 | log records lost | no `log_seq` gap in any file |
 | transport drops | exchange 0x0110..0x0117, trader 0x0110..0x0117 and 0x011B..0x011E |
 | trader order | every trader order is IOC |
+| test faults injected | no exsim test-fault record (0x30/0x0130), unless the scenario's expect file lists `fault.*` metrics |
 | trader rate | orders per 1 ms window of the trader's clock ≤ the rate parameter in force (its timeline from the 0x20/1 records) |
 
 `test/test_simcheck.sh SIMCHECK LOGDIR [TRADER_PORT]` takes a clean run's logs. It applies one corruption
