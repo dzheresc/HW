@@ -56,14 +56,11 @@ me.log_opts = {false, false};                // only the engine's state/error ev
 - For HLS comparisons, mask `ts` as protocol.md says. Everything else (refs, slots, match ids, response
   and MD order, log record content) is meant to be bit-exact.
 
-## Points the spec does not pin down (MODEL-CHOICE in the code)
+## Formerly open points (now in protocol.md)
 
-1. **Slot release order inside one event** matters, because the free list is LIFO. The model releases
-   a resting order's slot as soon as a fill empties it, in matching order. The aggressor's slot is
-   released after matching, on a full fill or after the `'C'` `'I'`. So when one fill empties both
-   orders, the resting slot goes on the free list first and the aggressor's slot is reused first.
-2. A band base whose band would pass 2^32-1 (`base > 2^32 - 4096`) is ignored like a band write on a
-   non-empty book (kind 0x30).
+Both are settled in protocol.md (57032fb, 6ca1920), and the model follows them:
+- the slot release order inside one event ("Order refs, slots and match ids");
+- the band-overflow rule and the nonzero halt byte ("Matching rules").
 
 ## Log event codes
 
@@ -113,13 +110,23 @@ Known gaps:
 
 - Defaults: OE on 127.0.0.1:9000, MD to 127.0.0.1:9100, log `exsim-<date>.log` (appended), band base
   10000. On zlab, use `--bind 10.30.0.1` (or `0.0.0.0`) and one `--md-dest` (alias `--md`) per consumer.
-- Control on stdin, one command per line: `clear`, `halt SYM`, `resume SYM`, `band SYM BASE`, `stats`,
-  `quit`. SIGINT and SIGTERM also stop it; the log is flushed every 100 ms and at exit.
+- Control on stdin, one command per line:
+  - `w OFFSET VALUE` is a BAR0 register write, using the map in `../README.md` "BAR0 trading
+    registers": CLEAR at 0xE10 with "CLR!", SNAP_MS 0xE14, LOG_CTRL 0xE0C, BAND_BASE / HALT at
+    0xE40 / 0xE44 + 0x10·s, and the MD_DST_* registers at 0xE80 + 0x10·lane.
+  - A write to a RW/WO register is logged as 0x20/0x0100 (`peer_ip` = offset, `aux` = value), then
+    applied. LOG_CTRL is logged after it takes effect, and its kind enables apply to the file log.
+    RO and reserved offsets are ignored and not logged.
+  - Shorthands for those writes: `clear`, `halt SYM`, `resume SYM`, `band SYM BASE`, `snap MS`.
+  - Also `stats` and `quit`. SIGINT and SIGTERM stop it too; the log is flushed every 100 ms and at
+    exit.
+  - The `--md-dest` destinations are lanes 0, 1, … (enabled). An MD_DST_* write reconfigures a lane,
+    and MAC_HI bit 31 enables it.
 - Datagram validation as in protocol.md: magic OE, version 2, count ≤ 40, payload = 16 + 32 × count.
   Anything else is dropped with a kind 0x30 record and no `'J'`.
 - Sessions: 16 entries keyed by (lane, source IPv4, source UDP port). An entry is created by the first
   valid datagram (including `count = 0`, which gets no response). `CLEAR` empties the table. When the
-  table is full, datagrams from a new key are dropped (0x30 code 21).
+  table is full, datagrams from a new key are dropped (0x30 code 0x0115).
 - OE responses go per session, in order, ≤ 40 per datagram. The header seq is the per-session message
   counter, which starts at 1 in each epoch. MD goes to every `--md` destination with the same seq and
   epoch, ≤ 40 per datagram. Every 1 ms a `SNAPSHOT` datagram with one `'Q'` per symbol goes out

@@ -282,7 +282,8 @@ cumulative executed qty reaches its qty. `'X'` is for cancels; in v1 there is no
 ### `CLEAR` (PCIe)
 In order: every resting order is canceled (symbol ascending, bids then asks, best price first,
 oldest first): OE `'C'` reason `'K'` to its session and MD `'X'`, numbered in the **old** epoch;
-then one `'Q'` per symbol that had orders (old epoch). Then: epoch +1, MD seq, match id, the free
+then, after **all** the cancels of **every** symbol, one `'Q'` per symbol that had orders, in symbol
+order (old epoch), so the MD of a CLEAR is `X X … X Q Q …`, never interleaved per symbol. Then: epoch +1, MD seq, match id, the free
 list and high-water mark, the session table (it lives in the RTL front end, which `CLEAR` resets too)
 and per-session OE seq all restart. Slot generations, timestamps and log sequence numbers do **not**
 restart.
@@ -360,7 +361,8 @@ goes to the host over PCIe; `order_client` writes the same records to a file.
 
 Ordering: message-copy records are taken **at the engine boundary**: input messages when the engine
 accepts them, outputs when it emits them, so `log_seq` order is the processing order. An **input**
-datagram's header record (0x05) comes immediately before its message records. **Output** message
+datagram's header record (0x05) precedes its message records; other records (outputs of an earlier
+message of the same datagram) may come in between, and all of them are linked by `dgram_id`. **Output** message
 records are logged once (when the engine emits them) and linked to their datagram(s) by `dgram_id`;
 the output header record is written when the datagram is flushed, so it may follow its message
 records, and MD gets one header record per destination copy (all with the same `dgram_id`). Every PCIe write that changes
