@@ -475,6 +475,16 @@ mkbar dbar10 $ID $(printf '0x%04x0003' $MAJOR)
 out=$(timeout 10 "$TOOL" --fake-bar dbar10 --fake-dma --ka-ms 20 --follow --duration 0.5 -o /dev/null 2>&1); rc=$?
 [ $rc = 0 ] && ! grep -qE 'abort|ERROR' <<< "$out" && pass "DMA: idle for 25 keep-alive periods: still alive" || fail "DMA idle keep-alive" "rc $rc: $out"
 
+# 15. Start-up: the log DMA is on well inside the FIFO's ~20 ms at load (fake card: no hugepages, so
+#     this checks the order and the report, not the real ring's time; R3 measures that on the card).
+mkbar dbar12 $ID $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 10 "$TOOL" --fake-bar dbar12 --fake-dma --fake-fifo recs --startup-timing -o /dev/null 2>&1); rc=$?
+ms=$(sed -n 's/.*log DMA on \([0-9.]*\) ms after start.*/\1/p' <<< "$out")
+if [ $rc = 0 ] && [ -n "$ms" ] && python3 -c "import sys; sys.exit(0 if float('$ms') < 10 else 1)" \
+   && grep -q 'startup .* log DMA enabled (EN)$' <<< "$out" && grep -q 'startup .* engine quiesced$' <<< "$out"; then
+  pass "DMA: start-up report; EN ${ms} ms after start (< 10)"
+else fail "DMA start-up" "rc $rc, '$ms': $(grep -E 'startup|log DMA on' <<< "$out" | head -8)"; fi
+
 # 11. Optional: a real log of this component (e.g. exsim's), pushed through the fake FIFO.
 if [ -n "$REAL" ]; then
   head -c $((64 * 200000)) "$REAL" > real

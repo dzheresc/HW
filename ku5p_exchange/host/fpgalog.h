@@ -88,6 +88,17 @@ struct Target {
 
 inline const Target* g_target = nullptr;  // set by run(); used by fmt_record()
 
+// Start-up timing (--startup-timing): phases from run()'s start to the log DMA's EN. Under load
+// the card's FIFO (~4k records) covers only ~20 ms, so this has to stay short.
+inline uint64_t mono_ns() {
+  timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_nsec);
+}
+inline uint64_t g_t0_ns = 0;
+inline std::vector<std::pair<const char*, uint64_t>> g_phases;
+inline void startup_mark(const char* what) { g_phases.push_back({what, mono_ns()}); }
+
 // Names of the log registers shared by both designs ("" = not one of them).
 inline std::string log_reg_name(uint32_t off) {
   switch (off) {
@@ -750,7 +761,7 @@ struct StdoutWriter {
 
 struct Options {
   std::string bdf, out, fake_bar, fake_fifo;
-  bool decode = false, follow = false, quiet = false, clear = false, stats = false, strict = false;
+  bool decode = false, follow = false, quiet = false, clear = false, stats = false, strict = false, startup_timing = false;
   int enable = -1;  // LOG_CTRL enable mask to write (-1 = leave)
   int expect_major = -1;
   uint32_t batch = 256, visible = 0, drop_every = 0, preload = 0;
@@ -773,6 +784,7 @@ inline void usage(const Target& t) {
                "  --decode      also decode to stdout when -o is given\n"
                "  --follow      keep polling until Ctrl-C / --duration (default: drain once and exit)\n"
                "  --strict      records dropped before the drainer started also give rc 1\n"
+               "  --startup-timing  print where the time from start to the log DMA's EN went\n"
                "  --batch N     PIO: at most N records per LOG_COUNT read (256)\n"
                "  --transport T auto (default: DMA if the card has it, else PIO) | pio | dma\n"
                "  --ring-mb N   DMA ring size, 2..128 MB, even (16); root, hugepages, no IOMMU\n"
@@ -814,9 +826,17 @@ inline std::unique_ptr<Bar> open_bar(const Target& t, const std::string& bdf_in,
   }
   std::string bdf = bdf_in;
   if (!bdf.empty() && bdf.find(':') == bdf.rfind(':')) bdf = "0000:" + bdf;
-  auto all = scan(t);
   char pid[16];
   std::snprintf(pid, sizeof pid, "%04x:%04x", t.vendor, t.device);
+  if (!bdf.empty()) {  // -d: check that one function instead of scanning the bus (start-up time)
+    std::string b = "/sys/bus/pci/devices/" + bdf;
+    if (std::strtoul(read1(b + "/vendor").c_str(), nullptr, 16) != t.vendor ||
+        std::strtoul(read1(b + "/device").c_str(), nullptr, 16) != t.device)
+      die(bdf + " is not a " + t.design + " device (wrong PCI ID or not present)");
+    bar.reset(new SysfsBar(bdf));
+    return bar;
+  }
+  auto all = scan(t);
   if (bdf.empty()) {
     if (all.empty()) die("no " + std::string(t.design) + " device (PCI ID " + pid + ") found");
     if (all.size() > 1) {
@@ -877,6 +897,7 @@ class DmaRing {
     }
     if (shift != 21) die("log DMA ring: hugepage blocks are 2 MB");
     size_t pages = nblocks + 1;  // + the writeback page
+    startup_mark("ring setup start");
     long freep = std::strtol(read1("/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages").c_str(), nullptr, 10);
     if (freep < long(pages)) {  // ask for more (root), as k7cap
       long have = std::strtol(read1("/proc/sys/vm/nr_hugepages").c_str(), nullptr, 10);
@@ -885,6 +906,7 @@ class DmaRing {
         std::fclose(f);
       }
     }
+    startup_mark("hugepage pool checked");
     bytes_ = pages * kHuge;
     int fd = -1;
     struct statfs sf;
@@ -912,14 +934,23 @@ class DmaRing {
       die("cannot map " + std::to_string(pages) + " x 2 MB hugepages for the log DMA ring (see /proc/meminfo; --ring-mb or --transport pio)");
     base_ = static_cast<uint8_t*>(p);
     hugepages_ = true;
-    std::memset(base_, 0, bytes_);
+    startup_mark("ring mapped (hugetlbfs file, pre-faulted)");
+    // The ring itself is not cleared: the host only reads below a head the card wrote back, and
+    // MAP_POPULATE has faulted every page in (a new file's pages come zeroed from the kernel; a
+    // reused file keeps its pages, so a restart costs no zeroing). Only the head writeback word
+    // must be 0 before EN: a reused file holds the last session's head.
+    stat_ = base_ + size_t(nblocks) * kHuge;
+    __atomic_store_n(reinterpret_cast<uint64_t*>(stat_), uint64_t(0), __ATOMIC_RELEASE);
+    int pm = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (pm < 0) die("open /proc/self/pagemap");
     for (size_t i = 0; i < pages; i++) {
-      uint64_t pa = phys(base_ + i * kHuge);
-      if (phys(base_ + i * kHuge + kHuge - 4096) != pa + kHuge - 4096) die("hugepage not physically contiguous");
+      uint64_t pa = phys(pm, base_ + i * kHuge);
+      if (phys(pm, base_ + i * kHuge + kHuge - 4096) != pa + kHuge - 4096) { close(pm); die("hugepage not physically contiguous"); }
       if (i < nblocks) bus_.push_back(pa);
       else stat_bus_ = pa;
     }
-    stat_ = base_ + size_t(nblocks) * kHuge;
+    close(pm);
+    startup_mark("physical addresses (pagemap)");
   }
   ~DmaRing() {
     if (hugepages_) munmap(base_, bytes_);
@@ -937,12 +968,9 @@ class DmaRing {
   const std::string& file() const { return file_; }
 
  private:
-  static uint64_t phys(const void* v) {
-    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) die("open /proc/self/pagemap");
+  static uint64_t phys(int fd, const void* v) {
     uint64_t va = reinterpret_cast<uint64_t>(v), ent = 0;
     ssize_t n = pread(fd, &ent, 8, off_t(va / 4096 * 8));
-    close(fd);
     if (n != 8) die("read /proc/self/pagemap");
     if (!(ent >> 63) || (ent & ((uint64_t(1) << 55) - 1)) == 0) die("pagemap gives no physical address (run as root)");
     return (ent & ((uint64_t(1) << 55) - 1)) * 4096 + (va & 4095);
@@ -1141,6 +1169,7 @@ inline uint32_t parse_enable(const std::string& s) {
 
 inline int run(const Target& t, int argc, char** argv) {
   g_target = &t;
+  g_t0_ns = mono_ns();
   Options o;
   bool list = false;
   try {
@@ -1152,6 +1181,7 @@ inline int run(const Target& t, int argc, char** argv) {
       else if (a == "--decode") o.decode = true;
       else if (a == "--follow") o.follow = true;
       else if (a == "--strict") o.strict = true;
+      else if (a == "--startup-timing") o.startup_timing = true;
       else if (a == "--quiet" || a == "-q") o.quiet = true;
       else if (a == "--list") list = true;
       else if (a == "--clear") o.clear = true;
@@ -1202,6 +1232,7 @@ inline int run(const Target& t, int argc, char** argv) {
 
     // Identify the design before touching the FIFO (a LOG_DATA read pops a record).
     uint32_t ver = identify(*bar, t, o.expect_major);
+    startup_mark("device opened and identified");
     if (o.stats) {  // read-only: no FIFO access, no writes
       if (!t.stats) die(std::string("--stats: no counter map for ") + t.design + " yet");
       if (o.clear || o.enable >= 0) die("--stats cannot be combined with --clear / --enable");
@@ -1218,6 +1249,7 @@ inline int run(const Target& t, int argc, char** argv) {
     if (flock(lock_fd, LOCK_EX | LOCK_NB) < 0)
       die("another drainer (exlog/trlog) holds " + lock_path + " for this card; only one may read the log FIFO");
     // (the lock is released when the process exits)
+    startup_mark("drainer lock");
 
     // Optional control writes (the FPGA logs every one as kind 0x20 code 0x0100).
     if (o.enable >= 0 || o.clear) {
@@ -1233,6 +1265,7 @@ inline int run(const Target& t, int argc, char** argv) {
     // A card left with the DMA on (a drainer that went away): stop it first, for PIO too, since
     // LOG_DATA reads 0 while the DMA is on or busy. We hold the drainer lock, so it is nobody's.
     if (has_ldma) ldma_quiesce(*bar, t.tool);
+    startup_mark("engine quiesced");
     std::unique_ptr<DmaRing> ring;
     if (use_dma) {
       try {
@@ -1251,6 +1284,13 @@ inline int run(const Target& t, int argc, char** argv) {
     if (o.interval_us < 0) o.interval_us = use_dma ? 100 : 1000;
 
     uint32_t ctrl = bar->rd(R_LOG_CTRL), drops0 = bar->rd(R_LOG_DROPS), seq0 = bar->rd(R_LOG_SEQ);
+    // EN as early as possible: under load the card's FIFO covers ~20 ms; everything not needed for
+    // the engine (the output file, the summary text) comes after
+    std::unique_ptr<DmaSession> sessp;
+    if (use_dma) {
+      sessp.reset(new DmaSession(*bar, *ring, o.ka_ms));
+      startup_mark("log DMA enabled (EN)");
+    }
     if (!o.quiet) {
       std::string en;
       for (int i = 0; i < 9; i++)
@@ -1265,6 +1305,16 @@ inline int run(const Target& t, int argc, char** argv) {
                       o.ka_ms);
       std::fprintf(stderr, "%s: %s on %s, VERSION 0x%08x, LOG_CTRL 0x%08x (kinds %s), LOG_DROPS %u, LOG_SEQ %u, transport %s\n",
                    t.tool, t.design, bar->where().c_str(), ver, ctrl, en.empty() ? "none" : en.c_str(), drops0, seq0, tr);
+    }
+    if (use_dma && !o.quiet && !g_phases.empty())
+      std::fprintf(stderr, "%s: log DMA on %.2f ms after start\n", t.tool, (g_phases.back().second - g_t0_ns) / 1e6);
+    if (o.startup_timing) {
+      uint64_t prev = g_t0_ns;
+      for (auto& ph : g_phases) {
+        std::fprintf(stderr, "%s: startup %8.3f ms (+%7.3f) %s\n", t.tool, (ph.second - g_t0_ns) / 1e6,
+                     (ph.second - prev) / 1e6, ph.first);
+        prev = ph.second;
+      }
     }
 
     FILE* out = nullptr;
@@ -1387,7 +1437,7 @@ inline int run(const Target& t, int argc, char** argv) {
       // logdma.md "Polling contract": consume [tail, head) from host memory and publish the
       // position; the session's keep-alive thread returns it to the card through LDMA_TAIL. No BAR
       // reads while records flow.
-      DmaSession sess(*bar, *ring, o.ka_ms);
+      DmaSession& sess = *sessp;
       const uint64_t rb = ring->ring_bytes();
       uint64_t tail = 0;
       auto bad_head = [&](uint64_t h) { return h % kRecBytes || h < tail || h - tail > rb; };
