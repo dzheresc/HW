@@ -30,6 +30,11 @@ unchanged. Port B is the k7_link responder (10.10.0.1). Port A (10.20.0.1, KU5P 
 and keeps k7_link's SFP A MAC, 02:4B:37:00:00:6E: the exchange's reset MD destination for
 lane 1 depends on it.
 
+The top parameter `TRADER_PORT` ("A", the default above, or "B") picks the cage that carries the trader. "B"
+swaps the cages: the trader on SFP B (10.10.0.1, MAC 02:4B:37:00:01:01, heartbeat ARP and EX_IP reset value
+10.10.0.2, e.g. zlab ens6d1 for exsim + oec), the k7_link responder on SFP A. Each cage keeps its own MAC,
+IP and k7_link status registers; the BAR0 map is the same. `TRADER_PORT=B ./timed_build.sh ...` builds it.
+
 ```
 SFP A RX -> MAC (no frame FIFO) -> async FIFO (rx -> tx clock) -+-> tr_rx -> buffer -> core boundary -> strategy core
                                                                 +-> frame FIFO -> k7_link responder + ARP heartbeat --+
@@ -196,6 +201,7 @@ LOG_DATA takes 32-bit reads only.
 
     numactl --cpunodebind=1 --membind=1 sh sim/run_sim.sh          # PASS
     ./timed_build.sh k7_trader 2024.2 1 upgrade_ip build           # from the HW root: build/top.bit, top.bin
+    TRADER_PORT=B ./timed_build.sh k7_trader 2024.2 1 build        # the trader on SFP B (zlab ens6d1)
 
 `sim/tb_trader.sv` runs trader_port + tr_shell against a peer MAC. It covers an ARP reply; `'Q'`
 -> order with every byte and the IP checksum checked; position from a fill; buy and sell;
@@ -206,3 +212,34 @@ first message, all kinds present, PCIe writes logged, a stats record).
 
 Load (phase 5, volatile over JTAG; tell R3 first): as k7_link, `program.tcl` with
 `build/top.bit`.
+
+## Hardware results (2026-11-30, TRADER_PORT=B, exsim + oec flow + oec md on zlab ens6d1)
+
+The K7 loaded over JTAG with the port-B build of a27d5d1 (before the fixes on this branch); exsim, oec and
+simcheck from main 4b6e988 (static, built on the VM); trctl / trlog on oldgamer; trader config as
+trading_sim's default.conf (rate 2/ms, ack 1 ms, sym 0 fv 12060, sym 1 fv 12035, edge 2, clip 5, max_pos 30).
+
+- **Run 1** (40 s flow, 500 msg/s): 14 orders, all acked and filled (qty 60), positions +30 / -30 = max_pos;
+  73,651 MD datagrams, 0 gaps; trlog 315,356 records, 0 seq gaps, 0 drops. `simcheck --t2t-scale k7
+  --stall-ms 0`: PASS, all invariants.
+- **Run 4** (fresh load; trlog started before the config; KILL on before the flow, released ~6 s in):
+  36,538 MD messages while killed and 0 orders; the first order 70 ns after the KILL=0 write (the release
+  re-evaluates every symbol). simcheck PASS, all invariants. One of two orders fired back to back by the
+  release never reached exsim (a timeout; zlab IpInHdrErrors +1): the back-to-back IPv4 checksum bug fixed
+  on this branch.
+- simcheck needs one session per card load: positions, MD / OE sequence state and the parameter timeline
+  (from the log) carry over between exsim runs otherwise.
+
+**Tick-to-trade.** The card's T2T counter (MD frame first beat after the CDC to the order's first beat to
+the MAC) gave 41 / 60 / 47.9 cycles min / max / mean (262 / 384 / 306 ns) on hardware against 29 / 41 / 31.5
+in simulation. It is the same measurement point; the difference is the datagram shape. The simulation sends
+one message per MD datagram, exsim up to four, and the shell holds a frame until its FCS (+4 cycles per
+extra 32-byte message) while the core works through the earlier messages first:
+
+| orders | datagram | t2t (cycles) |
+|---|---|---|
+| 1 | 4-message snapshot, the firing Q first | 29 + 12 (FCS hold) = 41 |
+| 10 | 'A' add, then the firing 'Q' | 29 + 4 (hold) + ~13 (the 'A' first) = 46-47 |
+| 2 | 4-message snapshot, the firing Q second | 29 + 12 + ~17 (one Q evaluation) = 58-60 |
+
+Hold-until-FCS stays (a safety property); a faster skip of 'A' / 'X' / 'E' in the core is on the HLS backlog.
