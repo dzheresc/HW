@@ -214,7 +214,7 @@ module tb_logdma;
         end
     endtask
     // ---------------- ABORT / keep-alive (logdma.md "Abort and keep-alive") ----------------
-    integer a1, a2, p0, nt0, ka_t;  reg [511:0] pr;  reg mid;
+    integer a1, a2, p0, nt0, ka_t, nbusy_rd;  reg [511:0] pr;  reg mid, rd_busy;
     task wait_idle(input string what);
         integer w;
         begin
@@ -246,6 +246,7 @@ module tb_logdma;
             wr(12'h100, 32'd1);  rd(12'h100, v);  if (v[0]) fail("EN set after ABORT without RESET");
             rd(12'h104, v);  if (v[1]) fail("EN write after ABORT made it BUSY");
             stat_h = data_tx;  consume(100000);                       // host takes the ring up to HEAD
+            @(negedge uclk); rd_count = 1; @(negedge uclk); rd_count = 0; repeat (4) @(negedge uclk);
             pio_rec(pr);                                              // the FIFO is for the next reader (PIO)
             if (pr[159:128] != last_seq + a1 + 1) fail($sformatf("PIO seq %0d after abort, want %0d (+%0d discarded)", pr[159:128], last_seq + a1 + 1, a1));
             gaps = gaps + (pr[159:128] - last_seq - 1);  last_seq = pr[159:128];  last_tag = pr[255:224];  nrec = nrec + 1;
@@ -305,12 +306,17 @@ module tb_logdma;
             if (nrec != 3000 || drops != 0) fail($sformatf("steady: %0d records, %0d drops", nrec, drops));
             // EN stop / restart every 80 cycles while records flow (EN = 0 drains, EN = 1 resumes): no loss,
             // no duplicate, seq contiguous (check_rec), every record still delivered
-            pgap = 2;  ptarget = npush + 1500;
+            pgap = 2;  ptarget = npush + 1500;  nbusy_rd = 0;
             for (i = 0; i < 200; i = i + 1) begin
                 t0 = $time;  wr(12'h100, i % 2);
+                if (i % 2 == 0) begin                 // a LOG_DATA read right after EN = 0: 0 and no pop while BUSY
+                    @(negedge uclk); rd_data = 1; rd_busy = dma.busy; @(negedge uclk); rd_data = 0; @(negedge uclk);
+                    if (rd_busy) begin nbusy_rd = nbusy_rd + 1; if (log_rdata != 0) fail("LOG_DATA not 0 right after EN = 0 (BUSY)"); end
+                end
                 consume(8);
                 while ($time - t0 < 80 * 4) @(negedge uclk);
             end
+            if (nbusy_rd < 50) fail($sformatf("only %0d of the 100 reads after EN = 0 hit BUSY", nbusy_rd));
             wr(12'h100, 32'd1);
             run_until(4500, 2000);
             if (nrec != 4500 || drops != 0) fail($sformatf("EN stop/restart: %0d records, %0d drops", nrec, drops));
