@@ -5,9 +5,13 @@
 #   noleds: leave the six user LEDs undriven
 # Outputs: build/top.bit, build/top.ltx, and the flash image(s) build/top*.bin
 # (write_cfgmem; with dual, build/top_primary.bin and build/top_secondary.bin).
+# env: ALLOW_TIMING_FAIL=1 writes the bitstream even if timing fails (bring-up only; BUILD DONE then
+# says TIMING FAILED (overridden)). Earlier outputs are deleted at the start.
 set d [file normalize [file dirname [info script]]]
 cd $d
 file mkdir build
+# no image of an earlier build may survive a failed (or gated) one
+file delete -force {*}[glob -nocomplain build/top.bit build/top.ltx build/top*.bin build/top*.prm]
 set dual [expr {[lsearch $argv dual] >= 0}]
 set leds [expr {[lsearch $argv noleds] < 0}]
 create_project -in_memory -part xcku5p-ffvb676-1-e
@@ -59,16 +63,23 @@ set ncrit [regexp -all -line {^\S.*\s+Critical\s} $cdcs]
 puts "CDC CHECK: bus skew violations $nviol, report_cdc Critical lines $ncrit (build/bus_skew.rpt, build/cdc.rpt)"
 if {$nviol > 0} { error "CDC CHECK: $nviol bus skew violations (build/bus_skew.rpt)" }
 if {[regexp {No bus skew paths found} $bs]} { error "CDC CHECK: a set_bus_skew constraint has no paths (build/bus_skew.rpt)" }
-# Timing gate: no bitstream from a design that fails setup or hold, unless ALLOW_TIMING_FAIL=1
-# (bring-up only; the run then says so)
+# Timing gate: no bitstream unless every timing constraint is met (setup, hold, recovery/removal,
+# pulse width: report_timing_summary's own verdict) and WNS/WHS are numbers, unless
+# ALLOW_TIMING_FAIL=1 (exactly "1"; bring-up only: the run then says so, also on BUILD DONE).
+set tsum [report_timing_summary -no_detailed_paths -return_string]
 set wns [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]
 set whs [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -hold]]
-puts "TIMING WNS $wns WHS $whs"
-if {$wns < 0 || $whs < 0} {
+set tmet [regexp {All user specified timing constraints are met} $tsum]
+set tnum [expr {[string is double -strict $wns] && [string is double -strict $whs]}]
+puts "TIMING WNS $wns WHS $whs, constraints [expr {$tmet ? {met} : {NOT met}}]"
+set tnote ""
+if {!$tnum || !$tmet || $wns < 0 || $whs < 0} {
+  set why [expr {$tnum ? "WNS $wns, WHS $whs, constraints [expr {$tmet ? {met} : {NOT met (incl. pulse width)}}]" : "no timing numbers (unconstrained?)"}]
   if {[info exists env(ALLOW_TIMING_FAIL)] && $env(ALLOW_TIMING_FAIL) eq "1"} {
-    puts "WARNING timing FAILED (WNS $wns, WHS $whs): bitstream written anyway because ALLOW_TIMING_FAIL=1"
+    puts "WARNING timing FAILED ($why): bitstream written anyway because ALLOW_TIMING_FAIL=1"
+    set tnote "  TIMING FAILED (overridden)"
   } else {
-    error "timing FAILED (WNS $wns, WHS $whs): no bitstream (see build/timing.rpt; ALLOW_TIMING_FAIL=1 overrides)"
+    error "timing FAILED ($why): no bitstream (see build/timing.rpt; ALLOW_TIMING_FAIL=1 overrides)"
   }
 }
 set fp [open build/pins.txt w]
@@ -96,4 +107,4 @@ if {$sz > 11534336} {
 } else {
   puts "SIZE: $sz bytes, [expr {11534336 - $sz}] spare in the (shelved) MultiBoot update slot 11534336"
 }
-puts "BUILD DONE  part $part  dual $dual  WNS $wns  WHS $whs"
+puts "BUILD DONE  part $part  dual $dual  WNS $wns  WHS $whs$tnote"
