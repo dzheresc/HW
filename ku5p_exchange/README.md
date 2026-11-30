@@ -115,7 +115,17 @@ the same way.
 Built on ku5p_10g (`rtl/top.v`, `qsfp10g.v`, `link_port.v`): PCIe endpoint, flash SPI and REBOOT
 unchanged (pcie_cq_pio.v, spi_regs.v, fpga_reboot.v are byte-identical to ku5p_pcie's), the 4 QSFP lanes
 with their MAC + ARP/ping/UDP-7 responders, the BAR0 map below 0xE00. ku5p_10g's latency generator is
-removed; 0xE00..0xFFC is the trading map above. VERSION 0x00100000, MAGIC "EXCH".
+removed; 0xE00..0xFFC is the trading map above. VERSION 0x00100001 (0x00100000 before the log DMA),
+MAGIC "EXCH".
+
+**Log DMA (v2 log transport, `rtl/ex_logdma.v`, BAR0 0x100..0x17F).** The register block, ring and host
+contract are in [doc/logdma.md](doc/logdma.md) (shared with k7_trader). ex_logdma runs on the PCIe user
+clock and takes whole records from ex_log's user-clock FIFO (the one the PIO reads drain) into an
+8-record buffer, then writes them to the host ring as RQ memory writes of up to min(MPS, 256 B) (4
+records at MPS 256, 2 at 128), never across an MPS-aligned boundary, followed by an 8-byte head
+writeback. With EN = 0 (reset) the card is v1 PIO; while EN or BUSY, `LOG_DATA` reads 0. STALLS counts
+episodes (the writer starting to wait for ring space). The engine resets with the register block and
+on a PCIe link reset (`user_reset`). The RQ interface is otherwise unused; RC stays tied off.
 
 ```
 lane RX (MAC, frame FIFO) -> lane->core FIFO -> ex_rx (lanes 1, 2) -> ex_merge (sessions, CTRL) -> ex_tap
@@ -175,13 +185,22 @@ RX frame FIFO, its internal clock crossing, the lane->core FIFO, the merge's 2 c
 engine (cosim average 21) and the back end's datagram close + header add up; not yet optimised (v2:
 cut-through RX, a 1-cycle merge). Outputs caused by a CTRL input (CLEAR's 'C' 'K') have aux 0.
 
-**Simulation** (`sim/run_sim.sh [tb_front|tb_pcie|tb_reboot|tb_ex]`, Docker, see its header; needs the
-packaged HLS IP for tb_ex):
+**Simulation** (`sim/run_sim.sh [tb_name]`, one TB per call or all without an argument, Docker, see its
+header; needs the packaged HLS IP for tb_ex and tb_model):
+- `tb_logdma`: ex_log + ex_logdma against an RQ sink and a host model (3 scrambled 4 KB blocks, one
+  above 4 GB), MPS 256 and 128: every TLP's address, size, MPS boundary and no-overwrite against TAIL,
+  head writebacks (= data bytes sent before them), ring records byte-identical to what was pushed with
+  log_seq gaps = LOG_DROPS, many ring passes with random RQ backpressure, a stalled host (ring full,
+  STATUS[3], STALLS, FIFO drops), LOG_DATA 0 while EN, EN = 0 drain / final head / HEAD register, PIO
+  continuing at the next log_seq, LOG_CLEAR during DMA (no marker in the ring). PASS; mutants (no flow
+  control, no MPS boundary, DMA port open during a LOG_CLEAR drain, PIO not gated, no block wrap) each
+  FAIL.
 - `tb_front`: ex_rx x2 + ex_merge with frames at the MAC tap: every drop code (0x0110..0x0116) and its
   record, sessions (heartbeat creation, reuse, the 17th key), the whole-datagram FIFO-full drop, CTRL, the
   CLEAR hold and the renumbering at the epoch beat, the RX timestamp. PASS.
 - `tb_pcie`, `tb_reboot`: gate 2 of architecture.md: ku5p_pcie's tb.v against this BAR0 decode (spi_regs
-  ORed with ex_regs; all ku5p_pcie checks plus VERSION, FEAT, REBOOT signature, MAGIC, a reserved offset)
+  ORed with ex_regs and ex_logdma; all ku5p_pcie checks plus VERSION, FEAT, REBOOT signature, MAGIC, a
+  reserved offset, LDMA_ID, an LDMA register write / read back)
   and ku5p_pcie's tb_reboot on this fpga_reboot.v. PASS.
 - `tb_ex`: ex_core with the HLS match_engine RTL, the MMCM, and a real link_port MAC per lane against a
   verilog-ethernet peer MAC: an order and a crossing IOC (every OE response frame and both MD copies byte

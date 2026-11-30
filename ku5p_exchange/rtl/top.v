@@ -73,18 +73,21 @@ module top #(
   wire [DATA_W-1:0] cq_tdata;  wire [NDW-1:0] cq_tkeep;  wire cq_tlast, cq_tvalid, cq_tready;
   wire [87:0]       cq_tuser;
   wire [DATA_W-1:0] cc_tdata;  wire [NDW-1:0] cc_tkeep;  wire cc_tlast, cc_tvalid;  wire [3:0] cc_tready;
+  wire [255:0] rq_tdata;  wire [7:0] rq_tkeep;  wire rq_tlast, rq_tvalid;  wire [61:0] rq_tuser;  wire [3:0] rq_tready;
+  wire [1:0]  max_payload;  wire [15:0] func_status;
   wire [5:0] ltssm;  wire [1:0] cur_speed;  wire [2:0] neg_width;
   wire       pwr_chg;
   wire       phy_rdy;
 
-  // Unlisted inputs (RQ, MSI, cfg_mgmt, ...) are tied low by synthesis.
+  // Unlisted inputs (MSI, cfg_mgmt, ...) are tied low by synthesis. RQ: the log DMA (ex_logdma, posted
+  // writes only, so RC is never used).
   pcie_ku pcie (
     .pci_exp_txp(pci_exp_txp), .pci_exp_txn(pci_exp_txn),
     .pci_exp_rxp(pci_exp_rxp), .pci_exp_rxn(pci_exp_rxn),
     .user_clk(user_clk), .user_reset(user_reset), .user_lnk_up(user_lnk_up),
 
-    .s_axis_rq_tdata({DATA_W{1'b0}}), .s_axis_rq_tkeep({NDW{1'b0}}), .s_axis_rq_tlast(1'b0),
-    .s_axis_rq_tuser(62'd0), .s_axis_rq_tvalid(1'b0), .s_axis_rq_tready(),
+    .s_axis_rq_tdata(rq_tdata), .s_axis_rq_tkeep(rq_tkeep), .s_axis_rq_tlast(rq_tlast),
+    .s_axis_rq_tuser(rq_tuser), .s_axis_rq_tvalid(rq_tvalid), .s_axis_rq_tready(rq_tready),
     .m_axis_rc_tdata(), .m_axis_rc_tkeep(), .m_axis_rc_tlast(), .m_axis_rc_tuser(),
     .m_axis_rc_tvalid(), .m_axis_rc_tready(1'b1),
 
@@ -96,6 +99,7 @@ module top #(
     .pcie_cq_np_req(2'b11),          // no NP flow control from the user side
     .pcie_cq_np_req_count(),
 
+    .cfg_max_payload(max_payload), .cfg_function_status(func_status),
     .cfg_ltssm_state(ltssm), .cfg_current_speed(cur_speed), .cfg_negotiated_width(neg_width),
     .cfg_dsn(64'h0000_0002_0000_0EE1),
     .cfg_link_training_enable(1'b1),
@@ -124,8 +128,10 @@ module top #(
   assign dbg0 = {cq_cnt, cc_cnt, pb_cnt, cq_tvalid, cq_tready, cc_tvalid, cc_tready[0], 1'b0, pio_state};
   wire        bus_ack;  wire [31:0] bus_rdata, spi_rdata;
   reg  [31:0] q_rdata = 32'd0;
-  wire [31:0] ex_rdata;
-  assign bus_rdata = spi_rdata | q_rdata | ex_rdata;   // spi_regs returns 0 for 0xC00..0xFFC; ex_regs 0 outside 0xE00..0xFFC
+  wire [31:0] ex_rdata, ldma_rdata;
+  // spi_regs returns 0 for 0x030..0x0F8, 0x100..0x3FC and 0xC00..0xFFC; ex_regs 0 outside 0xE00..0xFFC;
+  // ex_logdma 0 outside 0x100..0x17F
+  assign bus_rdata = spi_rdata | q_rdata | ex_rdata | ldma_rdata;
   reg         ack_to_pcie;
 
   pcie_cq_pio #(.DATA_W(DATA_W)) pio (
@@ -211,7 +217,7 @@ module top #(
                              user_lnk_up, neg_width, 2'b00, cur_speed, 2'b00, ltssm};
 
   // user_clk is 250 MHz here: reset SCK half period 8 -> 15.6 MHz (as on the K7)
-  spi_regs #(.ID(32'h4B555043), .VERSION(32'h00100000), .FEAT(FEAT), .HALF_RESET(8'd8)) regs (
+  spi_regs #(.ID(32'h4B555043), .VERSION(32'h00100001), .FEAT(FEAT), .HALF_RESET(8'd8)) regs (
     .clk(user_clk), .rst(por),
     .req(r_req), .we(r_we), .addr(r_addr), .wdata(r_wdata), .ack(bus_ack), .rdata(spi_rdata),
     .link_status(link_status),
@@ -299,6 +305,7 @@ module top #(
   // 0xE00..0xFFC: the trading registers (ex_core / ex_regs, ku5p_exchange/README.md)
   // ku5p_exchange shell: lane taps / aux TX ports between qsfp10g and ex_core
   wire [3:0]   lane_txclk, lane_txrst, x_av, x_ar, x_al, x_rb, x_rl, x_ru;
+  wire         log_pio_off, log_dm_valid, log_dm_rec, log_dm_pop;  wire [511:0] log_dm_data;
   wire [255:0] x_ad, x_rd, x_rts;  wire [31:0] x_ak, x_rk;  wire [63:0] x_ts;  wire core_clk;
   reg  [31:0] qctrl = {5'd0, 1'b0, 1'b0, 1'b0, 5'b11000, 3'd0, 4'd0, 4'd0, 4'd0, 1'b0};
   wire [31:0] q_stat, q_txhz;
@@ -368,7 +375,21 @@ module top #(
     .a_tdata(x_ad), .a_tkeep(x_ak), .a_tvalid(x_av), .a_tready(x_ar), .a_tlast(x_al),
     .r_tdata(x_rd), .r_tkeep(x_rk), .r_beat(x_rb), .r_tlast(x_rl), .r_tuser(x_ru), .r_ts(x_rts),
     .ts_cyc(x_ts), .addr_cfg(addr_cfg), .port_st(port_st),
-    .uclk(user_clk), .urst(por), .req(r_req), .we(r_we), .addr(r_addr), .wdata(r_wdata), .rdata(ex_rdata)
+    .uclk(user_clk), .urst(por), .req(r_req), .we(r_we), .addr(r_addr), .wdata(r_wdata), .rdata(ex_rdata),
+    .log_pio_off(log_pio_off), .log_dm_valid(log_dm_valid), .log_dm_data(log_dm_data), .log_dm_rec(log_dm_rec),
+    .log_dm_pop(log_dm_pop)
+  );
+
+  // ---------------- v2 log DMA (BAR0 0x100..0x17F, doc/logdma.md) ----------------
+  // Reset with the register block (por) and on a PCIe link reset (user_reset): a TLP half sent when
+  // the link drops is abandoned, and the host sets the ring up again.
+  ex_logdma u_ldma (
+    .clk(user_clk), .rst(por | user_reset),
+    .req(r_req), .we(r_we), .addr(r_addr), .wdata(r_wdata), .rdata(ldma_rdata),
+    .max_payload(max_payload), .bme(func_status[2]),
+    .s_valid(log_dm_valid), .s_data(log_dm_data), .s_rec(log_dm_rec), .s_pop(log_dm_pop), .pio_off(log_pio_off),
+    .rq_tdata(rq_tdata), .rq_tkeep(rq_tkeep), .rq_tlast(rq_tlast), .rq_tvalid(rq_tvalid), .rq_tuser(rq_tuser),
+    .rq_tready(rq_tready[0])
   );
 
 `ifdef BOARD_LEDS
