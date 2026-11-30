@@ -156,7 +156,7 @@ Event codes:
 | 0x30 | 9 | cancel rejected (not `'R'`), order kept | token / sym / rejects so far / reason, J symbol, ref |
 | 0x30 | 10 | flow cleanup incomplete | open orders / 0 / 0 / never acked, cancel pending, rejected 3x, other |
 | 0x30 | 11 | non-MD datagram on the MD port | bytes / count / src ip / magic, version |
-| 0x30 | 12 | receive socket dropped datagrams (kernel, buffer full) | new drops / 0 / total |
+| 0x30 | 12 | receive socket dropped datagrams (kernel, buffer full): OE session (flow, batch, orders) and md | new drops / 0 / total |
 | 0x30 | 13 | duplicate OE response datagram dropped (1..1024 behind the expected seq) | expected / count / seq / header words |
 | 0x30 | 14 | OE response seq restart (more than 1024 behind): resynced and processed | expected / count / seq / header words |
 | 0x40 | 1 | flow stats (every --stats-ms) | open / 0 / elapsed ms / O, X, A, E, C, J, fill qty, timeouts |

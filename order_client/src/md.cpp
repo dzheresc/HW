@@ -229,7 +229,12 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
     const uint64_t t = sl->t;
     const uint32_t sip = sl->ip;
     const uint16_t sport = sl->port;
-    sock_drops = sl->drops;
+    if (sl->drops != sock_drops) {  // datagrams the kernel dropped before the receiver read them
+      g_log.event(tp::kLogError, kErrSockDrop, sl->drops - sock_drops, 0, sl->drops);
+      if (!top) fprintf(stderr, "oec md: receive socket dropped %u datagrams (buffer full; total %u)\n",
+                        sl->drops - sock_drops, sl->drops);
+      sock_drops = sl->drops;
+    }
     if (r > 0) memcpy(buf, sl->buf, size_t(r));
     rx.pop();
     if (r < 0) {
