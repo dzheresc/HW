@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
@@ -25,8 +26,10 @@
 #include <ctime>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../include/trading_proto.h"
@@ -298,6 +301,7 @@ class FakeBar : public Bar {
   bool dma = false;
   uint32_t dma_burst = 0;
   uint64_t dma_bad_head_at = 0;
+  uint64_t dma_arrive_ns = 0;  // --fake-arrive-us: one record per this many ns (0 = `visible` per step)
   bool fake() const override { return true; }
   void tick() override {
     apply_due();
@@ -317,11 +321,7 @@ class FakeBar : public Bar {
       ka_t_ = now_ns();
       return;  // state only: the old engine's buffer is not modelled
     }
-    uint32_t ka = p_[L_KA / 4] & 0xFFFF;
-    if (en_ && ka && now_ns() - ka_t_ > uint64_t(ka) * 1000000) {
-      ka_exp_ = true;
-      abort_now();
-    }
+    ka_check();
     if (wb_pend_) {  // (1) the head of the previous step's data
       uint64_t sa = uint64_t(p_[L_STAT_HI / 4]) << 32 | p_[L_STAT_LO / 4];
       uint64_t h = dhead_;
@@ -349,18 +349,47 @@ class FakeBar : public Bar {
       dtlps_ += moved;
       wb_pend_ = true;
     }
-    if (en_) {  // (3)
-      arrive(visible_);
-      while (hold_.size() < 8 && head_ < fifo_.size()) {
-        hold_.push_back(fifo_[head_++]);
-        drecs_++;
-      }
+    if (en_) fill_hold();  // (3)
+  }
+  // The card's timer runs on its own: an access after the expiry time finds the engine aborted, and
+  // a late LDMA_TAIL write can't revive it (checked before the write restarts the timer).
+  void ka_check() {
+    uint32_t ka = p_[L_KA / 4] & 0xFFFF;
+    if (en_ && ka && now_ns() - ka_t_ > uint64_t(ka) * 1000000) {
+      fill_hold();  // the engine kept taking records while the host was silent
+      ka_exp_ = true;
+      abort_now();
+    }
+  }
+  // records that arrived since the last step go into the FIFO; the engine's buffer takes up to 8
+  void fill_hold() {
+    size_t k = visible_;
+    if (dma_arrive_ns) {  // records arrive on a clock, not per access
+      if (!t_arr0_) t_arr0_ = now_ns();
+      uint64_t due = (now_ns() - t_arr0_) / dma_arrive_ns;
+      k = due > n_arr_ ? size_t(due - n_arr_) : 0;
+      n_arr_ += k;
+    }
+    arrive(k);
+    while (hold_.size() < 8 && head_ < fifo_.size()) {
+      hold_.push_back(fifo_[head_++]);
+      drecs_++;
     }
   }
   void abort_now() {
     en_ = false;
     p_[L_CTRL / 4] = 0;
     aborted_ = true;
+    // the TLP on the stream is finished: its record is in the ring and in LDMA_HEAD, but no head
+    // writeback follows (so LDMA_HEAD is ahead of the written-back head, as on the card)
+    uint32_t shift = p_[L_BLKCFG / 4] & 31, nb = (p_[L_BLKCFG / 4] >> 16) & 0x7F;
+    uint64_t ring = uint64_t(nb) << shift;
+    if (!hold_.empty() && uint32_t(dhead_) - p_[L_TAIL / 4] < ring) {
+      uint64_t o = dhead_ % ring;
+      std::memcpy(reinterpret_cast<void*>(tbl_[o >> shift] + (o & ((uint64_t(1) << shift) - 1))), &hold_.front(), kRecBytes);
+      hold_.erase(hold_.begin());
+      dhead_ += kRecBytes;
+    }
     abort_recs_ += hold_.size();
     drecs_ -= hold_.size();
     hold_.clear();
@@ -369,6 +398,7 @@ class FakeBar : public Bar {
   }
   uint32_t dma_rd(uint32_t off) {
     if (!loaded_) step();
+    ka_check();
     switch (off) {
       case L_CTRL: return en_ ? kLdmaEn : 0;
       case L_STATUS:
@@ -386,6 +416,7 @@ class FakeBar : public Bar {
   }
   void dma_wr(uint32_t off, uint32_t v) {
     if (!loaded_) step();
+    ka_check();
     switch (off) {
       case L_CTRL:
         if (v & kLdmaAbort) {
@@ -472,10 +503,40 @@ class FakeBar : public Bar {
   uint32_t word_ = 0, visible_, drop_every_, last_seq_ = 0;
   int64_t seq_shift_ = 0;  // renumbering after inserted register-write records / skipped kinds
   bool en_ = false, stalled_ = false, loaded_ = false, wb_pend_ = false, aborted_ = false, ka_exp_ = false;
-  uint64_t dhead_ = 0, drecs_ = 0, dtlps_ = 0, dstalls_ = 0, abort_recs_ = 0, ka_t_ = 0;
+  uint64_t dhead_ = 0, drecs_ = 0, dtlps_ = 0, dstalls_ = 0, abort_recs_ = 0, ka_t_ = 0, t_arr0_ = 0, n_arr_ = 0;
   uint32_t hi_hold_ = 0;
   uint64_t tbl_[64] = {};
   std::vector<tp::LogRecord> hold_;  // the engine's buffer
+};
+
+// Serializes all accesses to a Bar: the DMA session's keep-alive thread writes LDMA_TAIL and reads
+// LDMA_STATUS while the main thread polls (on the card each access is one MMIO load/store anyway;
+// the fake BAR's model is not thread-safe).
+class LockedBar : public Bar {
+ public:
+  explicit LockedBar(std::unique_ptr<Bar> b) : b_(std::move(b)) {}
+  uint32_t rd(uint32_t off) override {
+    std::lock_guard<std::mutex> g(m_);
+    return b_->rd(off);
+  }
+  void wr(uint32_t off, uint32_t v) override {
+    std::lock_guard<std::mutex> g(m_);
+    b_->wr(off, v);
+  }
+  std::string where() const override { return b_->where(); }
+  void enable_bus_master() override {
+    std::lock_guard<std::mutex> g(m_);
+    b_->enable_bus_master();
+  }
+  void tick() override {
+    std::lock_guard<std::mutex> g(m_);
+    b_->tick();
+  }
+  bool fake() const override { return b_->fake(); }
+
+ private:
+  std::unique_ptr<Bar> b_;
+  std::mutex m_;
 };
 
 // ---- device selection (as fpgaflash) ---------------------------------------------------------
@@ -645,9 +706,51 @@ inline std::string fmt_record(const tp::LogRecord& r) {
 // ---- drain -----------------------------------------------------------------------------------
 inline volatile std::sig_atomic_t g_stop = 0;
 
+// Decoded output to stdout, written so that a reader that stops reading can't keep a stop request
+// from being acted on: buffered here, written with poll() and at most PIPE_BUF bytes per write()
+// (never blocks on a pipe), checking g_stop every 100 ms. Once a stop was requested, stdout gets
+// 1 s more; then the output is given up (an output error: the raw -o file stays complete).
+struct StdoutWriter {
+  std::string buf;
+  bool failed = false, timed_out = false;
+  uint64_t stop_seen_ns = 0;
+  static uint64_t now_ns() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_nsec);
+  }
+  bool line(const std::string& s) {
+    if (failed) return false;
+    buf += s;
+    buf += '\n';
+    return buf.size() < (1u << 16) || flush();
+  }
+  bool flush() {
+    size_t off = 0;
+    while (!failed && off < buf.size()) {
+      pollfd pf{1, POLLOUT, 0};
+      int r = poll(&pf, 1, 100);
+      if (r < 0 && errno != EINTR) failed = true;
+      if (r > 0 && (pf.revents & (POLLERR | POLLHUP | POLLNVAL))) { errno = EPIPE; failed = true; }
+      if (r > 0 && (pf.revents & POLLOUT)) {
+        ssize_t w = write(1, buf.data() + off, std::min<size_t>(buf.size() - off, 4096));
+        if (w > 0) off += size_t(w);
+        else if (w < 0 && errno != EINTR && errno != EAGAIN) failed = true;
+        continue;
+      }
+      if (g_stop) {
+        if (!stop_seen_ns) stop_seen_ns = now_ns();
+        else if (now_ns() - stop_seen_ns > 1000000000ull) { timed_out = failed = true; errno = ETIMEDOUT; }
+      }
+    }
+    buf.erase(0, off);
+    return !failed;
+  }
+};
+
 struct Options {
   std::string bdf, out, fake_bar, fake_fifo;
-  bool decode = false, follow = false, quiet = false, clear = false, stats = false;
+  bool decode = false, follow = false, quiet = false, clear = false, stats = false, strict = false;
   int enable = -1;  // LOG_CTRL enable mask to write (-1 = leave)
   int expect_major = -1;
   uint32_t batch = 256, visible = 0, drop_every = 0, preload = 0;
@@ -656,7 +759,7 @@ struct Options {
   std::string transport = "auto";  // auto | pio | dma
   uint32_t ring_mb = 16, ka_ms = 200;
   bool fake_dma = false;
-  uint32_t fake_dma_burst = 0, fake_ring_shift = 12, fake_ring_blocks = 2, fake_bad_head_at = 0;
+  uint32_t fake_dma_burst = 0, fake_ring_shift = 12, fake_ring_blocks = 2, fake_bad_head_at = 0, fake_arrive_us = 0;
 };
 
 inline void usage(const Target& t) {
@@ -669,6 +772,7 @@ inline void usage(const Target& t) {
                "  -o FILE       append raw 64-byte records to FILE (default: decode to stdout)\n"
                "  --decode      also decode to stdout when -o is given\n"
                "  --follow      keep polling until Ctrl-C / --duration (default: drain once and exit)\n"
+               "  --strict      records dropped before the drainer started also give rc 1\n"
                "  --batch N     PIO: at most N records per LOG_COUNT read (256)\n"
                "  --transport T auto (default: DMA if the card has it, else PIO) | pio | dma\n"
                "  --ring-mb N   DMA ring size, 2..128 MB, even (16); root, hugepages, no IOMMU\n"
@@ -679,7 +783,7 @@ inline void usage(const Target& t) {
                "  --enable K,.. set the LOG_CTRL kind enables first (all | none | 0x01,0x02,..,0x40)\n"
                "  --expect-major 0xNNNN  accept another VERSION family (bring-up only)\n"
                "  test: --fake-bar FILE [--fake-fifo RECORDS] [--fake-visible N] [--fake-drop-every N] [--fake-preload N]\n"
-               "        [--fake-dma [--fake-dma-burst N] [--fake-ring-shift S] [--fake-ring-blocks N] [--fake-dma-bad-head-at N]]\n",
+               "        [--fake-dma [--fake-dma-burst N] [--fake-ring-shift S] [--fake-ring-blocks N] [--fake-dma-bad-head-at N] [--fake-arrive-us N]]\n",
                t.tool, t.tool, t.design);
 }
 
@@ -873,10 +977,15 @@ inline uint32_t ldma_quiesce(Bar& bar, const char* tool) {
   return ab;
 }
 
-// Programs and runs the card's log DMA (logdma.md "Polling contract", steps 2-3); stop() is step 4.
-// The destructor stops the engine too (EN = 0, then ABORT if it is still BUSY after 100 ms), so an
-// exception never leaves the card writing into memory that is about to be unmapped. Whatever else
-// ends the process is covered by the card's keep-alive (LDMA_KA_MS).
+// Programs and runs the card's log DMA (logdma.md "Polling contract", steps 2-3); the stop is
+// step 4. LDMA_TAIL is written by a keep-alive thread only, never by the consumer: every 1 ms it
+// writes the consumed position the main thread published (when it moved, and at least every
+// LDMA_KA_MS/4 even when it did not), so neither a slow --decode reader nor a blocking file write
+// can let the card's keep-alive run out while the process lives. The same thread reads
+// LDMA_STATUS and latches ABORTED, which the drain loop checks. TAIL always means "consumed".
+// The destructor stops the thread and the engine (EN = 0, then ABORT if it is still BUSY after
+// 100 ms), so an exception never leaves the card writing into memory about to be unmapped.
+// Whatever else ends the process is covered by the card's keep-alive.
 class DmaSession {
  public:
   DmaSession(Bar& bar, DmaRing& ring, uint32_t ka_ms) : bar_(bar), ring_(ring), ka_ms_(ka_ms) {
@@ -895,13 +1004,15 @@ class DmaSession {
     bar.wr(L_STAT_THR, 4096);
     bar.wr(L_TIMEOUT, 2500);  // 10 us
     bar.wr(L_KA, ka_ms);
-    set_tail(0, true);
+    bar.wr(L_TAIL, 0);
     if (bar.rd(L_HEAD_LO) != 0 || bar.rd(L_BLKCFG) != (ring.nblocks() << 16 | ring.shift()))
       die("log DMA: RESET / BLKCFG did not apply");
     bar.wr(L_CTRL, kLdmaEn);
     running_ = true;
+    th_ = std::thread([this] { keepalive_loop(); });
   }
   ~DmaSession() {
+    stop_thread();
     if (!running_) return;
     bar_.wr(L_CTRL, 0);
     if (!wait_idle(100)) {
@@ -911,37 +1022,51 @@ class DmaSession {
   }
   // records [tail, head) are in host memory
   uint64_t head() const { return ring_.head(); }
-  // LDMA_TAIL write; it is also the keep-alive
-  void set_tail(uint64_t t, bool always = false) {
-    if (always || t != tail_wr_) {
-      bar_.wr(L_TAIL, uint32_t(t));
-      tail_wr_ = t;
-      last_wr_ns_ = now_ns();
-    }
-  }
-  // gives space back every ring/8, with `force`, or when the keep-alive is due (checked every 256 calls)
-  void give_back(uint64_t t, bool force) {
-    if (force || t - tail_wr_ >= ring_.ring_bytes() / 8) set_tail(t);
-    else if ((++calls_ & 255) == 0) keepalive(t);
-  }
-  // TAIL again (same value is fine) when a quarter of LDMA_KA_MS has passed since the last write
-  void keepalive(uint64_t t) {
-    if (ka_ms_ && now_ns() - last_wr_ns_ >= uint64_t(ka_ms_) * 250000) set_tail(t, true);
-  }
+  // the consumer's position: records below it are read and their space may be given back
+  void publish(uint64_t consumed) { consumed_.store(consumed, std::memory_order_release); }
+  // the card aborted the DMA (ABORT or keep-alive), as seen by the keep-alive thread
+  bool aborted() const { return aborted_.load(std::memory_order_acquire); }
   void stop_request() { bar_.wr(L_CTRL, 0); }
   uint32_t status() { return bar_.rd(L_STATUS); }
-  bool busy() { return status() & kLdmaBusy; }
   uint64_t head_reg() {
     uint64_t lo = bar_.rd(L_HEAD_LO);
     return lo | uint64_t(bar_.rd(L_HEAD_HI)) << 32;
   }
-  void stopped() { running_ = false; }
+  // after the stop: no more TAIL writes; the destructor leaves the engine alone
+  void stopped() {
+    stop_thread();
+    running_ = false;
+  }
 
  private:
   static uint64_t now_ns() {
     timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_nsec);
+  }
+  void keepalive_loop() {
+    sigset_t ss;  // stop signals go to the main thread, which may be waiting on stdout
+    sigemptyset(&ss);
+    for (int sig : {SIGINT, SIGTERM, SIGHUP, SIGQUIT}) sigaddset(&ss, sig);
+    pthread_sigmask(SIG_BLOCK, &ss, nullptr);
+    uint64_t tail_wr = 0, last_wr = now_ns();
+    while (!quit_.load(std::memory_order_acquire)) {
+      timespec ts{0, 1000000};  // 1 ms
+      nanosleep(&ts, nullptr);
+      uint64_t t = consumed_.load(std::memory_order_acquire), now = now_ns();
+      if (t != tail_wr || (ka_ms_ && now - last_wr >= uint64_t(ka_ms_) * 250000)) {
+        bar_.wr(L_TAIL, uint32_t(t));
+        tail_wr = t;
+        last_wr = now;
+      }
+      if (bar_.rd(L_STATUS) & kLdmaAborted) aborted_.store(true, std::memory_order_release);
+    }
+  }
+  void stop_thread() {
+    if (th_.joinable()) {
+      quit_.store(true, std::memory_order_release);
+      th_.join();
+    }
   }
   bool wait_idle(int ms) {
     for (int i = 0; i <= ms * 10; i++) {
@@ -955,7 +1080,9 @@ class DmaSession {
   DmaRing& ring_;
   uint32_t ka_ms_;
   bool running_ = false;
-  uint64_t tail_wr_ = 0, last_wr_ns_ = 0, calls_ = 0;
+  std::atomic<uint64_t> consumed_{0};
+  std::atomic<bool> quit_{false}, aborted_{false};
+  std::thread th_;
 };
 
 // DMA with physical addresses needs no IOMMU translation for the device: no IOMMU group, or a group
@@ -1024,6 +1151,7 @@ inline int run(const Target& t, int argc, char** argv) {
       else if (a == "-o") { const char* v = val(); if (!v) die("-o needs a file"); o.out = v; }
       else if (a == "--decode") o.decode = true;
       else if (a == "--follow") o.follow = true;
+      else if (a == "--strict") o.strict = true;
       else if (a == "--quiet" || a == "-q") o.quiet = true;
       else if (a == "--list") list = true;
       else if (a == "--clear") o.clear = true;
@@ -1036,6 +1164,7 @@ inline int run(const Target& t, int argc, char** argv) {
       else if (a == "--ring-mb") o.ring_mb = num("--ring-mb", val());
       else if (a == "--ka-ms") o.ka_ms = num("--ka-ms", val());
       else if (a == "--fake-dma-bad-head-at") o.fake_bad_head_at = num("--fake-dma-bad-head-at", val());
+      else if (a == "--fake-arrive-us") o.fake_arrive_us = num("--fake-arrive-us", val());
       else if (a == "--fake-dma") o.fake_dma = true;
       else if (a == "--fake-dma-burst") o.fake_dma_burst = num("--fake-dma-burst", val());
       else if (a == "--fake-ring-shift") o.fake_ring_shift = num("--fake-ring-shift", val());
@@ -1067,7 +1196,9 @@ inline int run(const Target& t, int argc, char** argv) {
       fb->dma = o.fake_dma;
       fb->dma_burst = o.fake_dma_burst;
       fb->dma_bad_head_at = o.fake_bad_head_at;
+      fb->dma_arrive_ns = uint64_t(o.fake_arrive_us) * 1000;
     }
+    bar.reset(new LockedBar(std::move(bar)));  // the DMA keep-alive thread shares it
 
     // Identify the design before touching the FIFO (a LOG_DATA read pops a record).
     uint32_t ver = identify(*bar, t, o.expect_major);
@@ -1147,9 +1278,22 @@ inline int run(const Target& t, int argc, char** argv) {
     // shows as a write error, which also stops it (exit 2).
     for (int sig : {SIGINT, SIGTERM, SIGHUP, SIGQUIT}) std::signal(sig, [](int) { g_stop = 1; });
     std::signal(SIGPIPE, SIG_IGN);
-    bool out_error = false;
+    bool out_error = false, dma_aborted = false;
+    StdoutWriter sout;
 
     uint64_t n = 0, gaps = 0, lost = 0, other_comp = 0, clear_gaps = 0;
+    // Records numbered up to LOG_SEQ at start (seq0) were in the FIFO or already dropped before this
+    // drainer ran (a record's fate is decided when it is numbered): their gaps are the idle backlog,
+    // reported separately and not a reason for rc 1. Only gaps and drops after the start are.
+    uint64_t pre_gaps = 0, pre_lost = 0;
+    // splits the missing seqs (a, b) (exclusive) into pre-start and during-drain counts
+    auto split_missing = [&](uint32_t a, uint32_t b, uint64_t& pre) -> uint32_t {
+      if (b <= a + 1) return 0;
+      uint32_t hi_pre = b - 1 <= seq0 ? b - 1 : seq0;  // last missing seq that is pre-start
+      uint32_t npre = hi_pre > a ? hi_pre - a : 0;
+      pre += npre;
+      return (b - a - 1) - npre;
+    };
     uint32_t last_seq = 0;
     bool have_seq = false;
     timespec t0;
@@ -1159,7 +1303,7 @@ inline int run(const Target& t, int argc, char** argv) {
       clock_gettime(CLOCK_MONOTONIC, &t1);
       return double(t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
     };
-    uint64_t tail_lost = 0;
+    uint64_t tail_lost = 0, tail_pre = 0;
     uint32_t left_in_fifo = 0;
     uint32_t drops_base = drops0;  // LOG_DROPS value that means "nothing new dropped"
 
@@ -1184,11 +1328,22 @@ inline int run(const Target& t, int argc, char** argv) {
             std::fprintf(stderr, "%s: log_seq gap %u -> %u explained by LOG_CLEAR (%u records cleared)\n", t.tool,
                          last_seq, r.log_seq, miss);
         } else {
-          gaps++;
-          lost += miss;
-          if (!o.quiet)
-            std::fprintf(stderr, "%s: WARNING log_seq gap: %u -> %u (%u records lost; LOG_DROPS now %u)\n", t.tool,
-                         last_seq, r.log_seq, miss, bar->rd(R_LOG_DROPS));
+          uint64_t pre = 0;
+          uint32_t during = r.log_seq > last_seq ? split_missing(last_seq, r.log_seq, pre) : 0;
+          if (pre) {
+            pre_gaps++;
+            pre_lost += pre;
+            if (!o.quiet)
+              std::fprintf(stderr, "%s: log_seq gap %u -> %u: %llu records dropped before this drainer started%s\n", t.tool,
+                           last_seq, r.log_seq, (unsigned long long)pre, during ? " (and some after, below)" : "");
+          }
+          if (during || !pre) {
+            gaps++;
+            lost += during;
+            if (!o.quiet)
+              std::fprintf(stderr, "%s: WARNING log_seq gap: %u -> %u (%u records lost; LOG_DROPS now %u)\n", t.tool,
+                           last_seq, r.log_seq, during ? during : miss, bar->rd(R_LOG_DROPS));
+          }
         }
       }
       if (r.kind == tp::kLogState && r.code == kCodeRegWrite && r.peer_ip == R_LOG_CTRL && (r.aux & kCtrlClear))
@@ -1196,8 +1351,9 @@ inline int run(const Target& t, int argc, char** argv) {
       last_seq = r.log_seq;
       have_seq = true;
       tail_lost = 0;
+      tail_pre = 0;
       if (out && std::fwrite(&r, sizeof r, 1, out) != 1) out_error = true;
-      if (o.decode && std::printf("%s\n", fmt_record(r).c_str()) < 0) out_error = true;
+      if (o.decode && !sout.line(fmt_record(r))) out_error = true;
       if (out_error) g_stop = 1;
     };
 
@@ -1211,9 +1367,10 @@ inline int run(const Target& t, int argc, char** argv) {
         if (cnt == 0) {
           // FIFO empty: everything numbered up to LOG_SEQ that we have not seen was dropped. This also
           // reveals drops after the last record, which no log_seq gap can show.
-          tail_lost = have_seq && seqnow > last_seq ? seqnow - last_seq : 0;
+          tail_pre = 0;
+          tail_lost = have_seq ? split_missing(last_seq, seqnow + 1, tail_pre) : 0;
           if (!o.follow) break;
-          if (out && std::fflush(out) != 0) { out_error = true; break; }
+          if ((out && std::fflush(out) != 0) || !sout.flush()) { out_error = true; break; }
           usleep(useconds_t(o.interval_us));
           continue;
         }
@@ -1227,76 +1384,104 @@ inline int run(const Target& t, int argc, char** argv) {
         }
       }
     } else {
-      // logdma.md "Polling contract": consume [tail, head) from host memory, give space back
-      // through LDMA_TAIL every ring/8 and whenever caught up; no BAR reads while records flow.
+      // logdma.md "Polling contract": consume [tail, head) from host memory and publish the
+      // position; the session's keep-alive thread returns it to the card through LDMA_TAIL. No BAR
+      // reads while records flow.
       DmaSession sess(*bar, *ring, o.ka_ms);
       const uint64_t rb = ring->ring_bytes();
       uint64_t tail = 0;
       auto bad_head = [&](uint64_t h) { return h % kRecBytes || h < tail || h - tail > rb; };
-      auto consume = [&]() -> uint64_t {
-        uint64_t h = sess.head(), k = 0;
-        if (bad_head(h)) {  // once more: a torn read is not a reason to die
-          usleep(10);
-          h = sess.head();
-        }
+      auto consume_to = [&](uint64_t h) -> uint64_t {
         if (bad_head(h)) {
           char b[160];
           std::snprintf(b, sizeof b, "log DMA head %llu is not a valid ring position (tail %llu, ring %llu bytes)",
                         (unsigned long long)h, (unsigned long long)tail, (unsigned long long)rb);
           die(b);
         }
+        uint64_t k = 0;
         for (; tail < h && !out_error; tail += kRecBytes, k++) {
           tp::LogRecord r;
           std::memcpy(&r, ring->rec(tail), sizeof r);
           handle(r);
-          sess.give_back(tail + kRecBytes, false);
+          sess.publish(tail + kRecBytes);
         }
-        if (k) sess.give_back(tail, true);
         return k;
+      };
+      auto consume = [&]() -> uint64_t {
+        uint64_t h = sess.head();
+        if (bad_head(h)) {  // once more: a torn read is not a reason to die
+          usleep(10);
+          h = sess.head();
+        }
+        return consume_to(h);
+      };
+      // The card aborted (its keep-alive ran out, e.g. the process was stopped, or another tool
+      // wrote ABORT): no head writeback follows, so take the records up to LDMA_HEAD (the MMIO read
+      // completes after the card's earlier writes), report what was discarded, and stop: rc 2.
+      bool card_aborted = false;
+      auto on_abort = [&]() {
+        card_aborted = true;
+        uint32_t st = sess.status();
+        uint64_t wb = sess.head(), hr = sess.head_reg();
+        consume_to(hr);
+        sess.stopped();
+        std::fprintf(stderr, "%s: ERROR the card aborted the log DMA (%s): records up to LDMA_HEAD %llu taken (last "
+                     "writeback %llu), %u records it held were discarded (LDMA_ABORT_RECS), %u wait in the card's FIFO; "
+                     "stopped\n", t.tool,
+                     st & kLdmaKaExpired ? "keep-alive expired: no LDMA_TAIL write for --ka-ms" : "ABORT written",
+                     (unsigned long long)hr, (unsigned long long)wb, bar->rd(L_ABORT_RECS), bar->rd(R_LOG_COUNT));
       };
       int idle = 0;
       while (!g_stop) {
         if (o.duration > 0 && elapsed() >= o.duration) break;
+        if (sess.aborted()) break;
         bar->tick();
         if (consume()) { idle = 0; continue; }
         // drain once: stop after three empty polls with nothing left in the card's FIFO
         if (!o.follow && ++idle >= 3 && bar->rd(R_LOG_COUNT) == 0) break;
-        if (out && std::fflush(out) != 0) { out_error = true; break; }
-        sess.keepalive(tail);
+        if ((out && std::fflush(out) != 0) || !sout.flush()) { out_error = true; break; }
         usleep(useconds_t(o.interval_us));
       }
-      // Stop (step 4): EN = 0; the engine sends what it holds; keep consuming until BUSY = 0.
-      sess.stop_request();
-      bool idle_now = false;
-      for (int i = 0; i < 10000 && !idle_now; i++) {
-        bar->tick();
-        if (out_error) sess.give_back(sess.head(), true);  // output gone: let the engine finish anyway
-        else consume();
-        idle_now = !sess.busy();
-        if (!idle_now) usleep(100);
-      }
-      if (!out_error) consume();
-      if (!idle_now) {
-        std::fprintf(stderr, "%s: WARNING log DMA still BUSY 1 s after EN = 0\n", t.tool);
+      if (sess.aborted() || (sess.status() & kLdmaAborted)) {
+        on_abort();
       } else {
-        sess.stopped();
-        uint64_t hr = sess.head_reg();
-        if (hr != tail)
-          std::fprintf(stderr, "%s: WARNING log DMA HEAD %llu but %llu bytes consumed\n", t.tool, (unsigned long long)hr,
-                       (unsigned long long)tail);
-        // Engine empty: a record numbered by LOG_SEQ is consumed, dropped, or still in the FIFO.
-        uint32_t seqnow = bar->rd(R_LOG_SEQ);
-        uint32_t cnt = bar->rd(R_LOG_COUNT);
-        if (cnt == 0) tail_lost = have_seq && seqnow > last_seq ? seqnow - last_seq : 0;
-        else left_in_fifo = cnt;
+        // Stop (step 4): EN = 0; the engine sends what it holds; keep consuming until BUSY = 0.
+        sess.stop_request();
+        bool idle_now = false;
+        for (int i = 0; i < 10000 && !idle_now; i++) {
+          bar->tick();
+          if (out_error) sess.publish(sess.head());  // output gone: let the engine finish anyway
+          else consume();
+          idle_now = !(sess.status() & kLdmaBusy);
+          if (!idle_now) usleep(100);
+        }
+        if (!out_error) consume();
+        if (sess.status() & kLdmaAborted) {
+          on_abort();
+        } else if (!idle_now) {
+          std::fprintf(stderr, "%s: WARNING log DMA still BUSY 1 s after EN = 0\n", t.tool);
+        } else {
+          sess.stopped();
+          uint64_t hr = sess.head_reg();
+          if (hr != tail && !out_error)
+            std::fprintf(stderr, "%s: WARNING log DMA HEAD %llu but %llu bytes consumed\n", t.tool, (unsigned long long)hr,
+                         (unsigned long long)tail);
+          // Engine empty: a record numbered by LOG_SEQ is consumed, dropped, or still in the FIFO.
+          uint32_t seqnow = bar->rd(R_LOG_SEQ);
+          uint32_t cnt = bar->rd(R_LOG_COUNT);
+          tail_pre = 0;
+          if (cnt == 0) tail_lost = have_seq ? split_missing(last_seq, seqnow + 1, tail_pre) : 0;
+          else left_in_fifo = cnt;
+        }
       }
+      if (card_aborted) dma_aborted = true;
     }
     if (out && std::fclose(out) != 0) out_error = true;
-    if (std::fflush(stdout) != 0) out_error = true;
+    if (!sout.flush()) out_error = true;
     uint32_t drops1 = bar->rd(R_LOG_DROPS);
     if (drops1 < drops_base) drops_base = 0;  // zeroed by a LOG_CLEAR whose record we did not see
     uint32_t new_drops = drops1 - drops_base;
-    bool inexact = gaps || tail_lost || new_drops;
+    bool inexact = gaps || tail_lost || new_drops || (o.strict && pre_lost + tail_pre);
     if (!o.quiet || inexact)
       std::fprintf(stderr,
                    "%s: %llu records in %.2f s, log_seq gaps %llu (%llu lost), LOG_CLEAR gaps %llu, lost after the "
@@ -1305,11 +1490,18 @@ inline int run(const Target& t, int argc, char** argv) {
                    (unsigned long long)clear_gaps, (unsigned long long)tail_lost, bar->rd(R_LOG_SEQ), drops0, drops1,
                    new_drops,
                    other_comp ? ", WARNING records of another component" : "", inexact ? " -- replay is not exact" : "");
+    if (pre_lost + tail_pre)
+      std::fprintf(stderr, "%s: %llu records were dropped before this drainer started (idle backlog: FIFO full; "
+                   "LOG_DROPS %u at start): %s\n", t.tool, (unsigned long long)(pre_lost + tail_pre), drops0,
+                   o.strict ? "counted as loss (--strict)" : "not counted as loss (--strict counts them)");
     if (markers && !o.quiet) std::fprintf(stderr, "%s: %llu LOG_CLEAR marker records skipped\n", t.tool, (unsigned long long)markers);
     if (out_error) {
-      std::fprintf(stderr, "%s: output error (%s): stopped\n", t.tool, std::strerror(errno));
+      std::fprintf(stderr, "%s: output error (%s): stopped\n", t.tool,
+                   sout.timed_out ? "stdout still blocked 1 s after the stop request; decoded output cut, the -o file "
+                                    "is complete" : std::strerror(errno));
       return 2;
     }
+    if (dma_aborted) return 2;
     if (left_in_fifo && !o.quiet)
       std::fprintf(stderr, "%s: %u records arrived after the stop and wait in the card's FIFO for the next reader\n", t.tool,
                    left_in_fifo);

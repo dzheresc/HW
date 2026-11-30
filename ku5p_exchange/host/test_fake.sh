@@ -111,6 +111,42 @@ if [ $rc = 1 ] && cmp -s expect3 raw3 && grep -q "gaps $((want - 1)) ($((want - 
   pass "drops: LOG_DROPS +$want = $((want - 1)) log_seq gaps + 1 tail drop seen via LOG_SEQ, rc 1, survivors byte-identical"
 else fail "drops" "rc $rc: $(tail -1 <<< "$out")"; fi
 
+# 4b. An idle backlog: every record already numbered when the drainer starts (all preloaded), every
+#     100th dropped before it ran. Those gaps (and the tail drop) are pre-start: reported on their
+#     own line with LOG_DROPS at start, no WARNING, rc 0. With DMA the same.
+mkbar bar4b $ID $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 30 "$TOOL" --fake-bar bar4b --fake-fifo recs --fake-drop-every 100 --fake-preload $N -o raw4b 2>&1); rc=$?
+mkbar dbar4b $ID $(printf '0x%04x0003' $MAJOR)
+out2=$(timeout 30 "$TOOL" --fake-bar dbar4b --fake-dma --fake-fifo recs --fake-drop-every 100 --fake-preload $N -o draw4b 2>&1); rc2=$?
+if [ $rc = 0 ] && [ $rc2 = 0 ] && cmp -s expect3 raw4b && cmp -s expect3 draw4b \
+   && grep -q "$((N / 100)) records were dropped before this drainer started (idle backlog: FIFO full; LOG_DROPS $((N / 100)) at start)" <<< "$out" \
+   && grep -q "gaps 0 (0 lost), LOG_CLEAR gaps 0, lost after the last record 0" <<< "$out" && ! grep -q WARNING <<< "$out" \
+   && grep -q "$((N / 100)) records were dropped before this drainer started" <<< "$out2" && ! grep -q WARNING <<< "$out2"; then
+  pass "pre-start backlog drops ($((N / 100))): own line, LOG_DROPS at start, rc 0 (PIO and DMA)"
+else fail "pre-start gaps" "rc $rc/$rc2: $(tail -2 <<< "$out") | $(tail -2 <<< "$out2")"; fi
+# --strict: the same backlog counts as loss (rc 1), for scripts that look at the exit code only
+mkbar bar4s $ID $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 30 "$TOOL" --fake-bar bar4s --fake-fifo recs --fake-drop-every 100 --fake-preload $N --strict -o raw4s 2>&1); rc=$?
+if [ $rc = 1 ] && cmp -s expect3 raw4s && grep -q "$((N / 100)) records were dropped before this drainer started.*counted as loss (--strict)" <<< "$out"; then
+  pass "--strict: pre-start drops count as loss (rc 1)"
+else fail "--strict" "rc $rc: $(grep -E 'before this|records in' <<< "$out")"; fi
+# a backlog with drops, and more drops while draining: the pre-start part is still not loss, the rest is (rc 1)
+mkbar bar4c $ID $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 30 "$TOOL" --fake-bar bar4c --fake-fifo recs --fake-drop-every 100 --fake-preload 5000 --fake-visible 50 --follow --duration 1.5 --interval-us 10 -o raw4c 2>&1); rc=$?
+if [ $rc = 1 ] && cmp -s expect3 raw4c && grep -q "50 records were dropped before this drainer started" <<< "$out" \
+   && grep -q "gaps 149 (149 lost), LOG_CLEAR gaps 0, lost after the last record 1 (LOG_SEQ $N), LOG_DROPS 50 -> 200 (+150)" <<< "$out"; then
+  pass "pre-start 50 + 150 while draining: 50 reported apart, 150 = gaps 149 + tail 1 = LOG_DROPS +150, rc 1"
+else fail "pre-start + during" "rc $rc: $(grep -E 'before this|records in' <<< "$out")"; fi
+
+# 4d. The boundary: the first record numbered after the start (LOG_SEQ at start + 1) dropped while
+#     draining is loss, not backlog. 99 records waiting, then every 100th dropped as the rest arrive.
+mkbar bar4d $ID $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 30 "$TOOL" --fake-bar bar4d --fake-fifo recs --fake-drop-every 100 --fake-preload 99 --fake-visible 50 --follow --duration 1.5 --interval-us 10 -o raw4d 2>&1); rc=$?
+if [ $rc = 1 ] && cmp -s expect3 raw4d && ! grep -q 'dropped before this drainer started' <<< "$out" \
+   && grep -q "gaps 199 (199 lost), LOG_CLEAR gaps 0, lost after the last record 1 (LOG_SEQ $N), LOG_DROPS 0 -> 200 (+200)" <<< "$out"; then
+  pass "pre-start boundary: LOG_SEQ at start 99, seq 100 dropped while draining = loss (rc 1, nothing pre-start)"
+else fail "pre-start boundary" "rc $rc: $(grep -E 'before this|records in' <<< "$out")"; fi
+
 # 5. --batch 1 (one record per LOG_COUNT read).
 run --fake-fifo recs --batch 1 -o raw4 > /dev/null 2>&1
 cmp -s recs raw4 && pass "--batch 1: byte-identical" || fail "--batch 1" "differs"
@@ -391,6 +427,53 @@ out=$(timeout 10 "$TOOL" --fake-bar dbar6 --fake-dma --fake-fifo recs --transpor
 if [ "$ctrl" = 0x1 ] && [ $rc = 0 ] && grep -q 'log DMA was left running .*aborted' <<< "$out" && cmp -s recs dsig4 && [ "$(reg dbar6 0x100)" = 0x0 ]; then
   pass "DMA: after kill -9 (EN left 1) the next drainer ABORTs it; PIO then drains everything"
 else fail "DMA kill -9" "CTRL after kill $ctrl, rc $rc: $out"; fi
+
+# 14. The keep-alive does not depend on output progress: --decode into a reader that takes 2 ms a
+#     line (the tool blocks on stdout for seconds) with a 20 ms keep-alive: no abort, an exact
+#     prefix. And a process stopped longer than the keep-alive (SIGSTOP 300 ms, --ka-ms 50): the fake
+#     card aborts on its own clock and a late TAIL can't revive it; the tool must notice, take the
+#     records up to LDMA_HEAD, report the discarded count, and exit 2.
+mkbar dbar8 $ID $(printf '0x%04x0003' $MAJOR)
+timeout 20 "$TOOL" --fake-bar dbar8 --fake-dma --fake-fifo recs --fake-visible 4 --ka-ms 20 --follow --duration 2 --decode -o dslow 2> dslow.err \
+  | python3 -c 'import sys, time
+for l in sys.stdin: time.sleep(0.002)'
+rc=${PIPESTATUS[0]}
+sz=$(stat -c %s dslow)
+if [ $rc = 0 ] && [ "$sz" -gt 0 ] && cmp -s -n "$sz" recs dslow && ! grep -qE 'abort|WARNING|ERROR' dslow.err; then
+  pass "DMA: slow --decode reader (2 ms/line), 20 ms keep-alive: no abort, exact prefix ($((sz / 64)) records)"
+else fail "DMA slow reader" "rc $rc, $((sz / 64)) records: $(tail -2 dslow.err)"; fi
+mkbar dbar9 $ID $(printf '0x%04x0003' $MAJOR)
+t0=$(date +%s%N)
+"$TOOL" --fake-bar dbar9 --fake-dma --fake-fifo recs --fake-arrive-us 50 --ka-ms 50 --follow --duration 6 -o dstop2 > /dev/null 2> dstop2.err &
+D1=$!; sleep 0.5; kill -STOP $D1; sleep 0.3; kill -CONT $D1; wait $D1; rc=$?
+ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+sz=$(stat -c %s dstop2)
+# the records the card wrote after its last head writeback (the TLP finished at the abort) are kept too
+hd=$(sed -n 's/.*records up to LDMA_HEAD \([0-9]*\) taken (last writeback \([0-9]*\)).*/\1 \2/p' dstop2.err)
+read -r hhead hwb <<< "$hd"
+if [ $rc = 2 ] && grep -q 'ERROR the card aborted the log DMA (keep-alive expired' dstop2.err && grep -q 'records it held were discarded' dstop2.err \
+   && [ "$sz" -gt 0 ] && cmp -s -n "$sz" recs dstop2 && [ "$(reg dbar9 0x100)" = 0x0 ] && [ $ms -lt 3000 ] \
+   && [ -n "$hhead" ] && [ "$sz" = "$hhead" ] && [ "$hhead" -gt "$hwb" ]; then
+  pass "DMA: stopped past the keep-alive: abort noticed at once (${ms} ms run), output = LDMA_HEAD ($hhead > writeback $hwb), discarded count reported, rc 2"
+else fail "DMA keep-alive expiry" "rc $rc, ${ms} ms, size $sz, HEAD '$hhead' wb '$hwb', CTRL $(reg dbar9 0x100): $(tail -2 dstop2.err)"; fi
+# SIGTERM while the tool is blocked on stdout (a reader that never reads): it must still stop within
+# ~1 s (stdout gets 1 s of grace), turn the engine off, and say the decoded output was cut (rc 2)
+mkbar dbar11 $ID $(printf '0x%04x0003' $MAJOR)
+mkfifo stuck
+sleep 6 < stuck &
+R1=$!
+"$TOOL" --fake-bar dbar11 --fake-dma --fake-fifo recs --decode --follow --duration 6 -o dterm > stuck 2> dterm.err &
+D1=$!; sleep 0.5; t0=$(date +%s%N); kill -TERM $D1; wait $D1; rc=$?
+ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+kill $R1 2>/dev/null; wait $R1 2>/dev/null
+if [ $rc = 2 ] && [ $ms -lt 2500 ] && grep -q 'stdout still blocked 1 s after the stop request' dterm.err && [ "$(reg dbar11 0x100)" = 0x0 ] \
+   && cmp -s -n "$(stat -c %s dterm)" recs dterm; then
+  pass "DMA: SIGTERM while blocked on stdout: stopped ${ms} ms after the signal, EN 0, rc 2, -o file a clean prefix"
+else fail "SIGTERM on a blocked stdout" "rc $rc, ${ms} ms, CTRL $(reg dbar11 0x100): $(tail -2 dterm.err)"; fi
+# idle (nothing to consume) for 10 keep-alive periods: the thread's TAIL rewrites keep it alive
+mkbar dbar10 $ID $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 10 "$TOOL" --fake-bar dbar10 --fake-dma --ka-ms 20 --follow --duration 0.5 -o /dev/null 2>&1); rc=$?
+[ $rc = 0 ] && ! grep -qE 'abort|ERROR' <<< "$out" && pass "DMA: idle for 25 keep-alive periods: still alive" || fail "DMA idle keep-alive" "rc $rc: $out"
 
 # 11. Optional: a real log of this component (e.g. exsim's), pushed through the fake FIFO.
 if [ -n "$REAL" ]; then

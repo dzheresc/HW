@@ -15,6 +15,7 @@
 // the first record after the log seq gap it caused.
 // user_clk side: LOG_COUNT / LOG_DATA reads (16 words per record, popped on the 16th; reading
 // LOG_COUNT restarts a partial record at word 0), or the log DMA (tr_logdma) takes whole records.
+// LOG_COUNT = records written (markers excluded, Gray-crossed) minus records popped, as ex_log.
 `default_nettype none
 module tr_log #(
     parameter integer NS    = 6,
@@ -184,6 +185,21 @@ module tr_log #(
     assign rd_busy = |rdb_h;
     assign rcount  = rcount_h[12:0];
 
+    // LOG_COUNT, as ex_log: records written (markers excluded, counted in the core clock and
+    // Gray-crossed, so it can only lag the FIFO's own read side) minus records popped. The FIFO's
+    // rd_data_count would also count markers, so a stray marker behind the counted records could
+    // make a reader take a record that isn't there.
+    reg  [15:0] n_wr = 16'd0, n_rd = 16'd0;
+    wire [15:0] n_wr_u;
+    always @(posedge clk) begin
+        if (w_en & ~full & ~wr_busy & ~w_mark) n_wr <= n_wr + 1'b1;
+        if (rst) n_wr <= 16'd0;
+    end
+    xpm_cdc_gray #(.DEST_SYNC_FF(8), .INIT_SYNC_FF(0), .REG_OUTPUT(1), .SIM_ASSERT_CHK(0),
+                   .SIM_LOSSLESS_GRAY_CHK(0), .WIDTH(16))
+        cnt_cdc (.src_clk(clk), .src_in_bin(n_wr), .dest_clk(uclk), .dest_out_bin(n_wr_u));
+    wire [15:0] n_avail = n_wr_u - n_rd;
+
     // user side
     // DMA: a record is taken only at a FIFO head that is not being popped and not being cleared
     // (the LOG_CLEAR drain pops up to the marker itself); never in the same cycle as a PIO pop,
@@ -191,27 +207,33 @@ module tr_log #(
     reg [3:0]  widx = 4'd0;
     reg        drain = 1'b0;
     wire       have = ~empty & ~rd_busy;
-    assign dma_ready = have & ~drain & ~rd_en;
+    // A marker at the head outside a drain (the second of two back-to-back LOG_CLEARs: the drain
+    // ends at the first one) is never a record: popped and dropped at once, never offered to
+    // LOG_DATA or the DMA, not counted in LOG_COUNT (ex_log 238f04e has the same fix).
+    wire       mark_head = have & (dout[79:72] == 8'hFF);
+    assign dma_ready = have & ~drain & ~rd_en & ~mark_head;
     assign dma_data  = dout;
     always @(posedge uclk) begin
         rd_en <= 1'b0;
         if (rd_count) begin
-            rdata <= {19'd0, (have & ~drain) ? rcount : 13'd0};
+            rdata <= {16'd0, (have & ~drain) ? n_avail : 16'd0};
             widx  <= 4'd0;
         end else if (rd_data) begin
-            if (have & ~drain & ~dma_mode) begin
+            if (have & ~drain & ~dma_mode & ~mark_head) begin
                 rdata <= dout[32*widx +: 32];
                 widx  <= widx + 1'b1;
-                if (widx == 4'd15) rd_en <= 1'b1;
+                if (widx == 4'd15) begin rd_en <= 1'b1;  n_rd <= n_rd + 1'b1; end
             end else rdata <= 32'd0;
         end
-        if (dma_take) rd_en <= 1'b1;
+        if (dma_take) begin rd_en <= 1'b1;  n_rd <= n_rd + 1'b1; end
         if (clear) begin drain <= 1'b1;  widx <= 4'd0; end
         else if (drain && have && !rd_en && !rd_data) begin
             rd_en <= 1'b1;
             if (dout[79:72] == 8'hFF) drain <= 1'b0;      // the marker: done
-        end
-        if (urst) begin widx <= 4'd0;  drain <= 1'b0;  rd_en <= 1'b0; end
+            else n_rd <= n_rd + 1'b1;
+        end else if (mark_head && !rd_en && !rd_data && !dma_take)
+            rd_en <= 1'b1;                                 // a stray marker: drop it
+        if (urst || rd_busy) begin widx <= 4'd0;  drain <= 1'b0;  rd_en <= 1'b0;  n_rd <= 16'd0; end
     end
 endmodule
 `default_nettype wire

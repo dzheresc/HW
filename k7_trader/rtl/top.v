@@ -120,7 +120,8 @@ module top #(
   // ---------------- PCIe target ----------------
   wire p_req, p_we;  wire [11:2] p_addr;  wire [31:0] p_wdata;
   wire        bus_ack;  wire [31:0] bus_rdata;
-  reg         ack_to_pcie;
+  wire        p_ack;                       // bus_ack for a PCIe request (tr_regbus)
+  wire        r_req, r_we;  wire [11:2] r_addr;  wire [31:0] r_wdata;   // the register bus (registered)
   wire [63:0] pio_tdata, dma_tdata;  wire [7:0] pio_tkeep, dma_tkeep;
   wire        pio_tlast, pio_tvalid, pio_tready, dma_tlast, dma_tvalid, dma_tready;
 
@@ -131,7 +132,7 @@ module top #(
     .tx_tdata(pio_tdata), .tx_tkeep(pio_tkeep), .tx_tlast(pio_tlast), .tx_tvalid(pio_tvalid), .tx_tready(pio_tready),
     .completer_id({cfg_bus, cfg_dev, cfg_fn}),
     .bus_req(p_req), .bus_we(p_we), .bus_addr(p_addr), .bus_wdata(p_wdata),
-    .bus_ack(bus_ack & ack_to_pcie), .bus_rdata(bus_rdata)
+    .bus_ack(p_ack), .bus_rdata(bus_rdata)
   );
 
   // ---------------- TX arbiter: MMIO completions (pio) and log DMA writes (k7_cap's) ----------------
@@ -153,8 +154,8 @@ module top #(
   // ---------------- JTAG-to-AXI master (AXI4-Lite) ----------------
   wire [31:0] awaddr, wdata_a, araddr;  wire awvalid, wvalid, arvalid, bready, rready;
   wire [3:0] wstrb;
-  reg  awready = 1'b0, wready = 1'b0, bvalid = 1'b0, arready = 1'b0, rvalid = 1'b0;
-  reg  [31:0] rdata_a;
+  wire awready, wready, bvalid, arready, rvalid;
+  wire [31:0] rdata_a;
 
   jtag_axi_m jtag_axi (
     .aclk(user_clk), .aresetn(~por),
@@ -165,46 +166,14 @@ module top #(
     .m_axi_rdata(rdata_a), .m_axi_rresp(2'b00), .m_axi_rvalid(rvalid), .m_axi_rready(rready)
   );
 
-  // AXI-Lite to register bus. A request accepted from AXI stays pending
-  // (a_pend) until a cycle where PCIe does not issue; PCIe has priority.
-  localparam A_IDLE = 2'd0, A_WAIT_W = 2'd1, A_WAIT_R = 2'd2;
-  reg [1:0]  ast = A_IDLE;
-  reg        a_pend = 1'b0, a_we = 1'b0, a_issued = 1'b0;
-  reg [31:0] a_addr_q, a_wdata_q;
-  wire       a_go = a_pend & ~p_req;
-  reg        ack_to_axi = 1'b0;
-  always @(posedge user_clk) begin
-    awready <= 1'b0;  wready <= 1'b0;  arready <= 1'b0;
-    ack_to_axi <= a_go;
-    if (a_go) a_pend <= 1'b0;
-    if (bvalid && bready) bvalid <= 1'b0;
-    if (rvalid && rready) rvalid <= 1'b0;
-    if (por) begin
-      ast <= A_IDLE;  bvalid <= 1'b0;  rvalid <= 1'b0;  a_pend <= 1'b0;
-    end else case (ast)
-      A_IDLE: if (!bvalid && !rvalid && !awready && !arready) begin
-        if (awvalid && wvalid) begin
-          awready <= 1'b1;  wready <= 1'b1;
-          a_addr_q <= awaddr;  a_wdata_q <= wdata_a;
-          a_pend <= 1'b1;  a_we <= 1'b1;  ast <= A_WAIT_W;
-        end else if (arvalid) begin
-          arready <= 1'b1;
-          a_addr_q <= araddr;
-          a_pend <= 1'b1;  a_we <= 1'b0;  ast <= A_WAIT_R;
-        end
-      end
-      A_WAIT_W: if (ack_to_axi) begin bvalid <= 1'b1; ast <= A_IDLE; end
-      A_WAIT_R: if (ack_to_axi) begin rvalid <= 1'b1; rdata_a <= bus_rdata; ast <= A_IDLE; end
-      default: ast <= A_IDLE;
-    endcase
-  end
-
-  // The register block acks exactly one cycle after req, so track who asked.
-  wire        r_req   = p_req | a_go;
-  wire        r_we    = p_req ? p_we : a_we;
-  wire [11:2] r_addr  = p_req ? p_addr : a_addr_q[11:2];
-  wire [31:0] r_wdata = p_req ? p_wdata : a_wdata_q;
-  always @(posedge user_clk) ack_to_pcie <= p_req;
+  // PCIe + JTAG-AXI onto the register bus (registered once before it fans out to the blocks)
+  tr_regbus regbus (
+    .clk(user_clk), .rst(por),
+    .p_req(p_req), .p_we(p_we), .p_addr(p_addr), .p_wdata(p_wdata), .p_ack(p_ack),
+    .awaddr(awaddr), .awvalid(awvalid), .awready(awready), .wdata_a(wdata_a), .wvalid(wvalid), .wready(wready),
+    .bvalid(bvalid), .bready(bready), .araddr(araddr), .arvalid(arvalid), .arready(arready),
+    .rvalid(rvalid), .rdata_a(rdata_a), .rready(rready),
+    .r_req(r_req), .r_we(r_we), .r_addr(r_addr), .r_wdata(r_wdata), .bus_ack(bus_ack), .bus_rdata(bus_rdata));
 
   // ---------------- SPI registers + flash pins ----------------
   wire spi_sck, spi_cs_n, spi_mosi, spi_miso, spi_busy;
