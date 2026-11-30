@@ -2,6 +2,7 @@
 # ku5p_exchange simulations with Vivado 2024.2 xsim. Each prints PASS or FAIL.
 #   tb_lfifo  ex_lfifo filled to full past a pointer wrap
 #   tb_logdrop ex_rx drop records + ex_log under backpressure: LOG_DROPS == every refused push
+#   tb_txorder ex_tx datagram order (MD per lane, OE per session) under random traffic + backpressure
 #   tb_rxwd   rx_lock_wd (GT RX lock recovery): PHY requests, backstop, manual, Gray retry count
 #   tb_logdma ex_log + ex_logdma (v2 log DMA, doc/logdma.md) against an RQ sink and a host model
 #   tb_front  ex_rx x2 + ex_merge: OE validation, sessions, whole-datagram drops, CTRL, CLEAR hold
@@ -27,11 +28,12 @@ judge() {  # judge <xsim log> <xsim exit code> <pass regex> <fail regex> <name>
 }
 R=../rtl; E=../rtl/verilog-ethernet; H=../hls/match_engine/work/hls/impl/ip/hdl/verilog
 f=0
-for tb in ${1:-tb_lfifo tb_rxwd tb_logdrop tb_logdma tb_front tb_pcie tb_reboot tb_ex tb_model}; do
+for tb in ${1:-tb_lfifo tb_txorder tb_rxwd tb_logdrop tb_logdma tb_front tb_pcie tb_reboot tb_ex tb_model}; do
   echo "== $tb"
   case $tb in
     tb_lfifo) SRC="tb_lfifo.sv $R/ex_lfifo.v" ;;
     tb_logdrop) SRC="tb_logdrop.sv $R/ex_rx.v $R/ex_log.v $R/ex_lfifo.v $V/../data/verilog/src/glbl.v" ;;
+    tb_txorder) SRC="tb_txorder.sv $R/ex_tx.v" ;;
     tb_rxwd) SRC="tb_rxwd.sv $R/rx_lock_wd.v" ;;
     tb_logdma) SRC="tb_logdma.sv $R/ex_log.v $R/ex_logdma.v $R/ex_lfifo.v $V/../data/verilog/src/glbl.v" ;;
     tb_front) SRC="tb_front.sv $R/ex_rx.v $R/ex_merge.v" ;;
@@ -62,7 +64,7 @@ for tb in ${1:-tb_lfifo tb_rxwd tb_logdrop tb_logdma tb_front tb_pcie tb_reboot 
   G=""; [ $tb = tb_ex -o $tb = tb_pcie -o $tb = tb_model -o $tb = tb_logdrop -o $tb = tb_logdma ] && G=glbl
   L="-L unisims_ver -L xpm"; [ $tb = tb_reboot ] && L=""     # tb_reboot has its own ICAPE3 stub
   $V/xelab -debug off $L $top $G -s $tb > xelab.out 2>&1 || { grep -E "ERROR" xelab.out | head; exit 1; }
-  rc=0; $V/xsim $tb -R > xsim.out 2>&1 || rc=$?
+  rc=0; $V/xsim $tb -R ${XSIM_ARGS:-} > xsim.out 2>&1 || rc=$?
   cp xsim.out $tb.xsim.out
   judge xsim.out $rc "^PASS" "^FAIL" $tb || f=1
 done

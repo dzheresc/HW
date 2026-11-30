@@ -205,6 +205,12 @@ cut-through RX, a 1-cycle merge). Outputs caused by a CTRL input (CLEAR's 'C' 'K
 
 **Simulation** (`sim/run_sim.sh [tb_name]`, one TB per call or all without an argument, Docker, see its
 header; needs the packaged HLS IP for tb_ex and tb_model):
+- `tb_txorder`: ex_tx alone with random OE / MD word streams under the tap's boundary rules (snapshot
+  flips included), random lane TX backpressure and two MD destinations; checks from the output header
+  records that every lane's MD datagrams go out in MD seq order (snapshots carrying the next number)
+  and every session's OE datagrams in session seq order. PASS (5 seeds, ~1600 MD and ~10700 OE frames
+  each). The pre-fix ex_tx (o_old / m_old a cycle late) FAILs every seed with MD reorders like R3's
+  e8c3925 capture (seq 257 sent before 253 on both lanes).
 - `tb_logdma`: ex_log + ex_logdma against an RQ sink and a host model (3 scrambled 4 KB blocks, one
   above 4 GB), MPS 256 and 128: every TLP's address, size, MPS boundary and no-overwrite against TAIL,
   head writebacks (= data bytes sent before them), ring records byte-identical to what was pushed with
