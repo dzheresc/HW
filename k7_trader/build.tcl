@@ -13,7 +13,11 @@ set hv [glob -nocomplain $d/hls/strategy/work/hls/syn/verilog/*.v]
 if {[llength $hv] == 0} { error "no HLS core: run hls/strategy/run.sh csynth first" }
 read_verilog [concat [glob $d/rtl/*.v] [glob $d/rtl/verilog-ethernet/*.v] $hv]
 read_xdc $d/top.xdc
-synth_design -top top -include_dirs $d/rtl
+# TRADER_PORT=A|B in the environment picks the cage that carries the trader (default A)
+set tp [expr {[info exists env(TRADER_PORT)] ? $env(TRADER_PORT) : "A"}]
+if {$tp ni {A B}} { error "TRADER_PORT must be A or B" }
+puts "TRADER_PORT $tp"
+synth_design -top top -include_dirs $d/rtl -generic TRADER_PORT=\"$tp\"
 write_checkpoint -force build/synth.dcp
 opt_design
 place_design

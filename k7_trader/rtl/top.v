@@ -8,7 +8,9 @@
 // LEDs: 0 heartbeat (sys clk)  1 PCIe link up  2 SFP A link   3 SFP A activity
 //       4 SFP B link           5 SFP B activity
 `default_nettype none
-module top (
+module top #(
+  parameter TRADER_PORT = "A"     // "A" or "B": the SFP cage that carries the trader
+) (
   input  wire       sys_clk,        // 100 MHz board oscillator
   output wire [5:0] led,
 
@@ -224,29 +226,48 @@ module top (
   wire [255:0] st_a, st_b;
   wire         st_tgl_a, st_tgl_b, act_a, act_b;
 
-  // port A: the trader (MD in, orders out) plus the k7_link responder and the 1/s ARP
-  // heartbeat for the KU5P end (10.20.0.2)
+  // TRADER_PORT "A" (default): port A (10.20.0.1, KU5P lane 1) carries the trader plus the
+  // k7_link responder and the 1/s ARP heartbeat for the exchange end (10.20.0.2); port B is the
+  // plain k7_link responder (10.10.0.1). "B": the same with the cages swapped (trader on SFP B,
+  // 10.10.0.1, heartbeat and exchange reset IP 10.10.0.2, e.g. zlab ens6d1); each cage keeps its
+  // own MAC, IP and status registers.
+  localparam TB = (TRADER_PORT == "B");
+  wire        tr_rx_clk  = TB ? rx_pcs_clk_b : rx_pcs_clk_a,  tr_rx_rst  = TB ? rx_pcs_rst_b : rx_pcs_rst_a;
+  wire        lk_rx_clk  = TB ? rx_pcs_clk_a : rx_pcs_clk_b,  lk_rx_rst  = TB ? rx_pcs_rst_a : rx_pcs_rst_b;
+  wire [63:0] tr_rxd = TB ? xgmii_rxd_b : xgmii_rxd_a,  lk_rxd = TB ? xgmii_rxd_a : xgmii_rxd_b;
+  wire [7:0]  tr_rxc = TB ? xgmii_rxc_b : xgmii_rxc_a,  lk_rxc = TB ? xgmii_rxc_a : xgmii_rxc_b;
+  wire [63:0] tr_txd, lk_txd;  wire [7:0] tr_txc, lk_txc;
+  assign xgmii_txd_a = TB ? lk_txd : tr_txd;  assign xgmii_txc_a = TB ? lk_txc : tr_txc;
+  assign xgmii_txd_b = TB ? tr_txd : lk_txd;  assign xgmii_txc_b = TB ? tr_txc : lk_txc;
+  localparam [47:0] TR_MAC = TB ? MAC_B : MAC_A,  LK_MAC = TB ? MAC_A : MAC_B;
+  localparam [31:0] TR_IP  = TB ? IP_B  : IP_A,   LK_IP  = TB ? IP_A  : IP_B;
+  localparam [31:0] EX_IP  = TB ? {8'd10, 8'd10, 8'd0, 8'd2} : {8'd10, 8'd20, 8'd0, 8'd2};
+  wire        tr_link = TB ? eth_link[1] : eth_link[0];
+  wire [255:0] st_tr, st_lk;  wire st_tgl_tr, st_tgl_lk, act_tr, act_lk;
+  assign st_a = TB ? st_lk : st_tr;  assign st_tgl_a = TB ? st_tgl_lk : st_tgl_tr;  assign act_a = TB ? act_lk : act_tr;
+  assign st_b = TB ? st_tr : st_lk;  assign st_tgl_b = TB ? st_tgl_tr : st_tgl_lk;  assign act_b = TB ? act_tr : act_lk;
+
   wire        rb_valid, rb_last, rb_user;  wire [63:0] rb_data;  wire [7:0] rb_keep;
   wire        ot_valid, ot_ready, ot_last;  wire [63:0] ot_data;  wire [7:0] ot_keep;
-  trader_port #(.LOCAL_MAC(MAC_A), .LOCAL_IP(IP_A), .HB_PERIOD(156_250_000), .HB_TPA({8'd10, 8'd20, 8'd0, 8'd2})) port_a (
-    .tx_clk(tx_pcs_clk), .tx_rst(tx_pcs_rst), .rx_clk(rx_pcs_clk_a), .rx_rst(rx_pcs_rst_a),
-    .xgmii_txd(xgmii_txd_a), .xgmii_txc(xgmii_txc_a), .xgmii_rxd(xgmii_rxd_a), .xgmii_rxc(xgmii_rxc_a),
+  trader_port #(.LOCAL_MAC(TR_MAC), .LOCAL_IP(TR_IP), .HB_PERIOD(156_250_000), .HB_TPA(EX_IP)) port_tr (
+    .tx_clk(tx_pcs_clk), .tx_rst(tx_pcs_rst), .rx_clk(tr_rx_clk), .rx_rst(tr_rx_rst),
+    .xgmii_txd(tr_txd), .xgmii_txc(tr_txc), .xgmii_rxd(tr_rxd), .xgmii_rxc(tr_rxc),
     .rb_valid(rb_valid), .rb_data(rb_data), .rb_keep(rb_keep), .rb_last(rb_last), .rb_user(rb_user),
     .ot_valid(ot_valid), .ot_ready(ot_ready), .ot_data(ot_data), .ot_keep(ot_keep), .ot_last(ot_last),
-    .st(st_a), .st_tgl(st_tgl_a), .act(act_a));
+    .st(st_tr), .st_tgl(st_tgl_tr), .act(act_tr));
 
   wire [31:0] rdata_tr;
-  tr_shell #(.LOCAL_MAC(MAC_A), .LOCAL_IP(IP_A)) trader (
+  tr_shell #(.LOCAL_MAC(TR_MAC), .LOCAL_IP(TR_IP), .EX_IP(EX_IP)) trader (
     .clk(tx_pcs_clk), .rst_i(tx_pcs_rst),
     .rb_valid(rb_valid), .rb_data(rb_data), .rb_keep(rb_keep), .rb_last(rb_last), .rb_user(rb_user),
     .ot_valid(ot_valid), .ot_ready(ot_ready), .ot_data(ot_data), .ot_keep(ot_keep), .ot_last(ot_last),
-    .link(eth_link[0]),
+    .link(tr_link),
     .uclk(user_clk), .urst(por), .req(r_req), .we(r_we), .addr(r_addr), .wdata(r_wdata),
     .rdata(rdata_tr));
-  link_port #(.LOCAL_MAC(MAC_B), .LOCAL_IP(IP_B)) port_b (
-    .tx_clk(tx_pcs_clk), .tx_rst(tx_pcs_rst), .rx_clk(rx_pcs_clk_b), .rx_rst(rx_pcs_rst_b),
-    .xgmii_txd(xgmii_txd_b), .xgmii_txc(xgmii_txc_b), .xgmii_rxd(xgmii_rxd_b), .xgmii_rxc(xgmii_rxc_b),
-    .st(st_b), .st_tgl(st_tgl_b), .act(act_b));
+  link_port #(.LOCAL_MAC(LK_MAC), .LOCAL_IP(LK_IP)) port_lk (
+    .tx_clk(tx_pcs_clk), .tx_rst(tx_pcs_rst), .rx_clk(lk_rx_clk), .rx_rst(lk_rx_rst),
+    .xgmii_txd(lk_txd), .xgmii_txc(lk_txc), .xgmii_rxd(lk_rxd), .xgmii_rxc(lk_rxc),
+    .st(st_lk), .st_tgl(st_tgl_lk), .act(act_lk));
 
   wire [31:0] rdata_pa, rdata_pb;
   link_regs #(.MAC(MAC_A), .IP(IP_A)) regs_a (.clk(user_clk), .req(r_req), .addr(r_addr[5:2]),

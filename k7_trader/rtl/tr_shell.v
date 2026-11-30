@@ -9,6 +9,7 @@
 module tr_shell #(
     parameter [47:0] LOCAL_MAC = 48'h02_4B_37_00_00_6E,
     parameter [31:0] LOCAL_IP  = {8'd10, 8'd20, 8'd0, 8'd1},
+    parameter [31:0] EX_IP     = {8'd10, 8'd20, 8'd0, 8'd2}, // exchange IP reset value (EX_IP register)
     parameter integer STATS_PERIOD = 15_625_000,     // clk cycles (100 ms)
     parameter integer HLS_CORE = 1                   // 1: the HLS strategy core, 0: tr_strat_stub
 ) (
@@ -56,7 +57,7 @@ module tr_shell #(
     reg [15:0]  p_user = 16'd100;
     reg [31:0]  p_rate = 32'd1;
     reg [47:0]  p_exmac = 48'h02_4B_55_00_02_01;
-    reg [31:0]  p_exip = {8'd10, 8'd20, 8'd0, 8'd2};
+    reg [31:0]  p_exip = EX_IP;
     reg [8:0]   p_kind_en = 9'h1FF;
     reg         t2t_clear = 1'b0;
     reg         clr_v = 1'b0;
