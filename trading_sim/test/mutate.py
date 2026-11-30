@@ -68,5 +68,19 @@ elif mut == 'rate_burst':      # three extra orders in the same 1 ms window as o
     save('trsim.log', t)
 elif mut == 'fault_record':    # an exsim test-fault record in a run that doesn't expect faults
     e = load('exsim.log'); r = bytearray(e[-1]); r[9] = 0x30; struct.pack_into('<H', r, 12, 0x0130); struct.pack_into('<I', r, 28, 3); e.append(r); save('exsim.log', e)
+elif mut in ('stall', 'timeout_real'):  # a 50 ms host freeze with a timeout in its shadow / a timeout without one
+    e = load('exsim.log'); split = struct.unpack_from('<Q', e[len(e) // 2], 0)[0]
+    gap = 50000000 if mut == 'stall' else 0
+    logs = {}
+    for f in ('exsim.log', 'trsim.log', 'flow.log', 'md.log'):
+        recs = load(f)
+        for r in recs:
+            t = struct.unpack_from('<Q', r, 0)[0]
+            if t > split: struct.pack_into('<Q', r, 0, t + gap)
+        logs[f] = recs
+    t = logs['trsim.log']; at = split + gap + 100000   # 0.1 ms after the freeze ends (or after the split)
+    r = bytearray(t[0]); struct.pack_into('<Q', r, 0, at); r[9] = 0x30; struct.pack_into('<H', r, 12, 3)
+    i = next((k for k, x in enumerate(t) if struct.unpack_from('<Q', x, 0)[0] > at), len(t)); t.insert(i, r)
+    for f, recs in logs.items(): save(f, recs)
 else:
     raise SystemExit('unknown mutation ' + mut)

@@ -47,6 +47,19 @@ if [ $rc = 1 ] && grep -q "MISS  check  test faults injected" "$T/out.txt"; then
 else echo "FAIL fault_vs_expect: exit $rc"; fail=1; fi
 "$SC" --trader-port "$TP" --expect "$EXP" "$LOGS/exsim.log" "$LOGS/trsim.log" "$LOGS/flow.log" "$LOGS/md.log" > "$T/out.txt" 2>&1 \
   && echo "PASS clean_vs_expect: clean logs pass baseline.expect" || { echo "FAIL clean_vs_expect"; fail=1; }
+# host stalls: a timeout in the shadow of a 50 ms freeze of every log is a stall timeout (baseline.expect still
+# passes: it requires trader.timeouts_real 0); the same timeout without a freeze is a real one and fails it
+for case in stall timeout_real; do
+  python3 "$HERE/mutate.py" "$LOGS" "$T/$case" $case "$TP"
+  "$SC" --trader-port "$TP" --expect "$EXP" "$T/$case/exsim.log" "$T/$case/trsim.log" "$T/$case/flow.log" \
+    "$T/$case/md.log" > "$T/out.txt" 2>&1; rc=$?
+  stall=$(grep -c "host stalls (all logs silent" "$T/out.txt")
+  if [ $case = stall ] && [ $rc = 0 ] && [ $stall = 1 ] && grep -q "trader timeouts overlapping one: 1" "$T/out.txt"; then
+    echo "PASS stall: a timeout during a 50 ms freeze is a stall timeout, baseline.expect still passes"
+  elif [ $case = timeout_real ] && [ $rc = 1 ] && grep -q "MISS  metric trader.timeouts_real" "$T/out.txt"; then
+    echo "PASS timeout_real: a timeout without a freeze is real and fails baseline.expect"
+  else echo "FAIL $case: exit $rc, stall lines $stall"; fail=1; fi
+done
 python3 "$HERE/test_layout.py" "$SC" || fail=1
 rm -rf "$T"
 exit $fail

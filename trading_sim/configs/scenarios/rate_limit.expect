@@ -5,4 +5,5 @@
 check  "trader rate"         0
 metric trader.orders          3475..10425      # ±50% around 6950
 metric trader.eval.rate       14781..44343      # ±50% around 29562
-metric trader.timeouts       0
+# timeouts caused by a host stall (every log silent > 10 ms, a VM / container freeze) don't count
+metric trader.timeouts_real  0
