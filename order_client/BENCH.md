@@ -290,5 +290,9 @@ Everything is in one session dir `$R` ("Session name" at the top), and every pro
 
    - **simcheck invariants:** no crossed book, |pos| ≤ max_pos, trader fills = the exchange's fills to port 9200, final position = the signed sum of those fills, MD seq consecutive, the L3 replay matches every `'Q'`, no log_seq gaps, no transport drops, and every trader order IOC.
    - **What to report:** exit 0 means a clean run. Put the summary (fills, position, realised edge, t2t p50/p99) in `notes.txt` with any violation.
+   - **`--stall-ms 0` is required** whenever any log comes from a card (exlog or trlog), also with only one card
+     next to software logs: each card has its own clock, so simcheck's host-stall check (every log silent for 10 ms)
+     means nothing across them and could excuse a real trader timeout. simcheck turns it off by itself only when
+     `--t2t-scale` is not 1.
    - **`--t2t-scale 6.4`:** converts the K7's counted cycles to ns: 6.4 ns per counted edge (32/5, protocol.md), the same scale as the exchange's 156.25 MHz count, although the K7 clock is gated.
    - **Offsets:** `OFF_EX` and `OFF_TR` come from one token or order each, as in section 5; the trader's ts is its card's own clock.
