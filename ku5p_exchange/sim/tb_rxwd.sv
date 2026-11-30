@@ -5,7 +5,8 @@
 // lock-loss episodes count once per outage after a qualified lock (QUAL_US, 200 us here, 10 ms in the
 // design), never during bring-up, and not again for lock blips of 2..100 us inside an outage (R3: a CX3
 // laser coming up); the manual bit passes through; both Gray counts saturate at 255 (episodes on a
-// second instance with a 3 us qualification).
+// second instance with a 3 us qualification); a lock drop without a reset request restarts the
+// qualification when it is longer than the heartbeat gap limit (HB_GAP: 600 rxclk does, 200 does not).
 `timescale 1ns/1ps
 module tb_rxwd;
     reg fr = 0;   always #5 fr = ~fr;              // freerun 100 MHz
@@ -57,17 +58,27 @@ module tb_rxwd;
         // one outage with lock blips of 2..100 us in it (each followed by a reset): no extra episode
         blip(2); blip(5); blip(10); blip(20); blip(50); blip(100); blip(3); blip(100);
         chk(g2b(eg), 2, "episodes after 8 lock blips of 2..100 us inside an outage");
+        // HB_GAP: a lock drop without a reset request inside a lock period. 600 rxclk (3.8 us) is longer
+        // than any heartbeat gap, so it restarts the qualification: 150 + 150 us of lock never qualify (200 us)
+        // and the next outage adds no episode. 200 rxclk (1.3 us) is shorter than the gap limit: the 300 us
+        // count as one lock period, it qualifies, and the next outage adds one.
+        lock = 1;  #150us;  lock = 0;  repeat (600) @(posedge rxc);  lock = 1;  #150us;
+        lock = 0;  phyreq;  repeat (300) @(posedge rxc);
+        chk(g2b(eg), 2, "episodes after 150 + 150 us of lock split by a 600-cycle drop (no qualification)");
+        lock = 1;  #150us;  lock = 0;  repeat (200) @(posedge rxc);  lock = 1;  #150us;
+        lock = 0;  phyreq;  repeat (300) @(posedge rxc);
+        chk(g2b(eg), 3, "episodes after 150 + 150 us of lock with a 200-cycle drop (qualified)");
         lock = 1;  #300us;
         lock = 0;  rx_run = 0;  p0 = npulse;  #3.5ms;
         chk(npulse - p0, 3, "backstop pulses in 3.5 ms without lock or rxclk");
-        chk(g2b(eg), 3, "episodes after the backstop recovery (one episode)");
+        chk(g2b(eg), 4, "episodes after the backstop recovery (one episode)");
         rx_run = 1;  lock = 1;
         manual = 1;  repeat (100) @(posedge fr);
         chk(dp, 1, "manual reset passes through");
         manual = 0;  #300us;
         rx_run = 0;  p0 = npulse;  #2.5ms;                    // lock level frozen at 1, rxclk stopped
         chk(npulse - p0, 2, "backstop pulses in 2.5 ms with rxclk stopped while locked");
-        chk(g2b(eg), 4, "episodes after the stopped-rxclk recovery");
+        chk(g2b(eg), 5, "episodes after the stopped-rxclk recovery");
         rx_run = 1;
         // saturation: 300 lock / loss cycles of ~10 us: episodes on dut2 (3 us qualification), raw on both;
         // dut (200 us) counts no episode for them
@@ -77,7 +88,7 @@ module tb_rxwd;
         repeat (20) @(posedge fr);
         chk(g2b(rg), 255, "raw resets saturate");
         chk(g2b(eg2), 255, "episodes saturate (3 us qualification)");
-        chk(g2b(eg), 4, "episodes unchanged by 10 us locks (200 us qualification)");
+        chk(g2b(eg), 5, "episodes unchanged by 10 us locks (200 us qualification)");
         chk(bad_w, 0, "pulses not 16 cycles wide");
         if (!err) $display("PASS rxwd");
         $finish;
