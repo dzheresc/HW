@@ -48,6 +48,7 @@ SFP A TX <- MAC <- TX mux (orders first, whole frames) <- tr_tx <- kill gate <- 
 | `rtl/tr_rx.v` | MD / OE-response front end: parse, validate, realign, split into messages, seq / epoch tracking |
 | `rtl/tr_tx.v` | OE back end: one `'O'` per datagram, Ethernet / IPv4 / UDP / header built at once |
 | `rtl/tr_log.v` | log: per-source FIFOs, arbiter, log seq, 4096-record async FIFO, PIO read side |
+| `rtl/tr_regbus.v` | the register bus: PCIe target + JTAG-AXI bridge (PCIe first), registered once before it fans out; every access one cycle longer than k7_link's |
 | `rtl/tr_logdma.v`, `rtl/afifo.v` | log DMA (v2 transport, BAR0 0x100..0x17F): record serializer, k7_cap's ring writer; afifo from k7_cap |
 | `rtl/tr_t2t.v` | tick-to-trade min / max / count / sum and 32-bin histogram |
 | `rtl/tr_strat_stub.v` | strategy core stub |
@@ -218,6 +219,7 @@ LOG_DATA takes 32-bit reads only.
 
     numactl --cpunodebind=1 --membind=1 sh sim/run_sim.sh          # PASS
     sh sim/run_logdma.sh                                           # PASS (log DMA, in Docker: see the script)
+    sh sim/run_regbus.sh                                           # PASS (register bus, in Docker)
     ./timed_build.sh k7_trader 2024.2 1 upgrade_ip build           # from the HW root: build/top.bit, top.bin
     TRADER_PORT=B ./timed_build.sh k7_trader 2024.2 1 build        # the trader on SFP B (zlab ens6d1)
 
@@ -227,6 +229,11 @@ no-edge; an OE duplicate dropped; gap -> unknown top (a parameter write must not
 version, bad length and fragment drops; epoch change; kill; the position limit; all counters,
 the tick-to-trade stats and histogram; and the log (seq without gaps, each header before its
 first message, all kinds present, PCIe writes logged, a stats record).
+
+`sim/tb_regbus.sv` runs tr_regbus with the real pcie_pio (MRd/MWr TLPs), an AXI-Lite master, spi_regs,
+tr_logdma and a tr_shell stand-in: readback over both masters, 200 + 200 random accesses from both at
+once against a model, every PCIe request acked exactly once 2 cycles after pcie_pio's strobe (mutants:
+the old one-cycle PCIe or AXI ack both fail it).
 
 `sim/tb_logdma.sv` runs tr_log + tr_logdma with a host memory model and a consumer that follows
 the logdma.md polling contract: every record once, in order, intact; head writebacks only over written
