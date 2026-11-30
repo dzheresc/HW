@@ -186,7 +186,10 @@ module tr_logdma (
 
   wire [5:0]  mps_words = (cfg_mps == 3'd0) ? 6'd16 : 6'd32;   // 128 or 256 bytes
   wire [31:0] blk_size  = 32'd1 << r_blk_shift;
-  wire [31:0] ring_size = {25'd0, r_nblocks} << r_blk_shift;
+  // flow control uses min(R, 1 GB): exact for the rings the contract allows, and a larger
+  // (clamped-in) geometry only stalls earlier, never overwrites (head - tail is compared in 32 bits)
+  wire [36:0] ring_full = {30'd0, r_nblocks} << r_blk_shift;
+  wire [31:0] ring_size = (ring_full > 37'h4000_0000) ? 32'h4000_0000 : ring_full[31:0];
 
   reg  [5:0]  c_max = 0;           // words up to the next MPS boundary (a multiple of 8)
   reg  [31:0] c_free = 0;          // free bytes in the host ring
@@ -287,6 +290,7 @@ module tr_logdma (
         end
         W_DECIDE: if (adv) begin
           stalled <= run && q_nz && !q_free_ok;
+          if (run && q_nz && !q_free_ok && !stalled) c_stall <= c_stall + 1'b1;  // a new wait for ring space
           if (run && (go_stat_th || go_data || go_stat_idle)) begin
             t_stat  <= sel_stat;
             t_4dw   <= h_4dw;
@@ -295,7 +299,6 @@ module tr_logdma (
             tx_tdata <= {h_dw1, h_dw0};  tx_tkeep <= 8'hFF;  tx_tvalid <= 1'b1;
             ws <= W_HDR1;
           end else begin
-            if (run && q_nz && !q_free_ok) c_stall <= c_stall + 1'b1;
             if (idle_inc) wait_cnt <= wait_cnt + 1'b1;
             ws <= W_CALC;
           end
