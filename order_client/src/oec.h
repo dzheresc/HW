@@ -55,9 +55,9 @@ enum : uint16_t {
 class Log {
  public:
   bool open(const std::string& path, bool async);
-  void close();                  // drains the ring, closes the file (also at exit)
+  bool close();                  // drains the ring, closes the file (also at exit); false: records lost
   void avoid_cpu(int cpu);       // keep the writer thread off the socket thread's CPU
-  bool enabled() const { return f_ != nullptr; }
+  bool enabled() const { return fd_ >= 0; }
   // message copy (kinds 0x01..0x04)
   // A header record starts a datagram: it takes a new datagram id that the following msg()
   // records of the same datagram carry (protocol.md "Log record", offset 14).
@@ -72,7 +72,7 @@ class Log {
   const std::string& path() const { return path_; }
   uint32_t records() const { return seq_; }
  private:
-  FILE* f_ = nullptr;
+  int fd_ = -1;                                // the log file (write(2): no stdio buffer, exact loss count)
   std::string path_;
   uint32_t seq_ = 0;
   uint16_t dgram_ = 0;
@@ -107,6 +107,9 @@ class OeSession {
   // error. last_batch(): datagrams read by the last call (0 = the socket was empty).
   int recv(std::vector<tp::Msg>& out, int64_t timeout_ns);
   int last_batch() const { return batch_n_; }
+  // Drops after the last datagram read reach SO_RXQ_OVFL only with a later datagram: at the end
+  // of a run, take the socket's total (SO_MEMINFO) and log / print the rest.
+  void sync_drops();
   int fd() const { return fd_; }
   static constexpr int kBatch = 32;
   uint32_t tx_seq() const { return tx_seq_; }
@@ -136,6 +139,7 @@ int open_md_socket(const Common& c);  // bound to bind_ip:md_port (no SO_REUSEAD
 // The kernel's drop counter (SO_RXQ_OVFL) on received datagrams: datagrams it dropped on this
 // socket so far because the receive buffer was full.
 void enable_drop_count(int fd);
+uint32_t socket_drops_total(int fd, uint32_t known);  // max(known, the socket's SO_MEMINFO drop count)
 // Sets SO_RCVBUF (and SO_SNDBUF if snd) to bytes. Unprivileged, Linux caps the request at
 // net.core.rmem_max / wmem_max without an error: a receive buffer smaller than asked is reported
 // on stderr (README "Performance").

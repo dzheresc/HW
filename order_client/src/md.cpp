@@ -408,6 +408,12 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
     }
   }
   rx.stop();
+  if (uint32_t total = socket_drops_total(fd, sock_drops); total != sock_drops) {  // after the last datagram read
+    g_log.event(tp::kLogError, kErrSockDrop, total - sock_drops, 0, total);
+    if (!top) fprintf(stderr, "oec md: receive socket dropped %u datagrams (buffer full; total %u)\n",
+                      total - sock_drops, total);
+    sock_drops = total;
+  }
   if (top) draw(true);
   close(fd);
   printf("md: %llu datagrams, %llu messages, %llu heartbeats, %llu gaps (%llu lost), %llu backwards, %llu resets, "

@@ -189,7 +189,7 @@ int main(int argc, char** argv) {
   }
   if (g_log.enabled()) {
     if (!c.quiet) fprintf(stderr, "log: %u records -> %s\n", g_log.records(), g_log.path().c_str());
-    g_log.close();
+    if (!g_log.close() && rc == 0) rc = 1;  // the log lost records: the run is not clean
   }
   return rc;
 }

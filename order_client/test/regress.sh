@@ -107,13 +107,15 @@ else fail "md port exclusive" "rc $rc: $out"; fi
 
 # 6. batch is paced by default (10k msg/s) and gets every answer (LOW). Loopback UDP can still drop
 #    under CPU load (net.core.rmem_max caps the socket buffers), so a lost answer only passes if a
-#    socket drop counter (stub's OE socket or oec's, SO_RXQ_OVFL) accounts for it.
+#    socket drop counter (stub's OE socket or oec's) accounts for it. Both counters include drops after
+#    the last datagram read (SO_MEMINFO at the end; SO_RXQ_OVFL alone missed those under load), and the
+#    timeout is 2 s, so a slow answer on a loaded host is not mistaken for a lost one.
 start_stub
 python3 -c "
 print('side,symbol,qty,price,tif')
 for i in range(3000): print('B,%d,1,%d,DAY' % (i % 4, 10000 + i % 4096))" > big.csv
 t0=$(date +%s%N)
-out=$(oec batch big.csv --quiet --timeout 500 2>&1); rc=$?
+out=$(oec batch big.csv --quiet --timeout 2000 2>&1); rc=$?
 ms=$(( ($(date +%s%N) - t0) / 1000000 ))
 stop_stub > /dev/null
 sdrop=$(sed -n 's/^rx_dropped //p' stub.out)
