@@ -83,7 +83,7 @@ module qsfp10g #(
     wire [3:0] tx_done, rx_done, tx_active, rx_active, pgood, cdrlock;
     wire [3:0] txclk, rxclk;
     wire [3:0] block_lock, high_ber, rx_status;
-    wire [31:0] wd_retries;                // per lane, Gray, freerun domain (rx_lock_wd)
+    wire [31:0] wd_retries, wd_episodes;   // per lane, Gray, freerun domain (rx_lock_wd)
     wire [3:0] ev_idle, ev_lf, ev_rf, ev_bad, ev_sof, ev_dv;
     wire [4*256-1:0] st_raw;
     wire [3:0]       st_tgl;
@@ -181,7 +181,7 @@ module qsfp10g #(
         rst_sync u_rxrst (.clk(rxclk[g]), .arst(~rx_done[g]), .rst(rx_rst));
         rx_lock_wd u_wd (.freerun(freerun), .rxclk(rxclk[g]), .rx_rst(rx_rst), .reset_req(phy_rx_reset_req),
             .block_lock(block_lock[g]), .manual(ctl_s2[1 + g]), .rx_dp_reset(rx_dp_reset),
-            .retries_gray(wd_retries[8*g +: 8]));
+            .retries_gray(wd_retries[8*g +: 8]), .episodes_gray(wd_episodes[8*g +: 8]));
 
         wire [63:0] xgmii_rxd, xgmii_txd;
         wire [7:0]  xgmii_rxc, xgmii_txc;
@@ -287,11 +287,12 @@ module qsfp10g #(
     // stat: [0] QPLL0 lock  [7:4] gtpowergood  [11:8] tx reset done  [15:12] rx reset done
     //       [19:16] tx usrclk active  [23:20] rx usrclk active  [27:24] CDR lock  [31:28] rx datavalid dropped (sticky)
     // lane_stat[n]: [0] block lock  [1] high BER  [2] rx_status (lock, no high BER)
-    //               [15:8] RX datapath resets by the lock watchdog (rx_lock_wd), saturating at 255
+    //               [15:8] lock-loss episodes after the first lock (rx_lock_wd), saturating at 255
+    //               [23:16] RX datapath resets by the lock watchdog, bring-up included, saturating at 255
     wire [31:0] stat_raw = {dv_drop, cdrlock, rx_active, tx_active, rx_done, tx_done, pgood, 3'd0, qpll0lock};
     wire [127:0] lane_raw;
     generate for (g = 0; g < 4; g = g + 1) begin : lr
-        assign lane_raw[32*g +: 32] = {16'd0, wd_retries[8*g +: 8], 5'd0, rx_status[g], high_ber[g], block_lock[g]};
+        assign lane_raw[32*g +: 32] = {8'd0, wd_retries[8*g +: 8], wd_episodes[8*g +: 8], 5'd0, rx_status[g], high_ber[g], block_lock[g]};
     end endgenerate
     (* ASYNC_REG = "TRUE" *) reg [159:0] st_s1 = 0, st_s2 = 0;
     always @(posedge clk) begin
@@ -299,12 +300,13 @@ module qsfp10g #(
         st_s2 <= st_s1;
     end
     assign stat      = st_s2[31:0];
-    // the retry counts cross in Gray code (one bit changes at a time, at most every ~2 ms): decode here
+    // the watchdog counts cross in Gray code (one bit changes at a time, at most every ~2 ms): decode here
     function [7:0] g2b(input [7:0] x);
         integer i; begin g2b[7] = x[7]; for (i = 6; i >= 0; i = i - 1) g2b[i] = g2b[i+1] ^ x[i]; end
     endfunction
     generate for (g = 0; g < 4; g = g + 1) begin : ls
-        assign lane_stat[32*g +: 32] = {16'd0, g2b(st_s2[32 + 32*g + 8 +: 8]), st_s2[32 + 32*g +: 8]};
+        assign lane_stat[32*g +: 32] = {8'd0, g2b(st_s2[32 + 32*g + 16 +: 8]), g2b(st_s2[32 + 32*g + 8 +: 8]),
+                                        st_s2[32 + 32*g +: 8]};
     end endgenerate
 endmodule
 
