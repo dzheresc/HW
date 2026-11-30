@@ -230,10 +230,12 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
             if (le32(f, 46) != n_orders + 1) fail($sformatf("%s: header seq %0d", what, le32(f, 46)));
             if (f[50] != 0 || f[51] != 0) fail({what, ": epoch/flags"});
             if (f[58] != "O" || f[59] != side || f[60] != 1 || le16(f, 62) != sym || le16(f, 64) != 16'd100)
-                fail({what, ": order type/side/tif/symbol/user"});
+                fail($sformatf("%s: order type %s side %s tif %0d symbol %0d user %0d", what, f[58], f[59], f[60],
+                               le16(f, 62), le16(f, 64)));
             if (le32(f, 70) != px || le32(f, 74) != qty)
                 fail($sformatf("%s: price %0d qty %0d", what, le32(f, 70), le32(f, 74)));
             if (le32(f, 66) != n_orders + 1) fail({what, ": token"});
+            if (be16(f, 18) != n_orders[15:0]) fail($sformatf("%s: ip_id %0d", what, be16(f, 18)));
         end
         n_orders++;
         $display("order %0d ok: %s", n_orders, what);
@@ -564,6 +566,39 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
             #20000;                             // 40 KILL beats, each re-evaluating every symbol in the core
             if (shell.p_kill !== 1'b0) fail("KILL not released after 20 pairs");
         end
+
+        // back-to-back orders: a KILL release re-evaluates every symbol, so tops that crossed while
+        // killed fire one after another; each frame needs its own ip_id and header checksum
+        // (orders above were dropped from rxq without expect_order: count from ORDERS again)
+        wait_snap();  rd(12'hED0, v);  n_orders = v;
+        ack(n_orders, 0);       // the last of them (sym 0, after the max_pos write) is still outstanding
+        wr(12'hE14, 100);                                      // USER back to 100
+        wr(12'hE10, 1);  #2000;
+        wr(par(0, 0), 10092);  wr(par(0, 1), 4);               // sym 0: no edge on 10090 / 10094
+        wr(par(1, 4), 0);                                      // sym 1 off
+        for (int s = 2; s < 4; s++) begin
+            wr(par(s, 0), 10100);  wr(par(s, 1), 4);  wr(par(s, 2), 10);  wr(par(s, 3), 1000);  wr(par(s, 4), 1);
+        end
+        begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); m.push_back(msg_q(2, 10090, 20, 10094, 5));
+              m.push_back(msg_q(3, 10090, 20, 10094, 5)); send(md(7, 2, m)); end
+        expect_none("back-to-back: killed");
+        rxq = {};
+        wr(12'hE10, 0);
+        expect_order("B", 2, 10094, 5, "back-to-back 1 of 2");
+        expect_order("B", 3, 10094, 5, "back-to-back 2 of 2");
+        expect_none("back-to-back: only two");
+        // a burst of four: every symbol crosses at the release
+        wr(12'hE10, 1);  #2000;
+        for (int s = 0; s < 4; s++) begin
+            wr(par(s, 0), 10100);  wr(par(s, 1), 4);  wr(par(s, 2), 10);  wr(par(s, 3), 1000);  wr(par(s, 4), 1);
+        end
+        begin bq_t m[$]; for (int s = 0; s < 4; s++) m.push_back(msg_q(s, 10090, 20, 10094, 5));
+              send(md(8, 2, m)); end
+        expect_none("burst: killed");
+        rxq = {};
+        wr(12'hE10, 0);
+        for (int s = 0; s < 4; s++) expect_order("B", s, 10094, 5, $sformatf("burst %0d of 4", s + 1));
+        expect_none("burst: only four");
 
         if (errors == 0) $display("TEST PASSED");
         else $display("TEST FAILED (%0d errors)", errors);
