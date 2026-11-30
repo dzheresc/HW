@@ -1,5 +1,6 @@
 # Non-project build: vivado -mode batch -source build.tcl   (Vivado 2024.2)
-# env: TRADER_PORT=A|B (default A); ALLOW_TIMING_FAIL=1 writes a bitstream even if timing fails (bring-up only)
+# env: TRADER_PORT=A|B (default A); ALLOW_TIMING_FAIL=1 writes a bitstream even if timing fails (bring-up only);
+#      PLACE_DIRECTIVE / ROUTE_DIRECTIVE: Vivado directives for place_design / route_design (default none)
 # ip/*.xci started as copies from k7_cap (2017.4) and were upgraded by upgrade_ip.tcl.
 set d [file normalize [file dirname [info script]]]
 cd $d
@@ -24,10 +25,14 @@ synth_design -top top -include_dirs $d/rtl -generic TRADER_PORT=\"$tp\"
 # verilog-ethernet CDCs: bus-skew bounds on the async FIFO pointers, ASYNC_REG (shared file, see header)
 source $d/eth_cdc.tcl
 write_checkpoint -force build/synth.dcp
+# PLACE_DIRECTIVE / ROUTE_DIRECTIVE in the environment pick Vivado directives (default: none), e.g.
+# to check that timing closes with margin across implementation variations, not by one lucky run
+proc envdir {name} { global env; return [expr {[info exists env($name)] && $env($name) ne "" ? [list -directive $env($name)] : {}}] }
+puts "IMPL place [envdir PLACE_DIRECTIVE] route [envdir ROUTE_DIRECTIVE]"
 opt_design
-place_design
+place_design {*}[envdir PLACE_DIRECTIVE]
 phys_opt_design
-route_design
+route_design {*}[envdir ROUTE_DIRECTIVE]
 phys_opt_design
 write_checkpoint -force build/routed.dcp
 report_timing_summary -file build/timing.rpt
