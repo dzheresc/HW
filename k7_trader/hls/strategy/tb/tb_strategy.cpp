@@ -62,7 +62,9 @@ struct Tb {
   }
   in_word word(msg_t m, uint16_t flags) {
     in_word w = 0;
-    w(255, 0) = m; w(319, 256) = rx; w(351, 320) = 0x0A140002; w(367, 352) = 9100; w(383, 368) = ev & 0xFFFF;
+    // tag per the shell contract: {rx_ts[63:0], peer_ip[31:0], peer_port[15:0], dgram_id[15:0]}, MSB first
+    w(383, 320) = rx; w(319, 288) = 0x0A140002; w(287, 272) = 9100; w(271, 256) = ev & 0xFFFF;
+    w(255, 0) = m;
     w(399, 384) = flags;
     return w;
   }
@@ -184,6 +186,7 @@ int main() {
   setup.push_back(tb.prm(P_RATE, 0, qlat ? 0xFFFFFFFFu : 3));
   if (qlat) setup.push_back(tb.prm(P_ACK, 0, 0));
 
+  const size_t ndir = 11;
   for (long n = 0; n < N; n++) {
     tb.ev = n;
     uint64_t step = qlat ? 640 : (tb.p(0.01) ? tb.r(30000000) : 50 + tb.r(40000));
@@ -196,8 +199,33 @@ int main() {
     bool is_prm = false;
     prm_word pw = 0;
     in_word iw = 0;
+    long dn = n - (long)setup.size();
     if (n < (long)setup.size()) { is_prm = true; pw = setup[n]; }
-    else {
+    else if (!qlat && dn < (long)ndir) {
+      // Directed: a gap / epoch makes every top unknown, also for evaluations a parameter write triggers
+      // (R3's integration case: gap with a 'Q' for symbol 1, then EDGE[0] = 4 must give 0x10/8 for symbol 0).
+      auto quiet_q = [&](unsigned sym) {  // a 'Q' that meets no edge
+        msg_t q = 0; unsigned k = sym % NSYM;
+        setf<0, 1>(q, 'Q'); setf<1, 1>(q, 3); setf<4, 2>(q, sym);
+        setf<8, 4>(q, tb.fv[k] - 100); setf<12, 4>(q, 10); setf<16, 4>(q, tb.fv[k] + 100); setf<20, 4>(q, 10);
+        setf<24, 8>(q, tb.now);
+        return q;
+      };
+      uint16_t one = IN_MD | IN_FIRST | IN_LAST;
+      switch (dn) {
+        case 0: iw = tb.word(quiet_q(0), one); break;
+        case 1: iw = tb.word(quiet_q(1), one); break;
+        case 2: iw = tb.word(quiet_q(1), one | IN_GAP); break;                  // gap, 'Q' for symbol 1
+        case 3: is_prm = true; pw = tb.prm(P_EDGE, 0, 4); break;               // per-symbol write: sym 0 unknown
+        case 4: is_prm = true; pw = tb.prm(P_RATE, 0, 3); break;               // global write: 0, 2, 3 unknown
+        case 5: iw = tb.word(quiet_q(0), one); break;
+        case 6: iw = tb.word(quiet_q(2), one | IN_EPOCH); break;                // epoch change, 'Q' for symbol 2
+        case 7: is_prm = true; pw = tb.prm(P_FV, 0, tb.fv[0]); break;          // sym 0 unknown again
+        case 8: is_prm = true; pw = tb.prm(P_KILL, 0, 0); break;               // global write
+        case 9: iw = tb.word(quiet_q(3), one | IN_GAP | IN_EPOCH); break;       // both, 'Q' for symbol 3
+        default: is_prm = true; pw = tb.prm(P_ENABLE, 1, 1); break;            // sym 1 unknown now too
+      }
+    } else {
       // due exchange responses first, then queued MD, then a new event
       size_t due = tb.pend.size();
       for (size_t i = 0; i < tb.pend.size(); i++)
@@ -242,6 +270,17 @@ int main() {
     bool ok = cmp<289>("orders", n, dor, ro.orders) & cmp<512>("log", n, dlg, ro.log);
     for (int c = 0; c < 9; c++)
       if (dev[c] != ro.ev_count[c]) { printf("MISMATCH at event %ld: ev code %d x%u, model x%u\n", n, c, dev[c], ro.ev_count[c]); ok = false; }
+    // aux = the triggering input's rx_ts_cycles[31:0] (auxv 1) for an order from a market input, 0 / auxv 0 for one
+    // from a parameter write (checked against what the TB put in the tag, not against the model)
+    for (auto& o : dor) {
+      bool want_v = !is_prm;
+      uint32_t want_aux = is_prm ? 0u : (uint32_t)iw(351, 320);  // rx_ts_cycles[31:0] as the TB packed it (tag[95:64])
+      if ((bool)o[288] != want_v || (uint32_t)o(287, 256) != want_aux) {
+        printf("MISMATCH at event %ld: order aux %08x auxv %d, the input's rx_ts[31:0] %08x\n", n, (unsigned)o(287, 256),
+               (int)o[288], want_aux);
+        ok = false;
+      }
+    }
     const tr::Strategy& M = gold.model();
     for (int k = 0; k < NSYM; k++) {
       if ((uint32_t)pos_o(32 * k + 31, 32 * k) != (uint32_t)(int32_t)M.position(k) ||

@@ -287,7 +287,7 @@ wait_event:
   } else {
     in_word iw = in.read();
     msg_t m = iw(255, 0);
-    ap_uint<64> rx_ts = iw(319, 256);
+    ap_uint<64> rx_ts = iw(383, 320);  // tag = {rx_ts[63:0], peer_ip, peer_port, dgram_id}, MSB first
     ap_uint<16> flags = iw(399, 384);
     ap_uint<8> type = fld<0, 1>(m);
     ap_uint<16> sym = fld<4, 2>(m);
