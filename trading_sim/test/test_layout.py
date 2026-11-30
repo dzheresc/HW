@@ -95,8 +95,85 @@ with tempfile.TemporaryDirectory() as d:
     for with_c, want in ((False, (0, 0)), (True, (1, 1))):
         got = trig_case(d, with_c)
         if got != want: print(f'FAIL rate: trigger case {"with" if with_c else "without"} the 71245.5/.6 ms orders: exit {got[0]}, {got[1]} violations (want {want})'); rok = False
-print('PASS rate: K7 decision-time windows (killB / sw500 false positives gone; bursts inside a window, at its start, '
-      'and by trigger record caught)' if rok else 'FAIL rate')
+# Upper bound = the fired 0x10 record, not the OE-out copy: a TX stalled past the ms edge (OE-out 15 us after its
+# 0x10 record) must not let the order move into the next window. Rate 1, Z decided at 38329.5 ms, A at 38329.99 ms
+# with its copy at 38330.005 ms (t2t 1000 cycles): both were decided in 38329.
+def stall_case(d):
+    recs = [rec(2, 0x20, 1, peer_ip=18, aux=1, ts=38000000000)]
+    for fired, out, lat, tok in ((38329500000, 38329500006, 45, 1), (38329990000, 38330005000, 1000, 2)):
+        o = order('B', 0, tok, 12050, 1)
+        recs += [rec(2, 0x10, 1, peer_ip=12060, peer_port=(ord('B') << 8) | 0, aux=1, msg=o, ts=fired),
+                 rec(2, 0x02, aux=lat, msg=o, ts=out)]
+    write(f'{d}/stall.log', recs)
+    r = subprocess.run([sc, '--t2t-scale', 'k7', '--stall-ms', '0', f'{d}/stall.log'], capture_output=True, text=True)
+    return r.returncode, r.stdout.count('VIOLATION trader rate')
+# An order fired by a parameter write has no t2t (aux 0). Its decision is no earlier than the register-write record
+# (0x20/0x0100) of the parameter the core handled last (0x20/1): ENABLE sym 0 (0xE50) written at W, core record at
+# W + 60 ns, 0x10 at W + 80, copy at W + 87. Rate 2, two more orders decided at 38330.3 and .4 ms. W 10 ns before the
+# 38330 ms edge: it may belong to 38329: pass (pinning it to its 0x10 stamp was a false alarm). W 10 ns after the
+# edge: three in 38330: fail.
+# early: the same parameter was also written at 38329 ms (its own core record then): the bound is the LATEST write
+# at or before the 0x10 record, so W 10 ns after the edge still fails. trig: no register-write record, but the
+# 0x10 record names a datagram whose 'Q' for the symbol is at W: that trigger bounds it too (W after the edge: fail).
+def param_case(d, w, early=False, trig=False):
+    def tagged(r, did): b = bytearray(r); struct.pack_into('<H', b, 14, did); return bytes(b)
+    recs = [rec(2, 0x20, 1, peer_ip=18, aux=2, ts=38000000000)]
+    if early: recs += [rec(2, 0x20, 0x0100, peer_ip=0xE50, aux=1, ts=38329000000), rec(2, 0x20, 1, peer_ip=5, aux=1, ts=38329000060)]
+    if trig: recs += [tagged(rec(2, 0x04, msg=struct.pack('<BBHHH', ord('Q'), 0, 0, 0, 0) + b'\0' * 24, ts=w), 9)]
+    else: recs += [rec(2, 0x20, 0x0100, peer_ip=0xE50, aux=1, ts=w), rec(2, 0x20, 1, peer_ip=5, peer_port=0, aux=1, ts=w + 60)]
+    o = order('B', 0, 1, 12050, 1)
+    recs += [tagged(rec(2, 0x10, 1, peer_ip=12060, peer_port=(ord('B') << 8) | 0, aux=1, msg=o, ts=w + 80), 9 if trig else 0),
+             rec(2, 0x02, aux=0, msg=o, ts=w + 87)]
+    for fired, tok in ((38330300000, 2), (38330400000, 3)):
+        o = order('B', 0, tok, 12050, 1)
+        recs += [rec(2, 0x10, 1, peer_ip=12060, peer_port=(ord('B') << 8) | 0, aux=1, msg=o, ts=fired),
+                 rec(2, 0x02, aux=45, msg=o, ts=fired + 6)]
+    write(f'{d}/param.log', recs)
+    r = subprocess.run([sc, '--t2t-scale', 'k7', '--stall-ms', '0', f'{d}/param.log'], capture_output=True, text=True)
+    return r.returncode, r.stdout.count('VIOLATION trader rate')
+# trsim stamps an input's 'Q' copy, the 0x10 record and the order copy with the same `now` (the datagram's rx), and
+# its core records carry the input's dgram id, so the trigger bound makes the span 0. Its t2t (aux, ns) is tens of
+# us, so the frame-rx bound alone would leave a 50 us blind zone. Rate 1: A decided 10 us after the 38330 ms edge
+# (t2t 50 us), B at 38330.5 ms: a real violation. Without dgram ids (trsim before this change) it passes.
+def trsim_case(d, with_id):
+    recs = [rec(2, 0x20, 1, peer_ip=18, aux=1, ts=38000000000)]
+    for now, tok, did in ((38330010000, 1, 40), (38330500000, 2, 41)):
+        o = order('B', 0, tok, 12050, 1)
+        q = bytearray(rec(2, 0x04, msg=struct.pack('<BBHHH', ord('Q'), 0, 0, 0, 0) + b'\0' * 24, ts=now))
+        f = bytearray(rec(2, 0x10, 1, peer_ip=12060, peer_port=(ord('B') << 8) | 0, aux=1, msg=o, ts=now))
+        for x in (q, f): struct.pack_into('<H', x, 14, did if with_id or x is q else 0)
+        recs += [bytes(q), bytes(f), rec(2, 0x02, aux=50000, msg=o, ts=now)]
+    write(f'{d}/trsim.log', recs)
+    r = subprocess.run([sc, '--stall-ms', '0', f'{d}/trsim.log'], capture_output=True, text=True)
+    return r.returncode, r.stdout.count('VIOLATION trader rate')
+# The K7 core samples now_ms one cycle before the pop that stamps the trigger record, so a trigger stamped at exactly
+# ms + 0 may belong to the previous ms (R3's soak650, token 156234). Rate 2: one order at 38329.5 ms, the order T
+# whose trigger 'Q' is at 38330 ms + OFF (0x10 at +80, copy at +87, t2t 45), two more at 38330.3 / .4 ms.
+# OFF 0: T may be in 38329: pass. OFF 7 (one cycle later): T is in 38330 with the other two: fail.
+def edge_case(d, off):
+    def tagged(r, did): b = bytearray(r); struct.pack_into('<H', b, 14, did); return bytes(b)
+    recs = [rec(2, 0x20, 1, peer_ip=18, aux=2, ts=38000000000)]
+    for t0, tok, did in ((38329500000, 1, 0), (38330000000 + off, 2, 9), (38330300000, 3, 0), (38330400000, 4, 0)):
+        o = order('B', 0, tok, 12050, 1)
+        if did: recs.append(tagged(rec(2, 0x04, msg=struct.pack('<BBHHH', ord('Q'), 0, 0, 0, 0) + b'\0' * 24, ts=t0), did))
+        recs += [tagged(rec(2, 0x10, 1, peer_ip=12060, peer_port=(ord('B') << 8) | 0, aux=1, msg=o, ts=t0 + 80), did),
+                 rec(2, 0x02, aux=45, msg=o, ts=t0 + 87)]
+    write(f'{d}/edge.log', recs)
+    r = subprocess.run([sc, '--t2t-scale', 'k7', '--stall-ms', '0', f'{d}/edge.log'], capture_output=True, text=True)
+    return r.returncode, r.stdout.count('VIOLATION trader rate')
+with tempfile.TemporaryDirectory() as d:
+    for name, got, want in (('trigger at ms + 0', edge_case(d, 0), (0, 0)),
+                            ('trigger at ms + 7 ns', edge_case(d, 7), (1, 1)),
+                            ('stalled TX', stall_case(d), (1, 1)),
+                            ('param write 10 ns before the edge', param_case(d, 38329999990), (0, 0)),
+                            ('param write 10 ns after the edge', param_case(d, 38330000010), (1, 1)),
+                            ('param written twice, latest 10 ns after the edge', param_case(d, 38330000010, early=True), (1, 1)),
+                            ('aux 0, no register write, trigger after the edge', param_case(d, 38330000010, trig=True), (1, 1)),
+                            ('trsim, trigger by dgram id', trsim_case(d, True), (1, 1)),
+                            ('trsim, no dgram ids (frame bound)', trsim_case(d, False), (0, 0))):
+        if got != want: print(f'FAIL rate: {name}: exit {got[0]}, {got[1]} violations (want {want})'); rok = False
+print('PASS rate: decision-time windows (killB / sw500 false positives gone; bursts inside a window, at its start, '
+      'by trigger record (1-cycle latch slack), after a stalled TX, by a parameter write and on trsim records caught)' if rok else 'FAIL rate')
 
 # exchange OE in -> first response: the first output datagram to that peer created AFTER the input (later dgram id,
 # mod 2^16). R3's sw500 case: an 'E' to the flow client's resting order (dgram 51203) left 12 ns after the client's

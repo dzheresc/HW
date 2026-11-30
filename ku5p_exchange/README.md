@@ -154,14 +154,15 @@ backstop in the free-running clock when no block-lock heartbeat (an rxclk toggle
 locked, so a stopped rxclk counts as no lock) has arrived for 100 ms; QCTRL[7:4] still
 resets a lane by hand. No PLL reset: QPLL0 is shared by all four lanes. The lane status register
 (0xC20 + 0x20 n) counts, saturating at 255: [15:8] lock-loss episodes (a watchdog reset after the lane had
-been locked for >= 256 rxclk cycles; bring-up before the first lock counts 0, one loss with many retries
-counts 1) and [23:16] all watchdog resets (bring-up included: a ConnectX-3 partner that needs 0.5 s to
+held a qualified lock, block lock with uninterrupted heartbeats for 10 ms; bring-up before the first lock
+counts 0, and one outage counts 1 however many retries and short lock blips it has: with a 256-cycle
+qualification one 2 s zlab ens6 bounce counted 27, as the CX3's laser came up) and [23:16] all watchdog resets (bring-up included: a ConnectX-3 partner that needs 0.5 s to
 restart its TX after a load saturates it, as R3 saw on lanes 2 and 3). Before this a lane that came out
 of its one reset unlocked stayed down until the next load (lane 2 after one JTAG load of b226b23: hiBER,
 RX clock +1870 ppm). `tb_rxwd` covers it (requests during PCS reset ignored, one 16-cycle pulse per
 request, backstop every 100 ms without lock, also with rxclk stopped while locked, manual bit,
-episodes once per loss and not before the first lock nor for a lock blip shorter than the heartbeat,
-both counts saturating); mutants FAIL.
+episodes once per outage after a qualified lock, not during bring-up nor for 2..100 us lock blips in
+an outage, both counts saturating); mutants FAIL.
 
 **Clocks.** core_clk = 156.25 MHz from an MMCM on the QSFP 100 MHz oscillator (100 x 12.5 / 8), the same
 oscillator as the GTs, so no drift; not a lane's TXUSRCLK2, because the four TX user clocks come from

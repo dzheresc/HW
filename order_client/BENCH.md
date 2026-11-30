@@ -124,6 +124,7 @@ Run everything from the session directory, each process with its **own** `--log`
 
    - **Expect:** a status line every second; at the end "cleanup: done, nothing open", 0 timeouts and exit 0. In window 1, the top of symbol 0 should follow the mid.
    - **Next steps** only if this is clean: `--syms 0,1,2,3 --rate 200`, then 1000. The software exchange did 1000 msg/s with 0 gaps; the FPGA's input FIFO holds 512 messages.
+   - **High rates (5k msg/s and up):** see "High-rate runs" below.
 
 7. **Stop:** quit `md` (Ctrl-C; it prints a summary: gaps, mismatches, socket drops). Then stop exlog on oldgamer (section 3).
 
@@ -290,5 +291,39 @@ Everything is in one session dir `$R` ("Session name" at the top), and every pro
 
    - **simcheck invariants:** no crossed book, |pos| ≤ max_pos, trader fills = the exchange's fills to port 9200, final position = the signed sum of those fills, MD seq consecutive, the L3 replay matches every `'Q'`, no log_seq gaps, no transport drops, and every trader order IOC.
    - **What to report:** exit 0 means a clean run. Put the summary (fills, position, realised edge, t2t p50/p99) in `notes.txt` with any violation.
+   - **`--stall-ms 0` is required** whenever any log comes from a card (exlog or trlog), also with only one card
+     next to software logs: each card has its own clock, so simcheck's host-stall check (every log silent for 10 ms)
+     means nothing across them and could excuse a real trader timeout. simcheck turns it off by itself only when
+     `--t2t-scale` is not 1.
    - **`--t2t-scale 6.4`:** converts the K7's counted cycles to ns: 6.4 ns per counted edge (32/5, protocol.md), the same scale as the exchange's 156.25 MHz count, although the K7 clock is gated.
    - **Offsets:** `OFF_EX` and `OFF_TR` come from one token or order each, as in section 5; the trader's ts is its card's own clock.
+
+## 9. High-rate runs (zlab, 5k msg/s and up)
+
+oec flow keeps 20k msg/s and md reads 13k datagrams/s only with its own cores and without per-message text output (order_client/README.md "Performance"). zlab has 6 cores; CPU n and n+6 are the two threads of core n.
+
+    $OEC --cpu 3 --spin --log md.log md --check --quiet   # or --top; never per-message text at these rates
+    $OEC --cpu 2 --spin --log flow.log flow --syms 0,1 --rate 20000 --duration 60 --seed 7
+
+- **Cores:** md's receiver on CPU 3 and flow on CPU 2; keep 8 and 9 (their siblings) free of other work. Their other threads (log writers, md's processing) run on the remaining CPUs. `--spin` keeps CPU 2 at 100% for the run.
+- **Receive buffer:** oec asks for 8 MB on the MD socket. If stderr says `receive buffer 208 KB ... capped by net.core.rmem_max`, the socket holds ~100 datagrams (~8 ms of MD at 13k datagrams/s), and any longer stall of md's receiver loses MD. ⚠ Raising the cap changes host settings and needs root on zlab: ask the lead first. Then `sudo sysctl -w net.core.rmem_max=16777216` (lost at reboot) and restart md; the warning must be gone.
+- **Check afterwards:** the md summary has `gaps 0` and `socket drops 0`; flow's per-second status lines show about the asked rate (19.7-19.8k msg/s at `--rate 20000` on the VM; the `final` line is ~2% lower because its time includes the cleanup). `simcheck` reports md socket drops as a "socket drops" violation.
+
+### Hardware results 2026-11-30
+
+R3 ran the commands above with oec e08eda9 (`~/oec/bin-perf`), with the K7 trader, the exchange and the trader logs drained by DMA, and without changing `rmem_max`. Logs: zlab `~/r3_k7trader/oec5k_195941`, `oec20k_200249`; oldgamer `~/r3_e2e/oec5k_195939`, `oec20k_200247`.
+
+| | before (dma20k_191206, oec main) | 5k | 20k |
+|---|---|---|---|
+| flow msg/s (final line) | 10471 | 4983 | 19934 (status lines 19997) |
+| client request → first response p50 / p90 / p99 | 34 / 671 / 49209 µs | 13.3 / 18.6 / 22.4 µs | 10.3 / 11.5 / 13.9 µs |
+| max | 53 ms | 231 µs | 169 µs |
+| md gaps / socket drops | 1 (103 lost) / 81 | 0 / 0 | 0 / 0 |
+| flow or md log silent > 5 ms during the run | 974 | 0 | 0 |
+| simcheck | FAIL (MD gap) | PASS | PASS |
+
+- **Pacing:** at 20k msg/s the send interval is p50 / p99 50.0 / 51.3 µs; the longest silence in flow.log is 0.19 ms: check_timeouts + prune every 100 ms.
+- **Tail:** 0.04% of responses take > 30 µs (both runs), max 169 µs at 20k and 231 µs at 5k. It isn't oec: flow kept sending every 50 µs while it waited, and the late responses came in one receive batch, 2-4 together. The exchange answered every request in ≤ 0.81 µs. So the delay is in the host receive path (NIC interrupt / NAPI). Not tried yet (root, host settings): interrupt moderation off (`ethtool -C ens6 adaptive-rx off rx-usecs 0`), and the IRQ placement below.
+- **IRQs:** ens6 (mlx4, 03:00.0) completion interrupts went to CPU 1 (mlx4-8, 1.31 M in the 20k run), CPU 7 (mlx4-3, 1.20 M) and **CPU 8** (mlx4-4, 1.24 M), about one interrupt per packet. CPU 8 is the sibling of flow's CPU 2. Moving mlx4-4 off CPU 8 (`/proc/irq/N/smp_affinity`, root) is the next thing to try for the tail.
+- **Receive buffer:** 208 KB (rmem_max not raised) was enough: md's receiver thread never fell behind.
+

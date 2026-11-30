@@ -175,20 +175,31 @@ strategy's clock). The core latches it once per event, when it pops the message,
 latch: the OE-out copy is stamped at TX, up to one tick-to-trade later. So simcheck bounds each order's decision
 time:
 - earliest: its trigger record, the MD-in `'Q'` of the order's symbol in the datagram named by the fired 0x10
-  record's dgram id (the K7 core wrapper writes the id of the input it last popped; with several such `'Q'`s,
-  the earliest). It is stamped when the core was handed that message, at most 84 ns before the 0x10 record on
-  R3's runs. Without one (trsim leaves the id 0): the rx of the trigger's datagram = OE-out ts − t2t (+ 1 cycle +
-  1 ns of stamping skew on the K7). That frame bound alone is too early for the later messages of a multi-message
-  datagram: a snapshot received before a ms edge can have its sym-1 `'Q'` popped after it;
-- latest: its fired 0x10 record (written after the decision), else the OE-out ts;
-- an order with no t2t (fired by a parameter write) has no earliest bound other than the latest one.
-- If the core ever popped the next datagram's first message before its 0x10 record left (log backpressure), the
-  trigger found would be too late. That can only add a violation, never hide one.
+  record's dgram id (the K7 core wrapper and trsim write the id of the input being processed; with several such
+  `'Q'`s, the earliest). It is stamped when the core was handed that message: at most 84 ns before the 0x10
+  record on R3's K7 runs, and the same `now` as the 0x10 record in trsim (span 0, exact). Without one: the rx of
+  the trigger's datagram = OE-out ts − t2t (+ 1 cycle + 1 ns of stamping skew on the K7). That frame bound alone
+  is too early for the later messages of a multi-message datagram (a snapshot received before a ms edge can have
+  its sym-1 `'Q'` popped after it), and in trsim it is one software t2t wide (17-73 us);
+- an order with no t2t (`aux` 0: fired by a parameter write, e.g. the KILL release) starts no earlier than the
+  register write (0x20/0x0100) of the parameter the core handled last before its 0x10 record (0x20/1 or 0x30/2):
+  the shell logs that write as it queues the parameter for the core (64 ns before the 0x10 record in killB).
+  Its trigger record, if one is found, bounds it as well. Without either, no earlier than the previous order's
+  earliest (only when records were lost, which simcheck reports itself); that order is outside the zone below;
+- latest: its fired 0x10 record (written after the decision), else the OE-out ts (a TX stalled past an edge does
+  not move the order);
+- both of those bounds are moved one K7 cycle (7 ns) earlier: the HLS core samples `now_ms` (an `ap_none`
+  port) at least one cycle before the pop that stamps the trigger record. R3's 10-min soak (soak650) had a
+  trigger stamped at exactly ms + 0 whose order was decided in the previous ms;
+- the trigger or register write found could be too late only if the core popped the next datagram's message
+  before the 0x10 record left (log backpressure), or the same parameter was written again within those tens of
+  ns. That can only add a violation, never hide one.
 Orders are decided in sequence, so their windows never go backwards. simcheck places each order in the
 earliest window its span allows that still has room. That placement is the most favourable one, so an order that
 finds no room means rate + 1 orders whose decisions all fell inside one window: a real violation. The slack is at
-most one t2t per order, only for an order whose span crosses a window boundary. Example (R3's K7 killB run, rate 2):
-orders out at 38.330000019 s (t2t 61 cycles), .330119180 and .330999897 are 3 in one window by TX time, but the
+most one span per order (K7 ≤ 91 ns; trsim 7 ns for a `'Q'`-fired order, one software t2t for a
+parameter-fired one, which has dgram id 0), only for an order whose span crosses a window boundary.
+Example (R3's K7 killB run, rate 2): orders out at 38.330000019 s (t2t 61 cycles), .330119180 and .330999897 are 3 in one window by TX time, but the
 first one's trigger `'Q'` record is at .329999929, so its decision may have been in the previous window: no
 violation. A third order decided inside 38.330 ms, also 11 ns after the boundary, is still caught
 (`test/test_layout.py`). On R3's K7 runs killB, sw500 and sw5k every fired order has its trigger record, and 6, 16
@@ -215,7 +226,13 @@ flagged. The clean logs must exit 0. The corruptions:
 It checks the decoded position, edge and t2t exactly, and that a wrong position is caught. It also checks:
 - trader rate on K7 records: the killB orders above pass; one more order inside the window, or right after its
   start, fails; one whose `'Q'` came before the boundary passes; R3's sw500 snapshot case passes, and fails
-  once its trigger record puts a third order into a full window (the frame-rx bound alone would pass it);
+  once its trigger record puts a third order into a full window (the frame-rx bound alone would pass it); a
+  stalled TX (copy 15 us after its 0x10 record, past the edge) can't move an order out of a full window; a
+  parameter-write order (aux 0) 10 ns before the edge passes and 10 ns after it fails, also when the parameter
+  was written once before (the latest write counts), and an aux-0 order bounded only by its trigger fails; an order whose trigger is
+  stamped at exactly ms + 0 may belong to the previous ms (passes), one at ms + 7 ns can't (fails);
+- trader rate on trsim-style records (trigger `'Q'`, 0x10 and copy at the same `now`, t2t 50 us): an order 10 us
+  after the edge is caught; without dgram ids (the old trsim) it would pass;
 - exchange OE in → first response skips an output datagram created before the input, also across the id wrap;
 - order → first response across a dgram id wrap (70000 datagrams), in both the K7 and the trsim record order:
   both latencies must be the 1184 ns the log holds.

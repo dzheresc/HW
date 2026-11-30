@@ -311,15 +311,30 @@ int main(int argc, char** argv) {
     // records) away, so a candidate more than kHdrReach records away is not this datagram's (no header logged).
     // (2) Each fired 0x10 record, by token, in file order (the k-th order of a token pairs with its k-th): its ts and
     // the ts of its trigger, the MD-in 'Q' record of the order's symbol in the record's datagram (the K7 core
-    // wrapper puts the dgram id of the input it last popped into its records; trsim leaves 0, so no trigger). With
-    // several such 'Q's the earliest is taken; it was popped no later than the trigger, so it stays a lower bound.
+    // wrapper and trsim put the dgram id of the input being processed into the core's records). With several such
+    // 'Q's the earliest is taken; it was popped no later than the trigger, so it stays a lower bound.
+    // (3) For an order fired by a parameter write (no t2t): the register-write record (0x20/0x0100) of the
+    // parameter whose core record (0x20/1, or 0x30/2 bad param) last precedes the 0x10 record: the shell logs the
+    // write as it queues the parameter for the core, so it is no later than the core's pop. With several writes of
+    // that parameter, the latest one at or before the 0x10 record.
     constexpr size_t kHdrReach = 32768, kTrigReach = 512;
     std::vector<std::vector<size_t>> hdr_out_at(65536);   // dgram id -> indices of 0x05/2 records
-    struct Fired { uint64_t ts, trig; };                  // trig 0: not found
+    struct Fired { uint64_t ts, trig, ptrig; uint32_t pkey; };  // trig / ptrig 0: not found; pkey: last param
     std::map<uint32_t, std::vector<Fired>> fired;         // token -> its 0x10/1 records
+    std::map<uint32_t, std::vector<uint64_t>> reg_wr;     // param key (id << 16 | sym) -> ts of its BAR0 writes
+    auto reg_key = [](uint32_t off) -> uint32_t {         // BAR0 offset -> param key; ~0: not a core parameter
+      if (off == 0xE10 || off == 0xE14 || off == 0xE18) return (16 + (off - 0xE10) / 4) << 16;  // kill, user, rate
+      if (off == 0xE3C) return 19u << 16;                                                       // ack timeout
+      if (off >= 0xE40 && off < 0xEC0 && (off & 3) == 0) return ((off - 0xE40) % 0x20 / 4 + 1) << 16 | (off - 0xE40) / 0x20;
+      return ~0u;
+    };
+    uint32_t last_param = ~0u;
     for (size_t i = 0; i < f.recs.size(); i++) {
       const Rec& r = f.recs[i];
       if (r.kind == tp::kLogHdr && r.code == 2) hdr_out_at[r.dgram_id].push_back(i);
+      if (r.kind == tp::kLogState && r.code == 0x0100 && reg_key(r.peer_ip) != ~0u) reg_wr[reg_key(r.peer_ip)].push_back(r.ts);
+      if ((r.kind == tp::kLogState && r.code == 1) || (r.kind == tp::kLogError && r.code == 2))
+        last_param = r.peer_ip << 16 | (r.peer_ip < 16 ? r.peer_port : 0u);
       if (r.kind == tp::kLogDecision && r.code == 1) {
         const tp::Msg o = msg_of(r);
         uint64_t trig = 0;
@@ -329,9 +344,17 @@ int main(int argc, char** argv) {
           const tp::Msg m = msg_of(q);
           if (m.type == tp::kMdTop && m.md_top.symbol == o.enter.symbol) trig = q.ts;  // walking back: ends at the earliest
         }
-        fired[o.enter.token].push_back({r.ts, trig});
+        fired[o.enter.token].push_back({r.ts, trig, 0, last_param});
       }
     }
+    for (auto& kv : reg_wr) std::sort(kv.second.begin(), kv.second.end());
+    for (auto& kv : fired)
+      for (auto& d : kv.second) {
+        auto w = reg_wr.find(d.pkey);
+        if (w == reg_wr.end()) continue;
+        auto it = std::upper_bound(w->second.begin(), w->second.end(), d.ts);
+        if (it != w->second.begin()) d.ptrig = *(it - 1);
+      }
     std::map<uint32_t, size_t> fired_used;
     auto send_ts = [&](size_t i) -> uint64_t {  // the datagram's send ts (its header record), else the copy's own
       const auto& v = hdr_out_at[f.recs[i].dgram_id];
@@ -366,17 +389,31 @@ int main(int argc, char** argv) {
         // decision time bounds (see "trader rate" below): hi = its fired 0x10 record (written after the decision),
         // else this copy. lo = its trigger 'Q' record (stamped when the core was handed that message), else the
         // rx of the trigger's datagram = this ts - t2t (on the K7 the copy is stamped one cycle after its t2t is
-        // taken and both ns values are floors, hence + 1 cycle + 1 ns), else hi (no t2t: a parameter write).
-        uint64_t hi = r.ts, trig = 0;
+        // taken and both ns values are floors, hence + 1 cycle + 1 ns). With no t2t (fired by a parameter
+        // write): its register-write record and its trigger record if found, else the previous order's lo
+        // (decisions come in order).
+        uint64_t hi = r.ts, trig = 0, ptrig = 0;
         auto fr = fired.find(o.enter.token);
         if (fr != fired.end() && fired_used[o.enter.token] < fr->second.size()) {
           const Fired& d = fr->second[fired_used[o.enter.token]++];
           hi = std::min(hi, d.ts);
           trig = d.trig;
+          ptrig = d.ptrig;
         }
-        const uint64_t back = r.aux ? uint64_t(std::ceil(double(r.aux + 1) * t2t_scale)) + 1 : 0;
-        uint64_t lo = std::min(hi, r.ts > back ? r.ts - back : 0);
-        if (r.aux && trig >= lo && trig <= hi) lo = trig;
+        // The K7 core samples now_ms (an ap_none port) at least one cycle before it pops the message whose pop
+        // stamps the trigger record (R3's soak: a trigger at ms + 0 decided in the previous ms), so a trigger or
+        // register-write bound is moved one cycle (7 ns) earlier.
+        constexpr uint64_t kLatchSlack = 7;
+        uint64_t lo;
+        if (r.aux) {
+          const uint64_t back = uint64_t(std::ceil(double(r.aux + 1) * t2t_scale)) + 1;
+          lo = std::min(hi, r.ts > back ? r.ts - back : 0);
+          if (trig >= lo && trig <= hi) lo = std::max(lo, trig - std::min(trig, kLatchSlack));
+        } else {
+          lo = std::min(hi, ords.empty() ? 0 : ords.back().lo);
+          if (ptrig >= lo && ptrig <= hi) lo = std::max(lo, ptrig - std::min(ptrig, kLatchSlack));
+          if (trig >= lo && trig <= hi) lo = std::max(lo, trig - std::min(trig, kLatchSlack));  // whatever fired it
+        }
         ords.push_back({lo, hi, rate, o.enter.token});
         if (r.aux) t2t.add(double(r.aux) * t2t_scale);
         tok_sent[o.enter.token] = send_ts(ri);

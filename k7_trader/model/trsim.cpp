@@ -143,11 +143,14 @@ struct TrSim {
     write(r);
     drops++;
   }
-  // Writes the model's records of one call: message copies get the datagram id and peer of their datagram.
+  // Writes the model's records of one call: message copies get the datagram id and peer of their datagram. Like the
+  // K7's core wrapper, every other core record (0x10 decisions included) gets the id of the input datagram being
+  // processed, 0 for a parameter write: simcheck finds an order's trigger 'Q' by it.
   void flush_model(uint16_t in_id, uint32_t ip, uint16_t port, const std::vector<uint16_t>& out_ids, uint64_t rx_ts) {
     size_t oi = 0;
     for (auto r : out.log) {
-      if (r.kind == tp::kLogMdIn || r.kind == tp::kLogOeIn) { r.dgram_id = in_id; r.peer_ip = ip; r.peer_port = port; }
+      r.dgram_id = in_id;
+      if (r.kind == tp::kLogMdIn || r.kind == tp::kLogOeIn) { r.peer_ip = ip; r.peer_port = port; }
       if (r.kind == tp::kLogOeOut) {
         r.dgram_id = out_ids[oi++]; r.peer_ip = ex_ip; r.peer_port = ex_port;
         r.aux = uint32_t(std::min<uint64_t>(now_ns() - rx_ts, 0xFFFFFFFFu));  // tick-to-trade, ns in software

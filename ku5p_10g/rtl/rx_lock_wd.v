@@ -16,14 +16,17 @@
 // changes at most every ~2 ms):
 //   retries_gray  every watchdog RX datapath reset (bring-up included: a partner that takes 0.5 s to
 //                 start its TX costs ~250 of them);
-//   episodes_gray lock-loss episodes: watchdog resets that start a new recovery after the lane had been
-//                 locked (a heartbeat edge, i.e. >= 256 consecutive locked rxclk cycles, since the last
-//                 reset). Bring-up before the first lock counts 0; one loss with many retries counts 1.
+//   episodes_gray lock-loss episodes: watchdog resets that start a new recovery after the lane had held a
+//                 qualified lock (block lock with uninterrupted heartbeats for QUAL_US, 10 ms) since the
+//                 last reset. Bring-up before the first lock counts 0; one outage with many retries counts
+//                 1, also when the RX locks for a few us at a time while the partner's laser comes up
+//                 (R3: one 2 s ens6 bounce counted 27 episodes when a 256-cycle heartbeat qualified).
 `default_nettype none
 module rx_lock_wd #(
     parameter integer FR_HZ       = 100_000_000,   // freerun
     parameter integer BACKSTOP_MS = 100,
-    parameter integer PULSE       = 16
+    parameter integer PULSE       = 16,
+    parameter integer QUAL_US     = 10000          // lock time that qualifies a lane for a new episode
 ) (
     input  wire       freerun,
     input  wire       rxclk,
@@ -37,6 +40,11 @@ module rx_lock_wd #(
 );
     localparam integer LIM = FR_HZ / 1000 * BACKSTOP_MS;
     localparam integer CW  = $clog2(LIM + 1);
+    localparam integer QLIM = FR_HZ / 1000000 * QUAL_US;
+    localparam integer QW   = $clog2(QLIM + 1);
+    // heartbeat edges come every 256 rxclk (1.64 us at 156.25 MHz, 164 freerun cycles); a gap of more
+    // than HB_GAP freerun cycles means the lock was interrupted
+    localparam [9:0]   HB_GAP = 10'd500;
 
     reg req_t = 1'b0;
     reg hb_t = 1'b0;
@@ -54,11 +62,17 @@ module rx_lock_wd #(
     reg  [CW-1:0] nolock = 0;
     reg  [7:0]    pulse = 8'd0;
     reg  [7:0]    retries = 8'd0, episodes = 8'd0;
-    reg           was_locked = 1'b0;                 // locked since the last watchdog reset
+    reg           was_locked = 1'b0;                 // a qualified lock since the last watchdog reset
+    reg  [9:0]    since_hb = 10'h3FF;                // freerun cycles since the last heartbeat edge
+    reg  [QW-1:0] qcnt = 0;                          // freerun cycles of uninterrupted lock
     wire          fire = (req_s[2] ^ req_s[1]) | (nolock == LIM[CW-1:0]);
     always @(posedge freerun) begin
         req_s  <= {req_s[1:0], req_t};
         hb_s   <= {hb_s[1:0], hb_t};
+        if (hb_s[2] ^ hb_s[1]) since_hb <= 10'd0;
+        else if (since_hb != 10'h3FF) since_hb <= since_hb + 1'b1;
+        if (fire || since_hb > HB_GAP) qcnt <= 0;
+        else if (qcnt != QLIM[QW-1:0]) qcnt <= qcnt + 1'b1;
         if (fire) begin
             nolock <= 0;
             pulse  <= PULSE[7:0];
@@ -66,8 +80,9 @@ module rx_lock_wd #(
             if (was_locked && episodes != 8'hFF) episodes <= episodes + 1'b1;
             was_locked <= 1'b0;
         end else begin
-            if (hb_s[2] ^ hb_s[1]) begin nolock <= 0; was_locked <= 1'b1; end   // lock heartbeat seen
+            if (hb_s[2] ^ hb_s[1]) nolock <= 0;                 // lock heartbeat seen
             else if (nolock != LIM[CW-1:0]) nolock <= nolock + 1'b1;
+            if (qcnt == QLIM[QW-1:0]) was_locked <= 1'b1;      // qualified lock
             if (pulse != 0) pulse <= pulse - 1'b1;
         end
         rx_dp_reset  <= manual | (pulse != 0);
