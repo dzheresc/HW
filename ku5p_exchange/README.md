@@ -196,7 +196,10 @@ header; needs the packaged HLS IP for tb_ex and tb_model):
 - `tb_txorder`: ex_tx alone with random OE / MD word streams under the tap's boundary rules (snapshot
   flips included), random lane TX backpressure and two MD destinations; checks from the output header
   records that every lane's MD datagrams go out in MD seq order (snapshots carrying the next number)
-  and every session's OE datagrams in session seq order. PASS (5 seeds, ~1600 MD and ~10700 OE frames
+  and every session's OE datagrams in session seq order. A directed phase first pins R3's pattern:
+  after a snapshot, a count-2 E + Q waits; one OE frame arrives in the cycle the snapshot buffer is
+  released and a count-1 X refills it 0..80 cycles later (the pre-fix ex_tx sends X first for some
+  delays: 8 errors, e.g. seq 45 count 1 before seq 43 count 2 on both lanes). PASS (5 seeds, ~1600 MD and ~10700 OE frames
   each). The pre-fix ex_tx (o_old / m_old a cycle late) FAILs every seed with MD reorders like R3's
   e8c3925 capture (seq 257 sent before 253 on both lanes).
 - `tb_front`: ex_rx x2 + ex_merge with frames at the MAC tap: every drop code (0x0110..0x0116) and its
