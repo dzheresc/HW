@@ -19,7 +19,7 @@
 // checks; at run time it is compared with the design's MBADDR register). `-s golden|update` names a
 // slot for read/verify/erase/write instead of an OFFSET. On the KU5P, any erase/write that touches the
 // golden slot (address 0 included, also for a plain single-image layout) is refused unless --golden
-// is given: the card has no JTAG. `reboot -s update` first reads the slot back and refuses unless it
+// is given: a bad golden needs the JTAG cable to recover. A KU5P image offset must be 64 KB aligned. `reboot -s update` first reads the slot back and refuses unless it
 // starts with a configuration image (sync word, KU5P IDCODE, no IPROG).
 // Before a KU5P write the image is checked: a .bin (not .bit), a sync word, the xcku5p IDCODE,
 // that it fits its slot, and that it does not jump on (no IPROG: golden-first, and never in the update).
@@ -522,10 +522,15 @@ int run(int argc, char** argv) {
     if (isWrite) len = uint32_t(fileLen);
     else if (slot) len = slot == 'g' ? kGoldenSlot : kUpdateSlot;
     if (len == 0) die("empty range");
+    if (isWrite && off % 0x10000 != 0) {
+      char b[128];
+      std::snprintf(b, sizeof b, "image offset 0x%06x is not a multiple of the 64 KB erase sector", off);
+      die(b);
+    }
     if (off < kUpdate && !golden) {
-      char b[160];
+      char b[200];
       std::snprintf(b, sizeof b, "range 0x%06x touches the golden slot (0x000000-0x%06x): add --golden if you mean it"
-                    " (no JTAG on this card)", off, kUpdate - 1);
+                    " (a bad golden needs the JTAG cable to recover)", off, kUpdate - 1);
       die(b);
     }
   };
@@ -557,6 +562,7 @@ int run(int argc, char** argv) {
       std::printf("dry run: %s, nothing written\n", e.empty() ? "checks OK" : "checks FAILED");
       return e.empty() ? 0 : 1;
     }
+    if (uint64_t(off) + len > kKuFlash) die("range past end of flash");   // as the real erase
     printPlan("would erase", off, len, 64 * 1024);
     std::printf("dry run: nothing erased\n");
     return 0;

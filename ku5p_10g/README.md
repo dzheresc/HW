@@ -75,13 +75,27 @@ tests. Copy `build/top.bin` and `host/qsfp10g` to oldgamer `~/ku5p_10g/`.
     vivado -mode batch -source build.tcl      # build/top.bit, build/top.bin
     # host tool (no gcc on the build VM: use Docker), static binary
     docker run --rm -u $(id -u):$(id -g) -v $PWD/host:/w -w /w node:22-bookworm g++ -O2 -Wall -static -o qsfp10g qsfp10g.cpp
-    # on oldgamer (the KU5P has no JTAG cable: flash only)
-    sudo ~/ku5p_pcie/bin/fpgaflash -b ku5p write top.bin && sudo ~/ku5p_pcie/bin/fpgaflash -b ku5p reboot
-    sudo ./qsfp10g status -w 5
+**Load for testing (volatile, JTAG; since 2026-11-30 the KU5P has its own cable, hw_server target serial
+13620207920da2):** from the build VM, with `hw_server -d -s TCP::3121` running on oldgamer and R3 / lab told:
 
+    ./load_jtag.sh [build dir]    # PCI remove of 01:00.0 on oldgamer, program.tcl (open_ku5p.tcl: cable
+                                  # KU5P_JTAG_SERIAL, xcku5p check), rescan; the flash is not touched
+    sudo ./qsfp10g status -w 5    # on oldgamer
+
+A power cycle or `fpgaflash -b ku5p reboot` returns to the flash image.
+
+**Write the flash (persistent; single image at address 0):** the flash holds one image at 0 (v3,
+0x000A0003). The fpgaflash on oldgamer (`~/ku5p_pcie/bin/fpgaflash`) is still the 2026-11-20 build, which
+writes at 0 without asking. The current fpgaflash (ku5p_pcie/host, MultiBoot guards) refuses any write
+that touches 0x000000-0x4FFFFF unless `--golden` is given, so with it a single-image write is
+
+    sudo fpgaflash -b ku5p --golden write top.bin && sudo fpgaflash -b ku5p reboot
+
+(`-s update` writes belong to the shelved MultiBoot plan below, not to the single-image flash.)
 To go back to the previous image, write the flash backup the same way. The 2026-11-28 backup is
 `oldgamer:~/ku5p_flash_backup_ku5pddr_2026-11-28.bin` (ku5p_ddr VER 0x00030000, sha256 1e6907fe...).
-If an image ever breaks PCIe, recovery needs a JTAG cable on the KU5P (J4, 14-pin 1.8 V).
+If an image ever breaks PCIe, it is recovered over JTAG (load_jtag.sh with a working image, then rewrite
+the flash); before 2026-11-30 that needed a cable on J4.
 
 ## Status: first image, PCS only (2026-11-28, VER 0x000A0001)
 Built with Vivado 2024.2 on the agentic VM (node 0) in 18 min: WNS +0.694 ns, WHS +0.010 ns, 0 critical warnings.
@@ -143,7 +157,12 @@ which is how that bug was found.
 
 ## MultiBoot (golden + update slot; plan step S0 = offline only, nothing written to flash)
 
-The KU5P has no JTAG: a bad image at flash address 0 can only be recovered with a cable on J4. The
+**Status: MultiBoot v2 built and reviewed, not deployed (2026-11-30).** The KU5P has JTAG (target
+13620207920da2), so recovery is by JTAG; the flash still holds v3 0x000A0003. The hardware steps S1-S7
+below are shelved; the v2 images stay in the ku5p-multiboot-v2 worktree's build dirs.
+
+A bad image at flash address 0 leaves the card without PCIe: recovery needs JTAG (since 2026-11-30 the KU5P
+has a JTAG cable, hw_server target serial 13620207920da2; before that only a cable on J4). The
 MultiBoot layout keeps a proven **golden** image at 0 that the card always boots, and puts new images
 (the exchange) in an **update** slot that is only started on request.
 
@@ -274,8 +293,12 @@ update sync word at 0x500050. `sim/run_mb_sim.sh` 5/5 PASS in ku5p_pcie and in k
   (from 0x500000). No reboot or power-off between them.
 - **S4**: `fpgaflash -b ku5p -s golden --golden write ku5p_pcie/build_golden/top.bin` (verified; the running
   image is unaffected, so a failed write is redone or the backup restored **before** any reboot or
-  power-off). This is the only step that can brick the card (J4 cable). The golden is written once. The
-  part of v3 beyond the golden's end (0x4B7938-0x4FFFFF) is never read (the golden ends first).
+  power-off). This is the only step that can brick the card. The golden is written once. Its erase
+  stops at its last sector (0x4BFFFF), so the v3 data at 0x4C0000-0x62B7EB is left in place until S3
+  rewrites from 0x500000 (0x4C0000-0x4FFFFF stays): it is never read, the golden ends first.
+  Recovery since 2026-11-30: the KU5P has a JTAG cable (hw_server target serial 13620207920da2), so a
+  failed S4 is recovered by loading an image over JTAG (`program.tcl`) and rewriting the flash with
+  fpgaflash; before that, only a cable on J4 could.
 - **S3**: `fpgaflash -b ku5p -s update write ku5p_10g/build_update/top.bin` (verified).
 - **S5**: `reboot` -> VER 0x00020002 and `bootsts`; `reboot -s update` -> 0x000A0005; `reboot` -> golden.
   Pass: UPDT reaches VER 0x000A0005 and `bootsts` shows no watchdog timeout (WTO) for it. (TIMER_CFG
