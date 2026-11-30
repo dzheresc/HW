@@ -68,5 +68,29 @@ elif mut == 'rate_burst':      # three extra orders in the same 1 ms window as o
     save('trsim.log', t)
 elif mut == 'fault_record':    # an exsim test-fault record in a run that doesn't expect faults
     e = load('exsim.log'); r = bytearray(e[-1]); r[9] = 0x30; struct.pack_into('<H', r, 12, 0x0130); struct.pack_into('<I', r, 28, 3); e.append(r); save('exsim.log', e)
+elif mut in ('stall', 'stall_lost', 'stall_slow', 'timeout_real'):
+    # a 50 ms freeze of every log (not for timeout_real), then a trader timeout 0.1 ms after it (token unseen, so its
+    # window starts at t - ack); stall: its late response 0.5 ms later (excused); stall_lost: no response (a lost
+    # order: real); stall_slow: the response 30 ms later, slower than ack even without the freeze (real)
+    e = load('exsim.log'); split = struct.unpack_from('<Q', e[len(e) // 2], 0)[0]
+    gap = 0 if mut == 'timeout_real' else 50000000
+    logs = {}
+    for f in ('exsim.log', 'trsim.log', 'flow.log', 'md.log'):
+        recs = load(f)
+        for r in recs:
+            t = struct.unpack_from('<Q', r, 0)[0]
+            if t > split: struct.pack_into('<Q', r, 0, t + gap)
+        logs[f] = recs
+    t = logs['trsim.log']; at = split + gap + 100000
+    TOKEN = 0x7FFFFF01
+    def err(ts, c):
+        r = bytearray(t[0]); r[32:] = bytes(32)
+        struct.pack_into('<Q', r, 0, ts); r[9] = 0x30; struct.pack_into('<HH', r, 12, c, 0)
+        struct.pack_into('<IHHI', r, 20, TOKEN, 0, 0, 0)
+        i = next((k for k, x in enumerate(t) if struct.unpack_from('<Q', x, 0)[0] > ts), len(t)); t.insert(i, r)
+    err(at, 3)
+    if mut == 'stall': err(at + 500000, 4)
+    if mut == 'stall_slow': err(at + 30000000, 4)
+    for f, recs in logs.items(): save(f, recs)
 else:
     raise SystemExit('unknown mutation ' + mut)

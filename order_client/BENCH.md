@@ -285,7 +285,7 @@ Everything is in one session dir `$R` ("Session name" at the top), and every pro
 7. **Collect** both session dirs on the VM (section 5), then:
 
        cd ~/tsim
-       simcheck --t2t-scale 6.4 oldgamer-$S/ex.log oldgamer-$S/tr.log zlab-$S/flow.log zlab-$S/md.log > simcheck-$S.txt; echo rc=$?
+       simcheck --t2t-scale 6.4 --stall-ms 0 oldgamer-$S/ex.log oldgamer-$S/tr.log zlab-$S/flow.log zlab-$S/md.log > simcheck-$S.txt; echo rc=$?
        oec log-dump zlab-$S/flow.log zlab-$S/md.log --offset $OFF_EX oldgamer-$S/ex.log --offset $OFF_TR oldgamer-$S/tr.log --rel > merged-$S.txt
 
    - **simcheck invariants:** no crossed book, |pos| ≤ max_pos, trader fills = the exchange's fills to port 9200, final position = the signed sum of those fills, MD seq consecutive, the L3 replay matches every `'Q'`, no log_seq gaps, no transport drops, and every trader order IOC.

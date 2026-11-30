@@ -3,7 +3,8 @@
 # metrics (limits, counts of operator actions, zeros) stay exact.
 metric exchange.fills         8..26      # ±50% around 17
 metric trader.fills           8..26      # ±50% around 17
-metric trader.timeouts       0
+# timeouts caused by a host stall (every log silent > 10 ms, a VM / container freeze) don't count
+metric trader.timeouts_real  0
 metric trader.rejects        0
 metric exchange.rejects      0
 metric trader.maxabs.0       40
