@@ -164,7 +164,7 @@ Event codes:
 
 ## Status
 
-- `test/regress.sh`: 29 cases against `oec-stub` (fault injection), all pass (2026-11-30). Cases 20-22 (log ring full, md drop records, seeded flow decisions) catch the five mutants that review of #69 found surviving (L1, L4, M3, F2, F3); case 21's three drop rounds and cases 23-25 (md event ts, log on /dev/full, batch end-of-run drops) catch review of #72's ten (E1-E3, W1/W3/W4, D1-D4); case 26 (flow end-of-run drops) catches review of #76's D5.
+- `test/regress.sh`: 30 cases against `oec-stub` (fault injection), all pass (2026-11-30). Cases 20-22 (log ring full, md drop records, seeded flow decisions) catch the five mutants that review of #69 found surviving (L1, L4, M3, F2, F3); case 21's three drop rounds and cases 23-25 (md event ts, log on /dev/full, batch end-of-run drops) catch review of #72's ten (E1-E3, W1/W3/W4, D1-D4); case 26 (flow end-of-run drops) catches review of #76's D5, and case 27 (md stats ts while md stalls in a draw) its stats-ts mutants.
 - `test/e2e-exsim.sh EXSIM [OUT] [SECONDS]`: end to end against `exsim` (ku5p_exchange/model, tx-model e3bc3e6) on localhost ports 29000/29100. All 22 checks pass (2026-11-29, node 0):
   - every command: DAY rest, IOC full fill (no `'C'`), IOC partial (`'E'` then `'C'` `'I'`), rejects P/S/Q/H/W/R, cancel `'C'` `'U'`, halt/resume, batch, replay, and CLEAR (`'C'` `'K'` to the live session, MD epoch change);
   - flow for 60 s at 1000 msg/s on 4 symbols, with an IOC taker (user 3, 20/s): 30168 O and 29716 X at 994 msg/s, 1047 fills, 0 timeouts, nothing open after cleanup, exsim `live 0` and `drops 0`. The 3 `'J'` `'R'` were cancels racing a full fill;
