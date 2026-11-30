@@ -7,14 +7,15 @@ set url [expr {[llength $argv] > 0 ? [lindex $argv 0] : "localhost:3121"}]
 set noprog [expr {[lsearch $argv noprog] >= 0}]
 set d [file normalize [file dirname [info script]]]
 set bdir [expr {[info exists ::env(KU_BUILD)] ? $::env(KU_BUILD) : "build"}]
-set bit $bdir/top.bit; set ltx $bdir/top.ltx
-puts "bitstream: $d/$bit"
+set bp [file normalize [file join $d $bdir]]   ;# KU_BUILD absolute, or relative to this folder
+set bit $bp/top.bit; set ltx $bp/top.ltx
+puts "bitstream: $bit"
 source $d/open_ku5p.tcl
 set dev [open_ku5p $url]
-set_property PROBES.FILE $d/$ltx $dev
-set_property FULL_PROBES.FILE $d/$ltx $dev
+set_property PROBES.FILE $ltx $dev
+set_property FULL_PROBES.FILE $ltx $dev
 if {!$noprog} {
-  set_property PROGRAM.FILE $d/$bit $dev
+  set_property PROGRAM.FILE $bit $dev
   program_hw_devices $dev
   ku5p_done $dev
   after 1000

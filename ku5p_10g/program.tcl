@@ -6,15 +6,16 @@ set url [expr {[llength $argv] > 0 ? [lindex $argv 0] : "192.168.0.215:3121"}]
 set noprog [expr {[lsearch $argv noprog] >= 0}]
 set d [file normalize [file dirname [info script]]]
 set bdir [expr {[info exists ::env(KU_BUILD)] ? $::env(KU_BUILD) : "build"}]
+set bp [file normalize [file join $d $bdir]]   ;# KU_BUILD absolute, or relative to this folder
 source $d/open_ku5p.tcl
 set dev [open_ku5p $url]
-if {[file exists $d/$bdir/top.ltx]} {
-  set_property PROBES.FILE $d/$bdir/top.ltx $dev
-  set_property FULL_PROBES.FILE $d/$bdir/top.ltx $dev
+if {[file exists $bp/top.ltx]} {
+  set_property PROBES.FILE $bp/top.ltx $dev
+  set_property FULL_PROBES.FILE $bp/top.ltx $dev
 }
 if {!$noprog} {
-  puts "bitstream: $d/$bdir/top.bit"
-  set_property PROGRAM.FILE $d/$bdir/top.bit $dev
+  puts "bitstream: $bp/top.bit"
+  set_property PROGRAM.FILE $bp/top.bit $dev
   program_hw_devices $dev
   ku5p_done $dev
 }
