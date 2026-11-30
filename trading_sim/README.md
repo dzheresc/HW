@@ -124,6 +124,9 @@ snapshot every 1 ms. Metrics `sim.stalls` and `sim.stall_max_ms`. A trader timeo
 `trader.timeouts_stall` only if its order's response did arrive late (0x30/4, same token) and that latency minus
 the stall time inside it is within the ack timeout; every other timeout, a lost order or response included, is
 `trader.timeouts_real` (`trader.timeouts` is the total). The scenario expect files require `trader.timeouts_real 0`.
+Pass `--stall-ms 0` whenever ANY of the logs comes from a card (exlog / trlog), also in mixed card + software runs:
+each card has its own clock, so the "every log silent" test across files means nothing. The automatic off only
+triggers on `--t2t-scale` != 1, which a run with the KU5P exchange and trsim doesn't set.
 
 Each file's component is identified from its records.
 
@@ -135,7 +138,13 @@ Each file's component is identified from its records.
   logged with each fired order;
 - trader evaluations per reason (the 0x40 code-2 record) and the number of 0x10 records;
 - distributions (n, min, p50, p90, p99, max, in ns): trader tick-to-trade, trader order → first
-  response, and client request → first response.
+  response, and client request → first response. Order → first response runs from the order datagram's
+  header record (0x05/2) to the first OE-in record with its token. The header is found by dgram id, which is
+  16 bits and wraps: simcheck takes the header record of that id NEAREST the order copy in the file (trsim logs
+  the header first, the K7 after the copy), so a header from 65536 datagrams earlier is never used. The
+  exchange's OE in → first response pairs an input datagram with the first output datagram to the same peer
+  that was created after it (a later dgram id, mod 2^16). An output created earlier, such as an `'E'` to that
+  peer's resting order that leaves while its new order comes in, is not its response (R3's sw500: 12 ns).
 
 **Invariants:** each is a named check. The first `--max-violations` hits are printed.
 
@@ -158,7 +167,32 @@ Each file's component is identified from its records.
 | transport drops | exchange 0x0110..0x0117, trader 0x0110..0x0117 and 0x011B..0x011E |
 | trader order | every trader order is IOC |
 | test faults injected | no exsim test-fault record (0x30/0x0130), except fault types the scenario's expect file lists with a range excluding 0 |
-| trader rate | orders per 1 ms window of the trader's clock ≤ the rate parameter in force (its timeline from the 0x20/1 records) |
+| trader rate | orders per 1 ms window of the trader's decision time ≤ the rate parameter in force (its timeline from the 0x20/1 records). See below. |
+
+**trader rate, in detail.** The core counts orders per window `now_ms` = floor(now_ns / 1 ms), where `now_ns`
+is the counter that also stamps every log record (k7_trader `tr_shell.v`: same clock, same reset; trsim: the
+strategy's clock). The core latches it once per event, when it pops the message, and no record carries that
+latch: the OE-out copy is stamped at TX, up to one tick-to-trade later. So simcheck bounds each order's decision
+time:
+- earliest: its trigger record, the MD-in `'Q'` of the order's symbol in the datagram named by the fired 0x10
+  record's dgram id (the K7 core wrapper writes the id of the input it last popped; with several such `'Q'`s,
+  the earliest). It is stamped when the core was handed that message, at most 84 ns before the 0x10 record on
+  R3's runs. Without one (trsim leaves the id 0): the rx of the trigger's datagram = OE-out ts − t2t (+ 1 cycle +
+  1 ns of stamping skew on the K7). That frame bound alone is too early for the later messages of a multi-message
+  datagram: a snapshot received before a ms edge can have its sym-1 `'Q'` popped after it;
+- latest: its fired 0x10 record (written after the decision), else the OE-out ts;
+- an order with no t2t (fired by a parameter write) has no earliest bound other than the latest one.
+- If the core ever popped the next datagram's first message before its 0x10 record left (log backpressure), the
+  trigger found would be too late. That can only add a violation, never hide one.
+Orders are decided in sequence, so their windows never go backwards. simcheck places each order in the
+earliest window its span allows that still has room. That placement is the most favourable one, so an order that
+finds no room means rate + 1 orders whose decisions all fell inside one window: a real violation. The slack is at
+most one t2t per order, only for an order whose span crosses a window boundary. Example (R3's K7 killB run, rate 2):
+orders out at 38.330000019 s (t2t 61 cycles), .330119180 and .330999897 are 3 in one window by TX time, but the
+first one's trigger `'Q'` record is at .329999929, so its decision may have been in the previous window: no
+violation. A third order decided inside 38.330 ms, also 11 ns after the boundary, is still caught
+(`test/test_layout.py`). On R3's K7 runs killB, sw500 and sw5k every fired order has its trigger record, and 6, 16
+and 1 of 23047, 53096 and 115474 orders have a span that crosses a ms edge.
 
 `test/test_simcheck.sh SIMCHECK LOGDIR [TRADER_PORT]` takes a clean run's logs. It applies one corruption
 at a time with `test/mutate.py`, one per check (all 21 checks), and requires exit 1 with that check
@@ -178,13 +212,22 @@ flagged. The clean logs must exit 0. The corruptions:
 - 0x20/1 and 0x20/3: `peer_ip` = position;
 - t2t `aux` in K7 cycles.
 
-It checks the decoded position, edge and t2t exactly, and that a wrong position is caught.
+It checks the decoded position, edge and t2t exactly, and that a wrong position is caught. It also checks:
+- trader rate on K7 records: the killB orders above pass; one more order inside the window, or right after its
+  start, fails; one whose `'Q'` came before the boundary passes; R3's sw500 snapshot case passes, and fails
+  once its trigger record puts a third order into a full window (the frame-rx bound alone would pass it);
+- exchange OE in → first response skips an output datagram created before the input, also across the id wrap;
+- order → first response across a dgram id wrap (70000 datagrams), in both the K7 and the trsim record order:
+  both latencies must be the 1184 ns the log holds.
 
 ## FPGA logs
 
 `exlog` / `trlog` write the same 64-byte records, so the same command applies:
 
     simcheck --t2t-scale k7 --stall-ms 0 exlog.bin trlog.bin [oec logs...]
+
+Keep `--stall-ms 0` whenever any log comes from a card, also with only one card (for example exlog.bin with
+trsim.log, where `--t2t-scale` stays 1 and would leave the stall check on).
 
 On the K7, `aux` is in counted cycles of the gated clock: 156.25 M per second, so ns = cycles × 32/5 = 6.4 ns
 per cycle (`k7`). That is not the 6.206 ns period of the 161.13 MHz clock, because one edge in 33 isn't
