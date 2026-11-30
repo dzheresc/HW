@@ -187,6 +187,14 @@ packaged HLS IP for tb_ex):
   604 OE responses and 415 MD messages equal to the model. It found an ex_tx bug (both MD buffers full:
   the second destination's copy taken from the newer buffer, losing and duplicating datagrams), fixed.
 
+**Load** (volatile, JTAG, flash untouched; tell R3 / lab first): `./load_jtag.sh [build dir]` from the build
+VM (PCI remove on oldgamer, `program.tcl` through oldgamer's hw_server picking the KU5P cable by
+KU5P_JTAG_SERIAL = 13620207920da2 with an xcku5p check, rescan). The image is **standalone**: no
+MultiBoot settings (TIMER 0 = no configuration watchdog, no CONFIGFALLBACK / NEXT_CONFIG, WBSTAR 0;
+checked in the decoded bitstream), and REBOOT (fpga_reboot from ku5p_10g v3, WBSTAR 0) reloads whatever
+image is in the flash at 0. MultiBoot is shelved (ku5p_10g README); the size gate below just keeps the
+image within the v2 update slot in case it comes back.
+
 **Build**: `./timed_build.sh ku5p_exchange 2024.2 0 gen_ip build` from the HW root, after packaging the
 HLS core (`cd hls/match_engine && NODE=0 ./run.sh csynth && NODE=0 ./run.sh package`). build.tcl reads the
 packaged IP (ip_repo_paths, `match_engine_0`) and fails if build/top.bin is larger than the MultiBoot
