@@ -5,8 +5,12 @@
 #
 # Method: set_bus_skew only. The designs put all clocks in set_clock_groups -asynchronous, which overrides
 # set_max_delay -datapath_only between those clocks (it would be ignored: see report_exceptions -ignored),
-# but set_bus_skew still applies. So every multi-bit crossing gets a skew bound of one destination clock
-# period, which is what a Gray pointer (and a handshake-captured bus) needs; single-bit synchronizers get
+# but set_bus_skew still applies. Every multi-bit crossing gets a skew bound of min(source period,
+# destination period): a Gray pointer steps at most once per source clock, so its bits stay in order only
+# if their skew is below a source period, and the destination samples once per its own period (the same
+# bound as XPM's xpm_cdc_gray). The frame FIFOs' committed write pointer is a binary bus captured on the
+# read side two edges after its update toggle is seen; the toggle is put into the same constraint, so the
+# data bits are bounded relative to the toggle, not only to each other. Single-bit synchronizers get
 # ASYNC_REG (placement, report_cdc). XPM CDCs (xpm_fifo_async, xpm_cdc_*) carry their own constraints.
 #
 # Instances are found by their synchronizer registers, so flattened hierarchy and any instance name work:
@@ -15,21 +19,43 @@
 # eth_mac_10g_fifo copies), as the committed pointer captured after a synced update toggle
 # (wr_ptr_sync_commit_reg_reg -> wr_ptr_commit_sync_reg_reg); one of the two must exist. The count is
 # cross-checked against the hierarchical cells of type axis_async_fifo when the hierarchy is kept.
-# Errors (stops the build): no instance at all, or an instance without a write-pointer crossing.
+# Errors (stops the build): no instance at all; an instance without a write-pointer crossing; a constraint
+# whose -to registers have no path from its -from registers; a register of another clock that reaches a
+# -to register's D input but is not in -from (a renamed or merged source bit). The build also fails on a
+# violated bus skew and on "No bus skew paths found" (build.tcl).
 # Source after synth_design, before opt_design:   source $d/eth_cdc.tcl
 
 proc ethcdc_re {s} { return [regsub -all {[][{}()*+?.\\^$|]} $s {\\&}] }
+# the clock(s) of a cell collection (no lindex: it turns a cell object into a bare name, which
+# -of_objects does not take)
 proc ethcdc_clk {cells} {
-  set p [get_pins -quiet -of_objects [lindex $cells 0] -filter {REF_PIN_NAME == C}]
-  return [get_clocks -quiet -of_objects $p]
+  return [get_clocks -quiet -of_objects [get_pins -quiet -of_objects $cells -filter {REF_PIN_NAME == C}]]
 }
+# set_bus_skew -from FROM -to TO, bound min(source, destination period). FROM / TO: cell patterns; the
+# first pattern of each names the source / destination clock. Checks that every startpoint of another clock
+# in the fan-in of TO's D pins is in FROM, and that there is at least one. Returns 1, or 0 when FROM and TO
+# run on the same clock (a FIFO instantiated with s_clk = m_clk: no crossing, nothing to constrain).
 proc ethcdc_skew {from to what} {
+  set sclk [ethcdc_clk [get_cells -quiet [lindex $from 0]]]
+  set dclk [ethcdc_clk [get_cells -quiet [lindex $to 0]]]
   set from [get_cells -quiet $from]
   set to [get_cells -quiet $to]
   if {![llength $from] || ![llength $to]} { error "eth_cdc: $what: missing registers" }
-  set dclk [ethcdc_clk $to]
-  if {![llength $dclk]} { error "eth_cdc: $what: no clock on [lindex $to 0]" }
-  set_bus_skew -from $from -to $to [get_property -min PERIOD $dclk]
+  if {![llength $sclk] || ![llength $dclk]} { error "eth_cdc: $what: no clock on its registers" }
+  set dnames [get_property NAME $dclk]
+  if {[lsort [get_property NAME $sclk]] eq [lsort $dnames]} { puts "eth_cdc: $what: same clock ($dnames), not a crossing"; return 0 }
+  set fset [dict create]
+  foreach c $from { dict set fset $c 1 }
+  set nin 0
+  foreach c [all_fanin -quiet -startpoints_only -flat -only_cells [get_pins -quiet -of_objects $to -filter {REF_PIN_NAME == D}]] {
+    set ck [ethcdc_clk $c]
+    if {![llength $ck] || [lsearch -exact $dnames [get_property NAME $ck]] >= 0} { continue }
+    if {![dict exists $fset $c]} { error "eth_cdc: $what: $c ([get_property NAME $ck]) reaches the synchronizer but is not in -from" }
+    incr nin
+  }
+  if {$nin == 0} { error "eth_cdc: $what: no path from -from to -to" }
+  set_bus_skew -from $from -to $to [expr {min([get_property -min PERIOD $sclk], [get_property -min PERIOD $dclk])}]
+  return 1
 }
 
 set ethcdc_n 0
@@ -38,22 +64,21 @@ foreach a [get_cells -quiet -hier -regexp {.*rd_ptr_gray_sync1_reg_reg\[0\]}] {
   set p [regsub {/?rd_ptr_gray_sync1_reg_reg\[0\]$} $a ""]
   set pf [expr {$p eq "" ? "" : "$p/"}]
   # read pointer (Gray) -> write clock
-  ethcdc_skew "${pf}rd_ptr_gray_reg_reg[*]" "${pf}rd_ptr_gray_sync1_reg_reg[*]" "$p rd_ptr_gray"
-  incr ethcdc_nskew
+  # (rd_ptr_reg too: synthesis may merge the Gray MSB, equal to the binary MSB, into it)
+  incr ethcdc_nskew [ethcdc_skew [list "${pf}rd_ptr_gray_reg_reg[*]" "${pf}rd_ptr_reg_reg[*]"] "${pf}rd_ptr_gray_sync1_reg_reg[*]" "$p rd_ptr_gray"]
   # write pointer -> read clock: Gray, or the frame FIFO's committed pointer
   set wg [get_cells -quiet "${pf}wr_ptr_gray_sync1_reg_reg[*]"]
   set wc [get_cells -quiet "${pf}wr_ptr_commit_sync_reg_reg[*]"]
   if {[llength $wg]} {
-    ethcdc_skew "${pf}wr_ptr_gray_reg_reg[*]" $wg "$p wr_ptr_gray"
-    incr ethcdc_nskew
+    incr ethcdc_nskew [ethcdc_skew [list "${pf}wr_ptr_gray_reg_reg[*]" "${pf}wr_ptr_reg_reg[*]"] "${pf}wr_ptr_gray_sync1_reg_reg[*]" "$p wr_ptr_gray"]
   }
   if {[llength $wc]} {
-    ethcdc_skew "${pf}wr_ptr_sync_commit_reg_reg[*]" $wc "$p wr_ptr_commit"
-    incr ethcdc_nskew
+    incr ethcdc_nskew [ethcdc_skew [list "${pf}wr_ptr_sync_commit_reg_reg[*]" "${pf}wr_ptr_update_reg_reg"] \
+                       [list "${pf}wr_ptr_commit_sync_reg_reg[*]" "${pf}wr_ptr_update_sync1_reg_reg"] "$p wr_ptr_commit"]
   }
   if {![llength $wg] && ![llength $wc]} { error "eth_cdc: $p: no write-pointer crossing found" }
   # synchronizer stages
-  foreach re [list "(wr|rd)_ptr_gray_sync\[12\]_reg_reg\\\[\\d+\\\]" "wr_ptr_commit_sync_reg_reg\\\[\\d+\\\]" \
+  foreach re [list "(wr|rd)_ptr_gray_sync\[12\]_reg_reg\\\[\\d+\\\]" \
                    "wr_ptr_update(_ack)?_sync\[123\]_reg_reg" "(overflow|bad_frame|good_frame)_sync\[234\]_reg_reg"] {
     set c [get_cells -quiet -regexp "[ethcdc_re $pf]$re"]
     if {[llength $c]} { set_property ASYNC_REG TRUE $c }
@@ -79,7 +104,7 @@ foreach a [get_cells -quiet -hier -regexp {.*(tx|rx)_sync_reg_2_reg\[0\]}] {
 
 # cross-check against the cell type where the hierarchy is kept
 set ethcdc_ntype 0
-foreach c [get_cells -quiet -hier -filter {IS_PRIMITIVE == 0 && (ORIG_REF_NAME == axis_async_fifo || REF_NAME =~ axis_async_fifo__parameterized*)}] {
+foreach c [get_cells -quiet -hier -filter {IS_PRIMITIVE == 0 && ORIG_REF_NAME == axis_async_fifo}] {
   incr ethcdc_ntype
 }
 if {$ethcdc_ntype > 0 && $ethcdc_ntype != $ethcdc_n} {

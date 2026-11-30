@@ -42,6 +42,9 @@ opt_design
 place_design
 phys_opt_design
 route_design
+# routed checkpoint: lets constraint changes (eth_cdc.tcl) be checked without a rebuild:
+#   open_checkpoint build/routed.dcp; source eth_cdc.tcl; report_bus_skew; report_exceptions -ignored
+write_checkpoint -force build/routed.dcp
 report_timing_summary -file build/timing.rpt
 report_utilization -file build/util.rpt
 report_clocks -file build/clocks.rpt
@@ -55,6 +58,7 @@ set cdcs [report_cdc -return_string]
 set ncrit [regexp -all -line {^\S.*\s+Critical\s} $cdcs]
 puts "CDC CHECK: bus skew violations $nviol, report_cdc Critical lines $ncrit (build/bus_skew.rpt, build/cdc.rpt)"
 if {$nviol > 0} { error "CDC CHECK: $nviol bus skew violations (build/bus_skew.rpt)" }
+if {[regexp {No bus skew paths found} $bs]} { error "CDC CHECK: a set_bus_skew constraint has no paths (build/bus_skew.rpt)" }
 set fp [open build/pins.txt w]
 foreach p [lsort [get_ports]] { puts $fp "$p [get_property PACKAGE_PIN $p]" }
 close $fp
