@@ -75,13 +75,27 @@ tests. Copy `build/top.bin` and `host/qsfp10g` to oldgamer `~/ku5p_10g/`.
     vivado -mode batch -source build.tcl      # build/top.bit, build/top.bin
     # host tool (no gcc on the build VM: use Docker), static binary
     docker run --rm -u $(id -u):$(id -g) -v $PWD/host:/w -w /w node:22-bookworm g++ -O2 -Wall -static -o qsfp10g qsfp10g.cpp
-    # on oldgamer (flash over PCIe; since 2026-11-30 a JTAG cable is also attached, hw_server target 13620207920da2)
-    sudo ~/ku5p_pcie/bin/fpgaflash -b ku5p write top.bin && sudo ~/ku5p_pcie/bin/fpgaflash -b ku5p reboot
-    sudo ./qsfp10g status -w 5
+**Load for testing (volatile, JTAG; since 2026-11-30 the KU5P has its own cable, hw_server target serial
+13620207920da2):** from the build VM, with `hw_server -d -s TCP::3121` running on oldgamer and R3 / lab told:
 
+    ./load_jtag.sh [build dir]    # PCI remove of 01:00.0 on oldgamer, program.tcl (open_ku5p.tcl: cable
+                                  # KU5P_JTAG_SERIAL, xcku5p check), rescan; the flash is not touched
+    sudo ./qsfp10g status -w 5    # on oldgamer
+
+A power cycle or `fpgaflash -b ku5p reboot` returns to the flash image.
+
+**Write the flash (persistent; single image at address 0):** the flash holds one image at 0 (v3,
+0x000A0003). The fpgaflash on oldgamer (`~/ku5p_pcie/bin/fpgaflash`) is still the 2026-11-20 build, which
+writes at 0 without asking. The current fpgaflash (ku5p_pcie/host, MultiBoot guards) refuses any write
+that touches 0x000000-0x4FFFFF unless `--golden` is given, so with it a single-image write is
+
+    sudo fpgaflash -b ku5p --golden write top.bin && sudo fpgaflash -b ku5p reboot
+
+(`-s update` writes belong to the shelved MultiBoot plan below, not to the single-image flash.)
 To go back to the previous image, write the flash backup the same way. The 2026-11-28 backup is
 `oldgamer:~/ku5p_flash_backup_ku5pddr_2026-11-28.bin` (ku5p_ddr VER 0x00030000, sha256 1e6907fe...).
-If an image ever breaks PCIe, recovery needs a JTAG cable on the KU5P (J4, 14-pin 1.8 V).
+If an image ever breaks PCIe, it is recovered over JTAG (load_jtag.sh with a working image, then rewrite
+the flash); before 2026-11-30 that needed a cable on J4.
 
 ## Status: first image, PCS only (2026-11-28, VER 0x000A0001)
 Built with Vivado 2024.2 on the agentic VM (node 0) in 18 min: WNS +0.694 ns, WHS +0.010 ns, 0 critical warnings.
@@ -142,6 +156,10 @@ independent of frame size. KU5P B varies by 2-3 cycles (384-416 ns over all runs
 which is how that bug was found.
 
 ## MultiBoot (golden + update slot; plan step S0 = offline only, nothing written to flash)
+
+**Status: MultiBoot v2 built and reviewed, not deployed (2026-11-30).** The KU5P has JTAG (target
+13620207920da2), so recovery is by JTAG; the flash still holds v3 0x000A0003. The hardware steps S1-S7
+below are shelved; the v2 images stay in the ku5p-multiboot-v2 worktree's build dirs.
 
 A bad image at flash address 0 leaves the card without PCIe: recovery needs JTAG (since 2026-11-30 the KU5P
 has a JTAG cable, hw_server target serial 13620207920da2; before that only a cable on J4). The
