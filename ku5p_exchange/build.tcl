@@ -59,6 +59,18 @@ set ncrit [regexp -all -line {^\S.*\s+Critical\s} $cdcs]
 puts "CDC CHECK: bus skew violations $nviol, report_cdc Critical lines $ncrit (build/bus_skew.rpt, build/cdc.rpt)"
 if {$nviol > 0} { error "CDC CHECK: $nviol bus skew violations (build/bus_skew.rpt)" }
 if {[regexp {No bus skew paths found} $bs]} { error "CDC CHECK: a set_bus_skew constraint has no paths (build/bus_skew.rpt)" }
+# Timing gate: no bitstream from a design that fails setup or hold, unless ALLOW_TIMING_FAIL=1
+# (bring-up only; the run then says so)
+set wns [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]
+set whs [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -hold]]
+puts "TIMING WNS $wns WHS $whs"
+if {$wns < 0 || $whs < 0} {
+  if {[info exists env(ALLOW_TIMING_FAIL)] && $env(ALLOW_TIMING_FAIL) eq "1"} {
+    puts "WARNING timing FAILED (WNS $wns, WHS $whs): bitstream written anyway because ALLOW_TIMING_FAIL=1"
+  } else {
+    error "timing FAILED (WNS $wns, WHS $whs): no bitstream (see build/timing.rpt; ALLOW_TIMING_FAIL=1 overrides)"
+  }
+}
 set fp [open build/pins.txt w]
 foreach p [lsort [get_ports]] { puts $fp "$p [get_property PACKAGE_PIN $p]" }
 close $fp
@@ -84,5 +96,4 @@ if {$sz > 11534336} {
 } else {
   puts "SIZE: $sz bytes, [expr {11534336 - $sz}] spare in the (shelved) MultiBoot update slot 11534336"
 }
-set wns [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]
-puts "BUILD DONE  part $part  dual $dual  WNS $wns"
+puts "BUILD DONE  part $part  dual $dual  WNS $wns  WHS $whs"
