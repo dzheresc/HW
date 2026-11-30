@@ -484,5 +484,42 @@ logged=$("$OEC" log-dump bd.log 2>/dev/null | sed -n 's/.*socket-drop w20 \([0-9
 if [ "${nd:-0}" -gt 0 ] && [ "${logged:-0}" = "$nd" ]; then pass "batch end-of-run drops: $nd in the summary, $nd in 0x30/12 records ($(cat fake.out))"
 else fail "batch end-of-run drops" "summary ${nd:-?}, logged ${logged:-none}: $(cat fake.out) | $(grep batch: bd.out)"; fi
 
+# 26. flow counts the drops after its last read too (review of #76, mutant D5: both sync_drops()
+#     calls in flow.cpp removed). As case 25, but for flow: a fake exchange takes flow's first
+#     datagram, stops flow, floods its socket past the receive buffer, continues it and never answers.
+#     Every flood datagram must be accounted for: read (a malformed record, 0x30 code 4) or dropped
+#     (0x30 code 12 records, which only the end-of-run SO_MEMINFO check can produce here).
+OP5=$((BASE + 95))
+python3 - "$OP5" <<'PY' > fakef.out 2>&1 &
+import os, signal, socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(('127.0.0.1', int(sys.argv[1])))
+s.settimeout(10)
+_, peer = s.recvfrom(2048)
+for _ in range(200):
+    if os.path.exists('fpid') and open('fpid').read().strip(): break
+    time.sleep(0.01)
+pid = int(open('fpid').read())
+os.kill(pid, signal.SIGSTOP)
+r = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+r.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 22)   # what oec asks for; capped the same way
+n = 4 * r.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) // 256
+for i in range(n): s.sendto(bytes(48), peer)
+os.kill(pid, signal.SIGCONT)
+print(n)
+PY
+FK=$!
+sleep 0.3
+rm -f fpid
+"$OEC" --host 127.0.0.1 --port "$OP5" --src-port "$SRCP" --log fd.log flow --rate 50 --duration 0.5 --timeout 300 --no-cleanup --seed 4 --quiet > fd.out 2>&1 &
+echo $! > fpid
+wait $!
+wait $FK
+sent=$(cat fakef.out)
+read nmal ndrop nrec <<< "$("$OEC" log-dump fd.log 2>/dev/null | awk '/ERROR  code 4 /{m++} /socket-drop w20/{for(i=1;i<NF;i++) if($i=="w20") d+=$(i+1); r++} END {print m+0, d+0, r+0}')"
+if [ "$nrec" -ge 1 ] && [ "$ndrop" -gt 0 ] && [ "$((nmal + ndrop))" = "${sent:-x}" ]; then
+  pass "flow end-of-run drops: $sent sent = $nmal read + $ndrop dropped ($nrec 0x30/12 record)"
+else fail "flow end-of-run drops" "sent ${sent:-?}, read $nmal, dropped $ndrop in $nrec records: $(grep -E 'dropped|final' fd.out | head -2)"; fi
+
 echo "$fails failed"
 exit $fails
