@@ -225,6 +225,20 @@ difference is TIMER: 00000000 in the golden, 40030000 in the update (config watc
 `tools/mb_layout.tcl` (write_cfgmem) accepts the combined layout: golden 0x000000-0x615E0F, update
 0x680000-0xC6FB13, sync words at 0x000050 and 0x680050. `sim/run_mb_sim.sh`: all 5 PASS.
 
+### Rebuild after the PR #35 fixes (2026-11-30, commit e38b2df RTL, node 0; nothing written to flash)
+
+These are the images for the hardware steps (the S0 ones above are superseded and kept in
+`build_{golden,update}_s0/`, ignored).
+
+| image | build | WNS / WHS | critical warnings | `.bin` size | ends at | sha256 (`top.bin`) |
+|---|---|---|---|---|---|---|
+| `build_golden/` (VER 0x000A0004) | 29 min 13 s | +0.388 / +0.010 ns | 0 | 6347424 B | 0x60DA9F (468 KB below 0x680000) | `e44f317b5531bf38ef9997cb72917fc747a7f8155edf63edecd93e40a53fb659` |
+| `build_update/` (VER 0x000A0005) | 28 min 1 s | +0.467 / +0.011 ns | 0 | 6597024 B | 0x680000 + 0x64A99F (slot 9961472 B) | `17676d5dc6431f5dc1e39b1c93aa96a0f4870d839b34cc0af534d7d7f81e6c7a` |
+
+`sha256.txt` next to each image also has the `.bit`. Packet decode: one sync word, IDCODE 04a62093,
+WBSTAR 0, no IPROG in either; TIMER 00000000 (golden) / 40030000 (update); `--check golden` and
+`--check update` PASS.
+
 ### Hardware plan (S1-S7: each needs review and the user's go; not done)
 - **S1 rehearsal on the RK-XCKU5P-F** (same die, USB-C JTAG): required before S4 and for the blank-slot
   tests. On 2026-11-29 the board is not connected to oldgamer or zlab (lsusb: only the Platform Cable on
