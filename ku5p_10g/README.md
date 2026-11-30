@@ -53,6 +53,15 @@ responder (as in k7_link). License-free: GT wizard + open-source PCS and MAC (ve
   its synchronizer registers, sourced after `clock_groups.tcl`. build.tcl writes `bus_skew.rpt`,
   `cdc.rpt` and `exceptions_ignored.rpt` and fails on a violated bus skew, on a constraint without
   paths, or when no bus skew constraint is met at all.
+- `rate_cdc.tcl`: set_bus_skew (min source / destination period, 4 ns) on qsfp10g's 25 rate_meter Gray
+  counters (4 lanes x 6 + the TX clock meter) into the register clock, through eth_cdc.tcl's
+  `ethcdc_skew` (fails on a missing path); fails unless it finds exactly 25. Byte-identical copy in
+  ku5p_exchange.
+- Build gates and outputs: no bitstream unless every timing constraint is met (report_timing_summary's
+  verdict, so pulse width and recovery / removal count too) and WNS / WHS are numbers;
+  `ALLOW_TIMING_FAIL=1` (bring-up only) writes it anyway and BUILD DONE says "TIMING FAILED
+  (overridden)". The old top.bit / ltx / bin / prm are deleted at the start, so a failed build leaves
+  none behind. `build/routed.dcp` lets constraint changes be checked without a rebuild.
 - `host/qsfp10g.cpp`: `status [-w N]`, `reset [lane mask]`, `rxpol`, `txpol`, `loopback`, `diff`,
   `lpmode`, `modreset`, `ip LANE A.B.C.D`, `mac LANE XX:..`, `lat [-n N] [-l LEN] [-g GAP_NS] [-t TIMEOUT_US]`,
   `lat show|stop`, `raw`.

@@ -224,7 +224,9 @@ packaged IP (ip_repo_paths, `match_engine_0`) and reports build/top.bin's size a
 update slot (v2 layout, golden = ku5p_pcie: 0x500000-0xFFFFFF, 11534336 bytes): `SIZE WARNING` if it is
 larger, but the build does not fail (a warning only since #59). The first full build
 (pre-fix, 2026-11-30) was 10094904 B: 66.2k LUT (30.5 %), 106k FF (24.5 %), 110 BRAM, 24 URAM, WNS +0.168 ns;
-it did not fit the v1 slot (9961472 B), which is why the golden moved to ku5p_pcie.
+it did not fit the v1 slot (9961472 B), which is why the golden moved to ku5p_pcie. Besides eth_cdc.tcl, build.tcl sources `rate_cdc.tcl` (byte-identical
+to ku5p_10g's): set_bus_skew (4 ns) on qsfp10g's 25 rate_meter Gray counters; dry run on the dbc0733
+routed checkpoint: 25 constraints, all MET (bus skew 67 MET in total).
 
 ## Build results
 
