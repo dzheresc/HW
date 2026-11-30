@@ -61,7 +61,7 @@ responder (as in k7_link). License-free: GT wizard + open-source PCS and MAC (ve
 | 0xC04 QSTAT | RO | [0] QPLL0 lock, [1] ModPrsL, [2] IntL, [7:4] gtpowergood, [11:8] tx reset done, [15:12] rx reset done, [19:16] tx usrclk active, [23:20] rx usrclk active, [27:24] CDR lock, [31:28] rx datavalid dropped (sticky) |
 | 0xC08 TXHZ | RO | TX PCS clock in Hz (expect 156250000) |
 | 0xC0C QID | RO | 0x51534650 "QSFP" |
-| 0xC20 + 0x20*n | RO | lane n: +0 [0] block lock [1] high BER [2] rx_status; +4 RX clock Hz; +8 idle words/s; +0xC local fault/s; +0x10 remote fault/s; +0x14 bad blocks/s; +0x18 frame starts/s |
+| 0xC20 + 0x20*n | RO | lane n: +0 [0] block lock [1] high BER [2] rx_status [15:8] lock-loss episodes after the first lock [23:16] all RX resets by the lock watchdog (`rtl/rx_lock_wd.v`, same as ku5p_exchange: PHY reset request ~every 2 ms or 100 ms without lock; both saturate at 255); +4 RX clock Hz; +8 idle words/s; +0xC local fault/s; +0x10 remote fault/s; +0x14 bad blocks/s; +0x18 frame starts/s |
 | 0xD00 + 0x40*n | RO | port n counters: +00 rx good, +04 bad FCS, +08 bad frames, +0C RX FIFO overflow, +10 ARP replies, +14 ping replies, +18 UDP replies, +1C TX frames |
 | 0xE00..0xE1C | RW | latency generator: +00 CTRL [0] run (0->1 clears stats), +04 LEN (incl. FCS, 64..9000), +08 GAP cycles, +0C COUNT (0 = until stopped), +10/+14 DMAC, +18 EtherType, +1C timeout cycles |
 | 0xE40..0xE7C | RO | sent, good, lost, bad; A last/min/max/sum[47:0]; B last/min/max/sum[47:0]; TX duration; [0] running [1] done [2] waiting |
