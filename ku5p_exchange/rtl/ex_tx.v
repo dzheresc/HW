@@ -221,13 +221,13 @@ module ex_tx (
         reg [15:0] fl; begin fl = 16'd58 + {n, 5'd0}; if (fl < 16'd60) fl = 16'd60;
             lastkeep = (fl[2:0] == 3'd0) ? 8'hFF : (8'hFF >> (4'd8 - fl[2:0])); end
     endfunction
-    function [15:0] ipsum(input [15:0] tl, input [15:0] id, input [31:0] s, input [31:0] d);
+    function [15:0] ipfold(input [19:0] x);   // end-around carry fold, then invert
         reg [19:0] a; begin
-            a = 20'h4500 + tl + id + 20'h4000 + 20'h4011 + s[31:16] + s[15:0] + d[31:16] + d[15:0];
-            a = a[15:0] + a[19:16];  a = a[15:0] + a[19:16];
-            ipsum = ~a[15:0];
+            a = x[15:0] + x[19:16];  a = a[15:0] + a[19:16];
+            ipfold = ~a[15:0];
         end
     endfunction
+    reg [19:0] cs_a = 20'd0;
 
     // the first 58 bytes: Ethernet, IPv4, UDP, then 16 header bytes
     wire [15:0] ul = 16'd24 + {f_n, 5'd0};
@@ -274,7 +274,6 @@ module ex_tx (
                     f_hdr <= {now_ns[47:0], 8'd0, oe_epoch, sseq[o_ss[jo_b]], 8'd2, 2'b00, o_cnt[jo_b], 16'h454F};
                     sseq[o_ss[jo_b]] <= sseq[o_ss[jo_b]] + o_cnt[jo_b];
                     f_did <= o_did[jo_b];  f_t0 <= t_cyc;  f_ctrl <= o_e[jo_b][8];
-                    f_csum <= ipsum(16'd44 + {o_cnt[jo_b], 5'd0}, ip_id, lane_addr[80*s_addr[97:96] +: 32], s_addr[95:64]);
                     f_b <= 8'd0;  f_nb <= nbeats(o_cnt[jo_b]);  f_lk <= lastkeep(o_cnt[jo_b]);
                     st <= S_BODY;
                 end else if (o_ep) begin
@@ -300,7 +299,6 @@ module ex_tx (
                         f_sport <= MD_PORT;
                         f_hdr <= {now_ns[47:0], 7'd0, m_sn[jm_b], m_ep[jm_b], m_sq[jm_b], 8'd2, 2'b00, m_cnt[jm_b], 16'h444D};
                         f_did <= m_did[jm_b];  f_t0 <= 64'd0;
-                        f_csum <= ipsum(16'd44 + {m_cnt[jm_b], 5'd0}, ip_id, lane_addr[80*dl +: 32], md_dst[97*dl + 16 +: 32]);
                         f_b <= 8'd0;  f_nb <= nbeats(m_cnt[jm_b]);  f_lk <= lastkeep(m_cnt[jm_b]);
                         f_dst <= {1'b0, dl} + 3'd1;
                         st <= S_BODY;
@@ -312,6 +310,10 @@ module ex_tx (
                 tx_data <= cur_beat;
                 tx_last <= (f_b == f_nb - 1'b1);
                 tx_keep <= (f_b == f_nb - 1'b1) ? f_lk : 8'hFF;
+                // IPv4 header checksum from the registered frame fields, over two beats (it goes out in beat 3):
+                // was one combinational step from the MD destination mux (the build's worst path, 23 levels)
+                if (f_b == 8'd0) cs_a <= f_sip[31:16] + f_sip[15:0] + f_dip[31:16] + f_dip[15:0];
+                if (f_b == 8'd1) f_csum <= ipfold(cs_a + 20'h4500 + tl + ip_id + 20'h4000 + 20'h4011);
                 if (f_b == 8'd0) begin
                     ev_lane_tx[f_lane] <= 1'b1;
                     f_aux <= (f_md || f_ctrl) ? 32'd0 : now_cyc[31:0] - f_t0[31:0];

@@ -35,7 +35,9 @@ set sargs [list -top top -generic LANES=8 -generic DATA_W=256 -include_dirs $d/r
 foreach v $defs { lappend sargs -verilog_define $v }
 synth_design {*}$sargs
 source $d/clock_groups.tcl
-# the verilog-ethernet CDC constraints (shared script from R3, tx-ethcdc-xdc) are sourced here once it lands
+# verilog-ethernet CDC constraints: R3's shared eth_cdc.tcl (byte-identical copy, k7_trader/eth_cdc.tcl on
+# tx-ethcdc-xdc 95bcaa9, sha256 c398b72a...), after synth_design, before opt_design
+source $d/eth_cdc.tcl
 opt_design
 place_design
 phys_opt_design
@@ -46,6 +48,7 @@ report_clocks -file build/clocks.rpt
 report_drc -file build/drc.rpt
 report_bus_skew -file build/bus_skew.rpt
 report_cdc -details -file build/cdc.rpt
+report_exceptions -ignored -file build/exceptions_ignored.rpt
 set bs [report_bus_skew -return_string]
 set nviol [regexp -all {VIOLATED} $bs]
 set cdcs [report_cdc -return_string]
@@ -68,10 +71,14 @@ if {$dual} {
 } else {
   write_cfgmem -force -format bin -size 16 -interface SPIx4 -loadbit "up 0x0 build/top.bit" build/top.bin
 }
-# size gate: the exchange goes into the MultiBoot update slot (ku5p_10g README, MultiBoot, v2 layout with
+# image size vs the MultiBoot update slot (ku5p_10g README, MultiBoot, v2 layout with
 # the ku5p_pcie golden: 0x500000-0xFFFFFF, 11534336 bytes)
+# MultiBoot is shelved (images are loaded over JTAG), so this is a report, not a gate.
 set sz [file size build/top.bin]
-if {$sz > 11534336} { error "SIZE GATE: build/top.bin is $sz bytes > update slot 11534336" }
-puts "SIZE GATE OK: $sz bytes (update slot 11534336, [expr {11534336 - $sz}] spare)"
+if {$sz > 11534336} {
+  puts "SIZE WARNING: build/top.bin is $sz bytes, [expr {$sz - 11534336}] over the (shelved) MultiBoot update slot 11534336"
+} else {
+  puts "SIZE: $sz bytes, [expr {11534336 - $sz}] spare in the (shelved) MultiBoot update slot 11534336"
+}
 set wns [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]
 puts "BUILD DONE  part $part  dual $dual  WNS $wns"
