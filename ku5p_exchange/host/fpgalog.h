@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
@@ -25,8 +26,10 @@
 #include <ctime>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../include/trading_proto.h"
@@ -317,11 +320,7 @@ class FakeBar : public Bar {
       ka_t_ = now_ns();
       return;  // state only: the old engine's buffer is not modelled
     }
-    uint32_t ka = p_[L_KA / 4] & 0xFFFF;
-    if (en_ && ka && now_ns() - ka_t_ > uint64_t(ka) * 1000000) {
-      ka_exp_ = true;
-      abort_now();
-    }
+    ka_check();
     if (wb_pend_) {  // (1) the head of the previous step's data
       uint64_t sa = uint64_t(p_[L_STAT_HI / 4]) << 32 | p_[L_STAT_LO / 4];
       uint64_t h = dhead_;
@@ -357,6 +356,15 @@ class FakeBar : public Bar {
       }
     }
   }
+  // The card's timer runs on its own: an access after the expiry time finds the engine aborted, and
+  // a late LDMA_TAIL write can't revive it (checked before the write restarts the timer).
+  void ka_check() {
+    uint32_t ka = p_[L_KA / 4] & 0xFFFF;
+    if (en_ && ka && now_ns() - ka_t_ > uint64_t(ka) * 1000000) {
+      ka_exp_ = true;
+      abort_now();
+    }
+  }
   void abort_now() {
     en_ = false;
     p_[L_CTRL / 4] = 0;
@@ -369,6 +377,7 @@ class FakeBar : public Bar {
   }
   uint32_t dma_rd(uint32_t off) {
     if (!loaded_) step();
+    ka_check();
     switch (off) {
       case L_CTRL: return en_ ? kLdmaEn : 0;
       case L_STATUS:
@@ -386,6 +395,7 @@ class FakeBar : public Bar {
   }
   void dma_wr(uint32_t off, uint32_t v) {
     if (!loaded_) step();
+    ka_check();
     switch (off) {
       case L_CTRL:
         if (v & kLdmaAbort) {
@@ -476,6 +486,36 @@ class FakeBar : public Bar {
   uint32_t hi_hold_ = 0;
   uint64_t tbl_[64] = {};
   std::vector<tp::LogRecord> hold_;  // the engine's buffer
+};
+
+// Serializes all accesses to a Bar: the DMA session's keep-alive thread writes LDMA_TAIL and reads
+// LDMA_STATUS while the main thread polls (on the card each access is one MMIO load/store anyway;
+// the fake BAR's model is not thread-safe).
+class LockedBar : public Bar {
+ public:
+  explicit LockedBar(std::unique_ptr<Bar> b) : b_(std::move(b)) {}
+  uint32_t rd(uint32_t off) override {
+    std::lock_guard<std::mutex> g(m_);
+    return b_->rd(off);
+  }
+  void wr(uint32_t off, uint32_t v) override {
+    std::lock_guard<std::mutex> g(m_);
+    b_->wr(off, v);
+  }
+  std::string where() const override { return b_->where(); }
+  void enable_bus_master() override {
+    std::lock_guard<std::mutex> g(m_);
+    b_->enable_bus_master();
+  }
+  void tick() override {
+    std::lock_guard<std::mutex> g(m_);
+    b_->tick();
+  }
+  bool fake() const override { return b_->fake(); }
+
+ private:
+  std::unique_ptr<Bar> b_;
+  std::mutex m_;
 };
 
 // ---- device selection (as fpgaflash) ---------------------------------------------------------
@@ -873,10 +913,15 @@ inline uint32_t ldma_quiesce(Bar& bar, const char* tool) {
   return ab;
 }
 
-// Programs and runs the card's log DMA (logdma.md "Polling contract", steps 2-3); stop() is step 4.
-// The destructor stops the engine too (EN = 0, then ABORT if it is still BUSY after 100 ms), so an
-// exception never leaves the card writing into memory that is about to be unmapped. Whatever else
-// ends the process is covered by the card's keep-alive (LDMA_KA_MS).
+// Programs and runs the card's log DMA (logdma.md "Polling contract", steps 2-3); the stop is
+// step 4. LDMA_TAIL is written by a keep-alive thread only, never by the consumer: every 1 ms it
+// writes the consumed position the main thread published (when it moved, and at least every
+// LDMA_KA_MS/4 even when it did not), so neither a slow --decode reader nor a blocking file write
+// can let the card's keep-alive run out while the process lives. The same thread reads
+// LDMA_STATUS and latches ABORTED, which the drain loop checks. TAIL always means "consumed".
+// The destructor stops the thread and the engine (EN = 0, then ABORT if it is still BUSY after
+// 100 ms), so an exception never leaves the card writing into memory about to be unmapped.
+// Whatever else ends the process is covered by the card's keep-alive.
 class DmaSession {
  public:
   DmaSession(Bar& bar, DmaRing& ring, uint32_t ka_ms) : bar_(bar), ring_(ring), ka_ms_(ka_ms) {
@@ -895,13 +940,15 @@ class DmaSession {
     bar.wr(L_STAT_THR, 4096);
     bar.wr(L_TIMEOUT, 2500);  // 10 us
     bar.wr(L_KA, ka_ms);
-    set_tail(0, true);
+    bar.wr(L_TAIL, 0);
     if (bar.rd(L_HEAD_LO) != 0 || bar.rd(L_BLKCFG) != (ring.nblocks() << 16 | ring.shift()))
       die("log DMA: RESET / BLKCFG did not apply");
     bar.wr(L_CTRL, kLdmaEn);
     running_ = true;
+    th_ = std::thread([this] { keepalive_loop(); });
   }
   ~DmaSession() {
+    stop_thread();
     if (!running_) return;
     bar_.wr(L_CTRL, 0);
     if (!wait_idle(100)) {
@@ -911,37 +958,47 @@ class DmaSession {
   }
   // records [tail, head) are in host memory
   uint64_t head() const { return ring_.head(); }
-  // LDMA_TAIL write; it is also the keep-alive
-  void set_tail(uint64_t t, bool always = false) {
-    if (always || t != tail_wr_) {
-      bar_.wr(L_TAIL, uint32_t(t));
-      tail_wr_ = t;
-      last_wr_ns_ = now_ns();
-    }
-  }
-  // gives space back every ring/8, with `force`, or when the keep-alive is due (checked every 256 calls)
-  void give_back(uint64_t t, bool force) {
-    if (force || t - tail_wr_ >= ring_.ring_bytes() / 8) set_tail(t);
-    else if ((++calls_ & 255) == 0) keepalive(t);
-  }
-  // TAIL again (same value is fine) when a quarter of LDMA_KA_MS has passed since the last write
-  void keepalive(uint64_t t) {
-    if (ka_ms_ && now_ns() - last_wr_ns_ >= uint64_t(ka_ms_) * 250000) set_tail(t, true);
-  }
+  // the consumer's position: records below it are read and their space may be given back
+  void publish(uint64_t consumed) { consumed_.store(consumed, std::memory_order_release); }
+  // the card aborted the DMA (ABORT or keep-alive), as seen by the keep-alive thread
+  bool aborted() const { return aborted_.load(std::memory_order_acquire); }
   void stop_request() { bar_.wr(L_CTRL, 0); }
   uint32_t status() { return bar_.rd(L_STATUS); }
-  bool busy() { return status() & kLdmaBusy; }
   uint64_t head_reg() {
     uint64_t lo = bar_.rd(L_HEAD_LO);
     return lo | uint64_t(bar_.rd(L_HEAD_HI)) << 32;
   }
-  void stopped() { running_ = false; }
+  // after the stop: no more TAIL writes; the destructor leaves the engine alone
+  void stopped() {
+    stop_thread();
+    running_ = false;
+  }
 
  private:
   static uint64_t now_ns() {
     timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_nsec);
+  }
+  void keepalive_loop() {
+    uint64_t tail_wr = 0, last_wr = now_ns();
+    while (!quit_.load(std::memory_order_acquire)) {
+      timespec ts{0, 1000000};  // 1 ms
+      nanosleep(&ts, nullptr);
+      uint64_t t = consumed_.load(std::memory_order_acquire), now = now_ns();
+      if (t != tail_wr || (ka_ms_ && now - last_wr >= uint64_t(ka_ms_) * 250000)) {
+        bar_.wr(L_TAIL, uint32_t(t));
+        tail_wr = t;
+        last_wr = now;
+      }
+      if (bar_.rd(L_STATUS) & kLdmaAborted) aborted_.store(true, std::memory_order_release);
+    }
+  }
+  void stop_thread() {
+    if (th_.joinable()) {
+      quit_.store(true, std::memory_order_release);
+      th_.join();
+    }
   }
   bool wait_idle(int ms) {
     for (int i = 0; i <= ms * 10; i++) {
@@ -955,7 +1012,9 @@ class DmaSession {
   DmaRing& ring_;
   uint32_t ka_ms_;
   bool running_ = false;
-  uint64_t tail_wr_ = 0, last_wr_ns_ = 0, calls_ = 0;
+  std::atomic<uint64_t> consumed_{0};
+  std::atomic<bool> quit_{false}, aborted_{false};
+  std::thread th_;
 };
 
 // DMA with physical addresses needs no IOMMU translation for the device: no IOMMU group, or a group
@@ -1068,6 +1127,7 @@ inline int run(const Target& t, int argc, char** argv) {
       fb->dma_burst = o.fake_dma_burst;
       fb->dma_bad_head_at = o.fake_bad_head_at;
     }
+    bar.reset(new LockedBar(std::move(bar)));  // the DMA keep-alive thread shares it
 
     // Identify the design before touching the FIFO (a LOG_DATA read pops a record).
     uint32_t ver = identify(*bar, t, o.expect_major);
@@ -1147,7 +1207,7 @@ inline int run(const Target& t, int argc, char** argv) {
     // shows as a write error, which also stops it (exit 2).
     for (int sig : {SIGINT, SIGTERM, SIGHUP, SIGQUIT}) std::signal(sig, [](int) { g_stop = 1; });
     std::signal(SIGPIPE, SIG_IGN);
-    bool out_error = false;
+    bool out_error = false, dma_aborted = false;
 
     uint64_t n = 0, gaps = 0, lost = 0, other_comp = 0, clear_gaps = 0;
     uint32_t last_seq = 0;
@@ -1227,69 +1287,94 @@ inline int run(const Target& t, int argc, char** argv) {
         }
       }
     } else {
-      // logdma.md "Polling contract": consume [tail, head) from host memory, give space back
-      // through LDMA_TAIL every ring/8 and whenever caught up; no BAR reads while records flow.
+      // logdma.md "Polling contract": consume [tail, head) from host memory and publish the
+      // position; the session's keep-alive thread returns it to the card through LDMA_TAIL. No BAR
+      // reads while records flow.
       DmaSession sess(*bar, *ring, o.ka_ms);
       const uint64_t rb = ring->ring_bytes();
       uint64_t tail = 0;
       auto bad_head = [&](uint64_t h) { return h % kRecBytes || h < tail || h - tail > rb; };
-      auto consume = [&]() -> uint64_t {
-        uint64_t h = sess.head(), k = 0;
-        if (bad_head(h)) {  // once more: a torn read is not a reason to die
-          usleep(10);
-          h = sess.head();
-        }
+      auto consume_to = [&](uint64_t h) -> uint64_t {
         if (bad_head(h)) {
           char b[160];
           std::snprintf(b, sizeof b, "log DMA head %llu is not a valid ring position (tail %llu, ring %llu bytes)",
                         (unsigned long long)h, (unsigned long long)tail, (unsigned long long)rb);
           die(b);
         }
+        uint64_t k = 0;
         for (; tail < h && !out_error; tail += kRecBytes, k++) {
           tp::LogRecord r;
           std::memcpy(&r, ring->rec(tail), sizeof r);
           handle(r);
-          sess.give_back(tail + kRecBytes, false);
+          sess.publish(tail + kRecBytes);
         }
-        if (k) sess.give_back(tail, true);
         return k;
+      };
+      auto consume = [&]() -> uint64_t {
+        uint64_t h = sess.head();
+        if (bad_head(h)) {  // once more: a torn read is not a reason to die
+          usleep(10);
+          h = sess.head();
+        }
+        return consume_to(h);
+      };
+      // The card aborted (its keep-alive ran out, e.g. the process was stopped, or another tool
+      // wrote ABORT): no head writeback follows, so take the records up to LDMA_HEAD (the MMIO read
+      // completes after the card's earlier writes), report what was discarded, and stop: rc 2.
+      bool card_aborted = false;
+      auto on_abort = [&]() {
+        card_aborted = true;
+        uint32_t st = sess.status();
+        consume_to(sess.head_reg());
+        sess.stopped();
+        std::fprintf(stderr, "%s: ERROR the card aborted the log DMA (%s): %u records it held were discarded "
+                     "(LDMA_ABORT_RECS), %u wait in the card's FIFO; stopped\n", t.tool,
+                     st & kLdmaKaExpired ? "keep-alive expired: no LDMA_TAIL write for --ka-ms" : "ABORT written",
+                     bar->rd(L_ABORT_RECS), bar->rd(R_LOG_COUNT));
       };
       int idle = 0;
       while (!g_stop) {
         if (o.duration > 0 && elapsed() >= o.duration) break;
+        if (sess.aborted()) break;
         bar->tick();
         if (consume()) { idle = 0; continue; }
         // drain once: stop after three empty polls with nothing left in the card's FIFO
         if (!o.follow && ++idle >= 3 && bar->rd(R_LOG_COUNT) == 0) break;
         if (out && std::fflush(out) != 0) { out_error = true; break; }
-        sess.keepalive(tail);
         usleep(useconds_t(o.interval_us));
       }
-      // Stop (step 4): EN = 0; the engine sends what it holds; keep consuming until BUSY = 0.
-      sess.stop_request();
-      bool idle_now = false;
-      for (int i = 0; i < 10000 && !idle_now; i++) {
-        bar->tick();
-        if (out_error) sess.give_back(sess.head(), true);  // output gone: let the engine finish anyway
-        else consume();
-        idle_now = !sess.busy();
-        if (!idle_now) usleep(100);
-      }
-      if (!out_error) consume();
-      if (!idle_now) {
-        std::fprintf(stderr, "%s: WARNING log DMA still BUSY 1 s after EN = 0\n", t.tool);
+      if (sess.aborted() || (sess.status() & kLdmaAborted)) {
+        on_abort();
       } else {
-        sess.stopped();
-        uint64_t hr = sess.head_reg();
-        if (hr != tail)
-          std::fprintf(stderr, "%s: WARNING log DMA HEAD %llu but %llu bytes consumed\n", t.tool, (unsigned long long)hr,
-                       (unsigned long long)tail);
-        // Engine empty: a record numbered by LOG_SEQ is consumed, dropped, or still in the FIFO.
-        uint32_t seqnow = bar->rd(R_LOG_SEQ);
-        uint32_t cnt = bar->rd(R_LOG_COUNT);
-        if (cnt == 0) tail_lost = have_seq && seqnow > last_seq ? seqnow - last_seq : 0;
-        else left_in_fifo = cnt;
+        // Stop (step 4): EN = 0; the engine sends what it holds; keep consuming until BUSY = 0.
+        sess.stop_request();
+        bool idle_now = false;
+        for (int i = 0; i < 10000 && !idle_now; i++) {
+          bar->tick();
+          if (out_error) sess.publish(sess.head());  // output gone: let the engine finish anyway
+          else consume();
+          idle_now = !(sess.status() & kLdmaBusy);
+          if (!idle_now) usleep(100);
+        }
+        if (!out_error) consume();
+        if (sess.status() & kLdmaAborted) {
+          on_abort();
+        } else if (!idle_now) {
+          std::fprintf(stderr, "%s: WARNING log DMA still BUSY 1 s after EN = 0\n", t.tool);
+        } else {
+          sess.stopped();
+          uint64_t hr = sess.head_reg();
+          if (hr != tail && !out_error)
+            std::fprintf(stderr, "%s: WARNING log DMA HEAD %llu but %llu bytes consumed\n", t.tool, (unsigned long long)hr,
+                         (unsigned long long)tail);
+          // Engine empty: a record numbered by LOG_SEQ is consumed, dropped, or still in the FIFO.
+          uint32_t seqnow = bar->rd(R_LOG_SEQ);
+          uint32_t cnt = bar->rd(R_LOG_COUNT);
+          if (cnt == 0) tail_lost = have_seq && seqnow > last_seq ? seqnow - last_seq : 0;
+          else left_in_fifo = cnt;
+        }
       }
+      if (card_aborted) dma_aborted = true;
     }
     if (out && std::fclose(out) != 0) out_error = true;
     if (std::fflush(stdout) != 0) out_error = true;
@@ -1310,6 +1395,7 @@ inline int run(const Target& t, int argc, char** argv) {
       std::fprintf(stderr, "%s: output error (%s): stopped\n", t.tool, std::strerror(errno));
       return 2;
     }
+    if (dma_aborted) return 2;
     if (left_in_fifo && !o.quiet)
       std::fprintf(stderr, "%s: %u records arrived after the stop and wait in the card's FIFO for the next reader\n", t.tool,
                    left_in_fifo);

@@ -392,6 +392,35 @@ if [ "$ctrl" = 0x1 ] && [ $rc = 0 ] && grep -q 'log DMA was left running .*abort
   pass "DMA: after kill -9 (EN left 1) the next drainer ABORTs it; PIO then drains everything"
 else fail "DMA kill -9" "CTRL after kill $ctrl, rc $rc: $out"; fi
 
+# 14. The keep-alive does not depend on output progress: --decode into a reader that takes 2 ms a
+#     line (the tool blocks on stdout for seconds) with a 20 ms keep-alive: no abort, an exact
+#     prefix. And a process stopped longer than the keep-alive (SIGSTOP 300 ms, --ka-ms 50): the fake
+#     card aborts on its own clock and a late TAIL can't revive it; the tool must notice, take the
+#     records up to LDMA_HEAD, report the discarded count, and exit 2.
+mkbar dbar8 $ID $(printf '0x%04x0003' $MAJOR)
+timeout 20 "$TOOL" --fake-bar dbar8 --fake-dma --fake-fifo recs --fake-visible 4 --ka-ms 20 --follow --duration 2 --decode -o dslow 2> dslow.err \
+  | python3 -c 'import sys, time
+for l in sys.stdin: time.sleep(0.002)'
+rc=${PIPESTATUS[0]}
+sz=$(stat -c %s dslow)
+if [ $rc = 0 ] && [ "$sz" -gt 0 ] && cmp -s -n "$sz" recs dslow && ! grep -qE 'abort|WARNING|ERROR' dslow.err; then
+  pass "DMA: slow --decode reader (2 ms/line), 20 ms keep-alive: no abort, exact prefix ($((sz / 64)) records)"
+else fail "DMA slow reader" "rc $rc, $((sz / 64)) records: $(tail -2 dslow.err)"; fi
+mkbar dbar9 $ID $(printf '0x%04x0003' $MAJOR)
+t0=$(date +%s%N)
+"$TOOL" --fake-bar dbar9 --fake-dma --fake-fifo recs --fake-visible 1 --ka-ms 50 --follow --duration 6 -o dstop2 > /dev/null 2> dstop2.err &
+D1=$!; sleep 0.5; kill -STOP $D1; sleep 0.3; kill -CONT $D1; wait $D1; rc=$?
+ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+sz=$(stat -c %s dstop2)
+if [ $rc = 2 ] && grep -q 'ERROR the card aborted the log DMA (keep-alive expired' dstop2.err && grep -q 'records it held were discarded' dstop2.err \
+   && [ "$sz" -gt 0 ] && cmp -s -n "$sz" recs dstop2 && [ "$(reg dbar9 0x100)" = 0x0 ] && [ $ms -lt 3000 ]; then
+  pass "DMA: stopped past the keep-alive: abort noticed at once (${ms} ms run), records up to LDMA_HEAD kept, discarded count reported, rc 2"
+else fail "DMA keep-alive expiry" "rc $rc, ${ms} ms, $((sz / 64)) records, CTRL $(reg dbar9 0x100): $(tail -2 dstop2.err)"; fi
+# idle (nothing to consume) for 10 keep-alive periods: the thread's TAIL rewrites keep it alive
+mkbar dbar10 $ID $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 10 "$TOOL" --fake-bar dbar10 --fake-dma --ka-ms 20 --follow --duration 0.5 -o /dev/null 2>&1); rc=$?
+[ $rc = 0 ] && ! grep -qE 'abort|ERROR' <<< "$out" && pass "DMA: idle for 25 keep-alive periods: still alive" || fail "DMA idle keep-alive" "rc $rc: $out"
+
 # 11. Optional: a real log of this component (e.g. exsim's), pushed through the fake FIFO.
 if [ -n "$REAL" ]; then
   head -c $((64 * 200000)) "$REAL" > real
