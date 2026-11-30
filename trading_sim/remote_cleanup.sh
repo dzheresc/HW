@@ -9,8 +9,12 @@ if [ -n "$pg" ]; then
   n=0; ours=1
   for p in $(pgrep -g "$pg"); do
     n=$((n + 1))
-    where="$(readlink "/proc/$p/cwd" 2>/dev/null) $(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)"
-    case "$where" in *"$R"*) ;; *) ours=0 ;; esac
+    # "$R/" with the trailing slash, so ~/build/tsim-ab never matches ~/build/tsim-abc
+    cwd="$(readlink "/proc/$p/cwd" 2>/dev/null)/"
+    arg="$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)"
+    case "$cwd" in "$R/"*) continue ;; esac
+    case "$arg" in *"$R/"*) continue ;; esac
+    ours=0
   done
   if [ "$n" -gt 0 ] && [ "$ours" = 1 ]; then
     kill -TERM -- "-$pg" 2>/dev/null; sleep 1; kill -KILL -- "-$pg" 2>/dev/null
