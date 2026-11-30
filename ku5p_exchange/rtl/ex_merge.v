@@ -198,7 +198,7 @@ module ex_merge #(
                     left <= hcount;
                     if (!ok_s) begin
                         ev_sess_drop <= 1'b1;  ev_lane_drop[hl_lane] <= 1'b1;
-                        if (lg_room) begin
+                        begin   // always pushed; a full log FIFO refuses it and LOG_DROPS counts it
                             lg_push <= 1'b1;
                             lg_rec <= lrec(K_ERROR, hl_lane, E_SESS_FULL, 16'd0, eh[223:192], eh[239:224],
                                            {27'd0, sessions}, {128'd0, eh[127:0]});
@@ -206,7 +206,7 @@ module ex_merge #(
                         st <= (hcount != 0) ? ST_SKIP : ST_IDLE;
                     end else if (!ok_f) begin
                         ev_in_drop <= 1'b1;  ev_lane_drop[hl_lane] <= 1'b1;
-                        if (lg_room) begin
+                        begin   // always pushed; a full log FIFO refuses it and LOG_DROPS counts it
                             lg_push <= 1'b1;
                             lg_rec <= lrec(K_ERROR, hl_lane, E_FIFO_FULL, 16'd0, eh[223:192], eh[239:224],
                                            32'd0, 256'd0);

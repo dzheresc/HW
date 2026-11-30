@@ -228,11 +228,10 @@ module ex_rx #(
         end
 
         if (fe_v) begin
+            // always pushed: a full log source FIFO refuses it and the logger counts it (LOG_DROPS)
             fe_v <= 1'b0;
-            if (lg_room) begin
-                lg_push <= 1'b1;
-                lg_rec  <= lrec(K_ERROR, LANE, fe_code, 16'd0, src_ip, sport, fe_aux, fe_msg);
-            end
+            lg_push <= 1'b1;
+            lg_rec  <= lrec(K_ERROR, LANE, fe_code, 16'd0, src_ip, sport, fe_aux, fe_msg);
         end
         if (cm) begin
             mwe <= 1'b1;  mwa <= hp;  mwd <= cm_hdr;

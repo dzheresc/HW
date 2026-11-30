@@ -29,7 +29,7 @@ On the FPGA the RTL logger makes the copies and the 0x10 decisions are not emitt
 | 0x30 | 1 | band change ignored (orders resting, symbol ≥ NSYM, or band past 2^32-1) | base | symbol | 0 | input |
 | 0x30 | 2 | unknown CTRL type, or halt for symbol ≥ NSYM | type | symbol | 0 | input |
 | 0x30 | 0x0110..0x0114 | transport: bad magic / version / length / count, unknown port | peer | peer port | the bad value | first 32 bytes of the datagram |
-| 0x30 | 0x0115 | session table full | peer | peer port | sessions | first 32 bytes |
+| 0x30 | 0x0115 | session table full | peer | peer port | sessions | the 16-byte header (bytes 16..31 zero: on the FPGA the merge decides before the first message is read) |
 | 0x30 | 0x0116 | engine input FIFO full (RTL) | peer | peer port | - | - |
 | 0x30 | 0x0117 | socket error (exsim) | peer | peer port | errno | the header |
 | 0x10 | 1 | reject | 0 | 0 | reason char | input |
@@ -75,7 +75,7 @@ All registers are 32-bit. Writes to RW/WO registers in this range are logged as 
 | 0xE38 | `EPOCH` | RO | current epoch |
 | 0xE40 + 0x10·s | `BAND_BASE[s]` | RW | price band base of symbol s (0..3), reset 10000; applied only while the symbol's books are empty and `base + 4095 ≤ 2^32-1`; **reads return the applied value**, so a refused write is visible as no change |
 | 0xE44 + 0x10·s | `HALT[s]` | RW | write: any nonzero 32-bit value = halt, 0 = resume; reads 1 / 0 (the applied state) |
-| 0xE80 + 0x10·l | `MD_DST_IP[l]` | RW | MD destination for lane l (0..3), IPv4 numeric |
+| 0xE80 + 0x10·l | `MD_DST_IP[l]` | RW | MD destination for lane l (0..3), IPv4 numeric (see "quasi-static" below the table) |
 | 0xE84 + 0x10·l | `MD_DST_MAC_LO[l]` | RW | MAC[31:0], i.e. the last four bytes (02:4B:37:00:00:6E → 0x3700006E), same convention as ku5p_10g's port MAC registers |
 | 0xE88 + 0x10·l | `MD_DST_MAC_HI[l]` | RW | [15:0] MAC[47:32], the first two bytes (→ 0x024B); [31] enable |
 | 0xE8C + 0x10·l | `MD_DST_PORT[l]` | RW | UDP port, reset 9100 |
@@ -95,6 +95,13 @@ All registers are 32-bit. Writes to RW/WO registers in this range are logged as 
 | 0xF48 + 0x10·l | `LANE_DROP[l]` | RO | datagrams dropped by validation on lane l |
 | 0xF4C + 0x10·l | `LANE_FCS[l]` | RO | frames with a bad FCS on lane l |
 | 0xF80 + 4·i | `CNT_REJ[i]` | RO | `'J'` per reason, i = 0..8 for S, P, Q, D, F, R, W, H, T |
+
+**Quasi-static settings.** `MD_DST_*`, `SNAP_MS` and the per-lane IP / MAC registers (0xD20..0xD28 + 0x40 n,
+ku5p_10g map) cross into the core / lane clocks as plain multi-bit registers (2-flop, no handshake): a value
+rewritten while traffic flows can be seen half old, half new for a cycle, so one datagram may go to a mixed
+address. Change them only while that lane / destination is idle or disabled (MD: clear the enable bit
+first, write, then set it). `BAND_BASE` and `HALT` are safe at any time: they reach the engine as CTRL
+messages through a FIFO.
 
 All counters are 32-bit, wrap, reset at power-up / reset (not by `CLEAR`, except `RESTING`, `MD_SEQ` and `SESSIONS`, which follow the state).
 

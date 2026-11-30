@@ -35,6 +35,7 @@ set sargs [list -top top -generic LANES=8 -generic DATA_W=256 -include_dirs $d/r
 foreach v $defs { lappend sargs -verilog_define $v }
 synth_design {*}$sargs
 source $d/clock_groups.tcl
+# the verilog-ethernet CDC constraints (shared script from R3, tx-ethcdc-xdc) are sourced here once it lands
 opt_design
 place_design
 phys_opt_design
@@ -43,6 +44,14 @@ report_timing_summary -file build/timing.rpt
 report_utilization -file build/util.rpt
 report_clocks -file build/clocks.rpt
 report_drc -file build/drc.rpt
+report_bus_skew -file build/bus_skew.rpt
+report_cdc -details -file build/cdc.rpt
+set bs [report_bus_skew -return_string]
+set nviol [regexp -all {VIOLATED} $bs]
+set cdcs [report_cdc -return_string]
+set ncrit [regexp -all -line {^\S.*\s+Critical\s} $cdcs]
+puts "CDC CHECK: bus skew violations $nviol, report_cdc Critical lines $ncrit (build/bus_skew.rpt, build/cdc.rpt)"
+if {$nviol > 0} { error "CDC CHECK: $nviol bus skew violations (build/bus_skew.rpt)" }
 set fp [open build/pins.txt w]
 foreach p [lsort [get_ports]] { puts $fp "$p [get_property PACKAGE_PIN $p]" }
 close $fp

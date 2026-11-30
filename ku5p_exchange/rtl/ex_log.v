@@ -58,6 +58,9 @@ module ex_log #(
     end endgenerate
     // pushes refused by a full source FIFO (the tap never pushes without room)
     wire [NS-1:0] refused = push & ~src_room;
+    function [31:0] popc(input [NS-1:0] x);
+        integer j; begin popc = 0; for (j = 0; j < NS; j = j + 1) popc = popc + x[j]; end
+    endfunction
 
     function kind_on(input [7:0] k, input [8:0] en);
         case (k)
@@ -115,7 +118,8 @@ module ex_log #(
         end else if (sel_v && rec_on(sel_r, kind_en)) begin
             w_en <= 1'b1;  w_d <= number(sel_r, seq_last + 1'b1);  seq_last <= seq_last + 1'b1;
         end
-        if (!clr_v && ((w_en && !w_mark && (full || wr_busy)) || (|refused))) drops <= drops + 1'b1;
+        // every lost record counts: a full URAM FIFO (at most 1 per cycle) plus every refused push
+        if (!clr_v) drops <= drops + ((w_en && !w_mark && (full || wr_busy)) ? 32'd1 : 32'd0) + popc(refused);
         if (rst) begin w_en <= 1'b0; cl_st <= 3'd0; drops <= 32'd0; seq_last <= 32'd0; end
     end
     wire w_ok = w_en & ~full & ~wr_busy;
