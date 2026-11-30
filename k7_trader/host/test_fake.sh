@@ -220,6 +220,29 @@ if [ "$(grep -cE "$want" <<< "$out")" = 3 ] && grep -q 'reg write 0xE0C LOG_CTRL
   pass "register writes decoded with names"
 else fail "reg write decode" "$out"; fi
 
+# 9b. Trader event codes (k7_trader/README.md): OE duplicate / restart, MD gap, stats records.
+if [ $COMP = 2 ]; then
+  python3 - <<'PY'
+import struct
+def rec(seq, kind, code, ip=0, port=0, aux=0, words=(0,) * 8):
+    return struct.pack('<QBBBBHHIIHHI', seq, 2, kind, 0, 0, code, 0, seq, ip, port, 0, aux) + struct.pack('<8I', *words)
+open('trev', 'wb').write(rec(1, 0x30, 0x0119, 41, 42, 42) + rec(2, 0x30, 0x011F, 1, 5000, 5000) +
+                         rec(3, 0x30, 0x0118, 77, 70, 7) +
+                         rec(4, 0x40, 1, 10, 2, 9, (8, 3, 30, 1, 0, 1, 0, 500)) +
+                         rec(5, 0x40, 2, 1, 0, 0, (5, 100, 2, 0, 3, 0, 0, 4)) +
+                         rec(6, 0x10, 1, 12050, (ord('B') << 8) | 2, 5) + rec(7, 0x10, 2, 12048, 3, 0) +
+                         rec(8, 0x20, 3, 0xFFFFFFF9, 1, 5) +
+                         rec(9, 0x30, 0x0120, 0xE48, 0, 7, (3, 0, 0, 0, 0, 0, 0, 0)))
+PY
+  out=$(timeout 10 "$TOOL" --fake-bar bar3 --fake-fifo trev 2>/dev/null)
+  n=$(grep -c -e 'oe-duplicate-dropped got 41 expected 42$' -e 'oe-seq-restart got 1 expected 5000 (resynced)$' \
+      -e 'md-seq-gap got 77 expected(lo16) 70 lost 7$' -e 'stats oe-dgrams-in 10 rx-drops 2 order-dgrams-out 9 | orders 8 fills 3 filled-qty 30 rejects 1 md-gaps 0 epoch-changes 1 timeouts 0 md-dgrams 500$' \
+      -e 'evals late 1 unmatched 0 | fired 5 edge-not-met 100 position-limit 2 rate-limit 0 order-outstanding 3 kill 0 disabled 0 top-unknown 4$' \
+      -e 'eval sym 2 B fired fv 12050 qty 5$' -e 'eval sym 3 edge-not-met fv 12048 qty 0$' -e 'position sym 1 = -7 (fill qty 5)$' \
+      -e 'reg-write-LOST 0xE48 CLIP\[0\] = 0x7 (lost total 3)$' <<< "$out")
+  [ "$n" = 9 ] && pass "trader event codes decoded (gaps/dups/restart, stats 1/2, decisions, position, write lost)" || fail "trader events" "$n/9: $out"
+fi
+
 # 10. --stats: counters printed by name, read-only (the fake BAR file is unchanged).
 python3 - $COMP <<'PY'
 import struct, sys
@@ -238,7 +261,12 @@ else:
     struct.pack_into('<I', b, 0xF00 + 4 * 10, 3)            # 40-43 cycles: 3
     struct.pack_into('<I', b, 0xF00 + 4 * 22, 1)            # 88-91: 1
     struct.pack_into('<IIIII', b, 0xE40 + 0x20, 12050, 2, 10, 100, 1)
-    struct.pack_into('<I', b, 0xE2C, 1)
+    struct.pack_into('<I', b, 0xE2C, 3)                          # link up + sticky write lost
+    struct.pack_into('<I', b, 0xFD0, 2)                          # WR_LOST
+    struct.pack_into('<i', b, 0xF80 + 4 * 1, -7)                 # POS[1]
+    struct.pack_into('<q', b, 0xF90 + 8 * 1, 5000000000)         # EDGE_BUY[1] (> 2^32)
+    struct.pack_into('<q', b, 0xFB0 + 8 * 1, -12)                # EDGE_SELL[1]
+    struct.pack_into('<I', b, 0xF00 + 4 * 31, 2)                 # >= 124 cycles: 2
 open('bar4', 'wb').write(b)
 PY
 cp bar4 bar4.before
@@ -247,10 +275,10 @@ if [ $COMP = 1 ]; then
   ok=$(grep -c -e '^CNT_FILLS     103$' -e '^SESSIONS      109$' -e '^EPOCH         3$' -e 'S:10 P:11 Q:12 D:13 F:14 R:15 W:16 H:17 T:18' <<< "$out")
   grep -qE '^ +2 +3000 +3001 +3002 +3003$' <<< "$out" && ok=$((ok + 1))
 else
-  ok=$(grep -c -e '^FILLS         209$' -e '^FILLED_QTY    211$' -e 'count 4 min 40 max 90 mean 60.00' -e ' 40-43:3 88-91:1$' -e 'SFP A link up' <<< "$out")
-  grep -qE '^ +1 +12050 +2 +10 +100 +1$' <<< "$out" && ok=$((ok + 1))
+  ok=$(grep -c -e '^FILLS         209$' -e '^FILLED_QTY    211$' -e 'count 4 min 40 max 90 mean 60.00' -e ' 40-43:3 88-91:1 >=124:2$' -e 'SFP A link up, WRITE LOST (sticky)' -e '^WR_LOST       2$' <<< "$out")
+  grep -qE '^ +1 +12050 +2 +10 +100 +1 +-7 +5000000000 +-12$' <<< "$out" && ok=$((ok + 1))
 fi
-want=$([ $COMP = 1 ] && echo 5 || echo 6)
+want=$([ $COMP = 1 ] && echo 5 || echo 7)
 if [ $rc = 0 ] && [ "$ok" = "$want" ] && cmp -s bar4 bar4.before; then pass "--stats: counters by name, read-only"
 else fail "--stats" "rc $rc, $ok/$want: $out"; fi
 

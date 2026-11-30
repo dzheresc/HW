@@ -137,8 +137,11 @@ void Strategy::done(uint16_t s, const tp::Msg& m, uint64_t now, Output& out) {
 void Strategy::fill(uint16_t s, uint8_t side, uint32_t fv, const tp::Executed& e, uint64_t now, Output& out,
                     const tp::Msg& m) {
   const int64_t q = e.qty;
-  if (side == tp::kBuy) { pos_[s] += q; edge_buy_[s] += (int64_t(fv) - int64_t(e.price)) * q; }
-  else { pos_[s] -= q; edge_sell_[s] += (int64_t(e.price) - int64_t(fv)) * q; }
+  // Realised edge: s64 accumulators that wrap modulo 2^64 (architecture.md); the difference fv - px is exact in
+  // s64, the product and the sum are done in u64 so a huge stray fill wraps instead of being signed overflow.
+  auto acc = [](int64_t& a, int64_t d, int64_t qty) { a = int64_t(uint64_t(a) + uint64_t(d) * uint64_t(qty)); };
+  if (side == tp::kBuy) { pos_[s] += q; acc(edge_buy_[s], int64_t(fv) - int64_t(e.price), q); }
+  else { pos_[s] -= q; acc(edge_sell_[s], int64_t(e.price) - int64_t(fv), q); }
   st_.fills++;
   st_.filled_qty += e.qty;
   log(tp::kLogState, kStPosition, now, uint32_t(int32_t(pos_[s])), s, e.qty, m.raw, out);

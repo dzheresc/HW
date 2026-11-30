@@ -1,0 +1,152 @@
+# trading_sim: system-level software simulation and log checker
+
+The whole trading sim in software, before hardware:
+- `exsim` (ku5p_exchange/model), the exchange;
+- `oec flow` (order_client), the liquidity;
+- `trsim` (k7_trader/model), the trader;
+- `oec md`, a market-data listener with an L3 check.
+
+One script runs them with a config, collects every log, merges them with `oec log-dump`, and runs
+`simcheck`, which prints the summary and checks every invariant. The exit code is non-zero on any
+violation, so this is the system regression.
+
+`simcheck` reads only the 64-byte log records (protocol.md "Logging"), so it checks FPGA logs from
+`exlog` / `trlog` the same way (see "FPGA logs").
+
+This folder is the one place that ties the three projects together. It builds them from their own
+folders and copies nothing out of them.
+
+## Run
+
+    trading_sim/run.sh [-c CONFIG] [-o OUTDIR] [--native] [--node 0|1]   # build VM: in hw-cxx:1, pinned
+    trading_sim/remote.sh zlab [-c CONFIG] [-o OUTDIR]                   # long runs on the build pool
+
+- `run.sh` without `--native` runs everything in one `hw-cxx:1` container pinned to `--node` (default
+  1), because the VM has no g++.
+- `remote.sh` copies only what the run needs to a fresh `~/build/tsim-XXXX` on the host, runs natively
+  under `nice`, fetches the output and removes the remote directory. The run starts under `setsid` and
+  records its process group in `$R/pgid`; a normal finish removes that file in the same ssh. On Ctrl-C
+  or a dropped connection, the trap (`remote_cleanup.sh`) signals that group only if the file still
+  exists and every member's cwd or argv is under `$R`, so a reused PGID is never touched. It then
+  removes the directory. Nothing is killed by name or pattern.
+- `remote.sh` refuses to start (exit 2) when:
+  - the load is above 2;
+  - any bench process (`oec`, `exsim`, `trsim`, `exlog`, `trlog`) is running;
+  - a bench port (9000, 9100, 9001, 9002, 9200) or one of the sim's own ports is bound.
+
+  So a sim never disturbs a live bench session on zlab.
+- **Ports:** every process binds 127.0.0.1, on ports away from the bench defaults (`PORT_BASE`, default
+  29000): OE `PORT_BASE`, `oec md` +100, trader MD +101, flow source +2, trader source +200.
+- `OEC_DIR` overrides where `order_client` comes from (default `../order_client`).
+
+Exit codes: 0 means every invariant holds, 1 means a violation (or `oec flow` failed), 2 means a
+setup error.
+
+OUTDIR:
+- `logs/{exsim,trsim,flow,md}.log`: raw records;
+- `merged.txt` (or `.gz`): the log-dump merge;
+- `summary.txt` / `summary.json`: simcheck's output;
+- `*.out`: each process's stdout;
+- `config.conf` and `build/`.
+
+## Config (bash syntax, see `configs/`)
+
+| key | meaning |
+|---|---|
+| `DURATION` | seconds of `oec flow` |
+| `SYMS` | symbols with liquidity, e.g. `0,1` |
+| `FLOW_ARGS` | `oec flow` options (`--rate --spread --depth --size --walk-hz --seed ...`) |
+| `TRADER_ARGS` | `trsim` options (`--rate --ack-timeout --sym S:fv=..,edge=..,clip=..,max_pos=..,enable=1 ...`) |
+| `SCHEDULE` | `t:command; ...`: trsim stdin commands (`fv S V`, `maxpos S V`, `kill 0/1`, `enable S 0/1`, `w OFF VAL`, ...) at `t` seconds after the flow starts |
+| `EX_SCHEDULE` | the same for exsim (`clear`, `halt S`, `band S B`, `w OFF VAL`, ...) |
+| `EXSIM_ARGS` | extra exsim options |
+| `MERGE` | `full` (default: `merged.txt`), `gz` (`merged.txt.gz`; long runs produce about 7 MB/s of text), `off` |
+
+Configs:
+- `default.conf`: 10 s, 2 symbols, one mispriced on each side; then max_pos up, kill on/off, fv moved.
+- `clear.conf`: a CLEAR in the middle (epoch change on MD and OE).
+- `long.conf`: 120 s, 4 symbols, 2000 msg/s, an fv schedule through and away from the market, kill,
+  enable off/on, and a CLEAR. `MERGE=gz`.
+
+## simcheck
+
+    simcheck [--trader-port 9200] [--t2t-scale 1.0|k7|F] [--max-violations 20] [--json FILE] LOG...
+
+`--trader-port` is the trader's OE source port: 9200 on the lab network (the default), and `PORT_BASE + 200`
+in `run.sh` logs. `run.sh` passes it.
+
+Each file's component is identified from its records.
+
+**Summary:**
+- exchange: OE datagrams in, fills, MD messages and `'Q'`s, CLEARs, the last stats record, rejects by
+  reason, and the latency from OE datagram in to the first response datagram out;
+- trader: orders, fills, qty, timeouts, late/unmatched fills, dropped duplicates;
+- per symbol: position, max |pos|, max_pos and realised edge, recomputed from the fills and the fv
+  logged with each fired order;
+- trader evaluations per reason (the 0x40 code-2 record) and the number of 0x10 records;
+- distributions (n, min, p50, p90, p99, max, in ns): trader tick-to-trade, trader order → first
+  response, and client request → first response.
+
+**Invariants:** each is a named check. The first `--max-violations` hits are printed.
+
+| check | how |
+|---|---|
+| crossed book | every `'Q'` the exchange sent or anyone received has bid < ask when both are valid |
+| \|pos\| ≤ max_pos | every trader position record, against the max_pos param timeline; the only slack is the qty of late / unmatched fills (the spec accepts those after a timeout) |
+| MD gaps = 0 | no trader 0x30/0x0118 and no `oec md` gap or backwards record (a mid-stream join is only a note) |
+| duplicate-counted fill | the trader never receives the same (order ref, match id) twice |
+| trader fills = exchange fills | the fills the exchange sent to the trader's session (`--trader-port`) and the fills the trader received are the same set |
+| position = exchange fills | each final trader position equals the signed sum of the exchange's fills to the trader |
+| fill consistency | each (epoch, match id) has exactly one resting `'E'`, one aggressor `'E'` and one MD `'E'`, with the same qty and price |
+| exchange MD seq | the exchange's MD datagrams are numbered consecutively (snapshots carry the next number; a new epoch starts at 1) |
+| exchange MD vs L3 replay | an L3 book rebuilt from the exchange's MD `'A'`/`'E'`/`'X'` matches every `'Q'` |
+| exchange CLEAR | the replayed book is empty when CLEAR completes |
+| OE responses complete | no OE response gap or restart (trader 0x011A / 0x011F, `oec` 0x30/8) |
+| client L3 check, timeouts, cleanup | `oec`'s own records 0x30/6, /1, /10 |
+| socket drops | `oec` 0x30/12: the kernel dropped datagrams. On the VM and zlab `net.core.rmem_max` is 212992, so a very fast run can hit this. It counts as a violation because the run didn't see all the data. |
+| log records lost | no `log_seq` gap in any file |
+| transport drops | exchange 0x0110..0x0117, trader 0x0110..0x0117 and 0x011B..0x011E |
+| trader order | every trader order is IOC |
+
+`test/test_simcheck.sh SIMCHECK LOGDIR [TRADER_PORT]` takes a clean run's logs. It applies one corruption
+at a time with `test/mutate.py`, one per check (all 20 checks), and requires exit 1 with that check
+flagged. The clean logs must exit 0. The corruptions:
+- a duplicated fill, and a missing fill;
+- a lost MD `'A'`, a crossed `'Q'`, and an MD seq jump;
+- a position past max_pos, and a wrong final position;
+- a resting `'E'` deleted, and a CLEAR record while orders rest;
+- trader OE-gap, MD-gap and transport-drop records;
+- client L3, timeout and cleanup records, and a client socket drop;
+- an exchange transport drop;
+- a DAY trader order;
+- a dropped log record, and an exchange record spliced into the trader log.
+
+`test/test_layout.py` builds logs by hand in the FPGA/spec record layouts:
+- trader 0x10 fired: `peer_ip` = fv, `peer_port` = side << 8 | symbol;
+- 0x20/1 and 0x20/3: `peer_ip` = position;
+- t2t `aux` in K7 cycles.
+
+It checks the decoded position, edge and t2t exactly, and that a wrong position is caught.
+
+## FPGA logs
+
+`exlog` / `trlog` write the same 64-byte records, so the same command applies:
+
+    simcheck --t2t-scale k7 exlog.bin trlog.bin [oec logs...]
+
+On the K7, `aux` is in counted cycles of the gated clock: 156.25 M per second, so ns = cycles × 32/5 = 6.4 ns
+per cycle (`k7`). That is not the 6.206 ns period of the 161.13 MHz clock, because one edge in 33 isn't
+counted. The FPGA loggers write the same header
+records (kind 0x05) and message copies as exsim and trsim, so every check applies unchanged. The
+exchange's fills to the trader are found by the trader's source port 9200, which is the same on the lab
+network. FPGA `ts` values are per-card clocks, so cross-component latencies are only meaningful with
+log-dump's per-file offsets; simcheck's distributions are all within one component.
+
+## Results (2026-11-29)
+
+| config | where | result |
+|---|---|---|
+| default (10 s) | VM node 1 | PASS: 18 fills, sym 0 +40 / sym 1 −30 at their limits, edge +320 / +373 |
+| clear (10 s, CLEAR at 4 s) | VM node 1 | PASS: 1 epoch change, trading resumes |
+| long (120 s, 4 symbols, 2000 msg/s, CLEAR at 80 s) | zlab | PASS: 240k OE datagrams, 341 fills, every position held at its limit |
+| test_simcheck | VM | 8/8 corruptions caught, clean logs pass |

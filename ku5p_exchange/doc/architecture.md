@@ -121,7 +121,8 @@ Three new projects, each a self-contained folder in HW (protocol: `doc/protocol.
   state; token matching only drives the outstanding-order state machine. The side and `fv` are those
   of the order the `'E'` belongs to (outstanding, or the latest timed-out one); an `'E'` that matches
   neither uses its own side field and the current `fv`, and also logs 0x30 "unmatched fill" (an
-  `'E'` whose side is not B/S logs that and moves nothing). Realised edge is kept per side, positive =
+  `'E'` whose side is not B/S logs that and moves nothing). `edge_buy` / `edge_sell` are s64 accumulators
+  that wrap (two's complement); they are diagnostics, not limits. Realised edge is kept per side, positive =
   good: buy `(fv − px)·q`, sell `(px − fv)·q`. The user id in a response is not checked (the shell only
   delivers the trader's own session).
 - **Defaults after reset:** every symbol disabled, `fv`/`edge`/`clip`/`max_pos` 0, `kill` 0, `user`

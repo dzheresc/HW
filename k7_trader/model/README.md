@@ -47,7 +47,10 @@ interface and exact rules", decided 2026-11-29. In short:
   for that symbol. Every evaluation is counted in `stats().decisions[code]`. `log_opts.all_decisions`
   writes every record, as a test aid.
 
-`on_word(msg, flags16, now, out, rx_ts)` takes the core's 16-bit input flags directly. `out.aux[i]` is the
+`on_word(msg, flags16, now, out, rx_ts)` takes the core's 16-bit input flags directly.
+`on_word_tag(msg, tag, flags16, now, out)` takes the shell's raw 128-bit tag as a `tr::Tag128`, which holds
+the contract layout: {rx_ts[63:0], peer_ip, peer_port, dgram_id}, MSB first, so `rx_ts` is tag[127:64].
+Adapters should decode the tag with it rather than their own offsets. `out.aux[i]` is the
 t2t start of order i (low 32 bits of `rx_ts`, or 0 for a parameter-triggered order).
 
 ## Log codes (core range 1..0xFF; 0x0100+ belong to the shell)
@@ -153,7 +156,8 @@ so v1 may need the log-control enable bit for kind 0x10, or to skip decisions on
 - OE responses follow protocol.md "Received OE responses": the per-session response seq is tracked
   (and reset on an epoch change). A datagram behind it is a duplicate or replay: it is dropped and
   logged 0x30/0x0119, so a fill can't count twice. One ahead of it is a gap: logged 0x30/0x011A, then
-  processed. More than 1024 behind is an exchange restart: logged 0x30/0x011F, resynced, processed.
+  processed. More than 1024 behind, or back at seq 1 while behind with a new header ts48, is an exchange restart:
+  logged 0x30/0x011F, resynced, processed. Seq 1 with the stored ts48 is a duplicate.
   `test_trsim.sh` checks every case.
 - R3's shell keeps pos/edge registers at F80/F90/FB0 and a 32-bin t2t histogram at F00–F7C. Those are read
   only, and trsim's register writes don't touch them.
