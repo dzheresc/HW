@@ -74,21 +74,45 @@ SFP A TX <- MAC <- TX mux (orders first, whole frames) <- tr_tx <- kill gate <- 
     256 RX PCS clocks while locked, so a stopped clock counts as no lock.
 - **Why this reset path.** `gtN_gtrxreset_in` is ignored by the wizard wrapper (EXAMPLE_USE_CHIPSCOPE = 0),
   and `soft_reset_rx_in` restarts both cages.
-- **Counts.** BAR0 0x044 ETH_RXWD, each count saturating at 255:
-  - [7:0] A and [15:8] B: watchdog firings.
-  - [23:16] A and [31:24] B: every full RX restart by the wizard, including bring-up and its own 100 us
-    retries (these run continuously while there is no signal).
-- **Simulation.** `sim/run_rxwd.sh` runs `tb_rxwd` (the module alone) and `tb_rxwd_fsm`.
+- **Escalation (`rx_wd_esc`, one for both cages).**
+  - The wizard holds the DFE AGC and LF adaptation (RXDFEAGCHOLD, RXDFELFHOLD) 3.6 ms after each lock. It
+    releases them only on `soft_reset_rx_in`, not on per-cage restarts, so a far end that changes can
+    leave a cage with a frozen AGC.
+  - After 8 watchdog firings with no stable lock in between (block lock with heartbeats for 10 ms), the
+    cage asks for an escalation. That is about 0.8 s when there is no lock (backstop firings), or about
+    20 ms when the lock is wedged (PHY requests).
+  - It asks only while its hold may be set. That means `data_valid` was high 3 ms or more after its last
+    RX restart or soft reset; the wizard sets the hold at 3.6 ms, and the margin covers its earlier timer
+    start. A cage that has not locked since its last escalation (empty, or the far end down) does not
+    escalate again.
+  - `rx_wd_esc` pulses `soft_reset_rx_in` for 1 us. Both RX FSMs restart from INIT and clear their holds.
+    TX and the QPLL stay on POR / VIO only (`soft_reset_tx_in`).
+  - The other cage's RX drops for about 40 us (simulated) and comes back on its own.
+  - At most one escalation per 10 s; a request waits for the holdoff.
+- **Counts.** Each count saturates at 255.
+  - BAR0 0x044 ETH_RXWD:
+    - [7:0] A and [15:8] B: watchdog firings.
+    - [23:16] A and [31:24] B: every full RX restart by the wizard, including bring-up, escalations and the
+      wizard's own 100 us retries (these run continuously while there is no signal).
+  - BAR0 0x048 ETH_RXESC: [7:0] A and [15:8] B, escalations requested by that cage (one requested by both
+    counts in both).
+- **Simulation.** `sim/run_rxwd.sh` runs `tb_rxwd` (the modules alone) and `tb_rxwd_fsm`.
   - `tb_rxwd_fsm` runs the generated wizard RX FSM and eth_phy_10g's RX watchdog on a channel model, next
     to an FSM without the watchdog.
   - That plain FSM never recovers from a wedged RX (lock toggling every 20 us with bad blocks) or from a
-    frozen PCS clock. With the watchdog, each recovers with exactly one restart.
-  - Signal loss recovers in both. Neither RX FSM ever asserts a PLL reset.
-- **Not covered.**
-  - A moderate error rate with lock held (fewer than 1023 bad blocks per 125 us) triggers nothing, as on
-    the KU5P.
-  - The wizard holds the DFE AGC and LF adaptation (RXDFEAGCHOLD, RXDFELFHOLD) 3.6 ms after each lock and
-    releases them only on `soft_reset_rx_in` (POR / VIO reset), not on these per-cage restarts.
+    frozen PCS clock. With the watchdog, each recovers with exactly one restart and no escalation.
+  - Signal loss recovers in both. No RX FSM ever asserts a PLL reset.
+  - A second watched cage shares the escalation, with the time constants scaled down: 1 ms backstop, 1 ms
+    stable lock and a 20 ms holdoff. The 3 ms and 3.6 ms hold timings stay real. When A's far end goes
+    away:
+    - the per-cage restarts leave A's AGC hold set;
+    - the 8th firing escalates and clears it;
+    - A then locks for 5 ms (the hold is set again) and loses lock again; its next escalation waits for
+      the holdoff;
+    - 22 ms more without lock bring no third escalation, and none come after the signal returns;
+    - B gets one RX restart per escalation and is down for at most 40 us each time.
+- **Not covered.** A moderate error rate with lock held (fewer than 1023 bad blocks per 125 us) triggers
+  nothing, as on the KU5P.
 
 **RX.** Accepted: UDP/IPv4 to our MAC and 10.20.0.1, IHL 5, IP total length = 20 + UDP length, not fragmented, to port 9100 with
 magic MD or to port 9200 with magic OE, version 2, count <= 40, UDP length field = 8 + 16 + 32 × count,

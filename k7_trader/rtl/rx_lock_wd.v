@@ -24,11 +24,23 @@
 // retries: watchdog firings (saturating at 255). restarts: full RX restarts by the wizard FSM for
 // any reason, counted on the rising edge of its RX MMCM reset (gt_restart, freerun domain), including
 // bring-up (saturating at 255). Both Gray coded for a 2-flop crossing into the register clock.
+// Escalation: a per-cage restart leaves the wizard's DFE AGC / LF hold (RXDFEAGCHOLD, RXDFELFHOLD, set
+// 3.6 ms after each lock) in place; only its soft_reset_rx_in clears it, and that restarts both cages'
+// RX. esc_req goes high after CONSEC firings with no stable lock in between (block lock with heartbeats
+// for STABLE_MS) and stays high until esc_ack, but only while the hold may be set: the wizard sets it in
+// FSM_DONE once 3.6 ms have passed since its last restart, so `held` is set when data_valid is high
+// ADAPT_US (3 ms, the margin covers the wizard's earlier timer start) after the last gt_restart, and
+// cleared by soft_rx (the wizard's soft_reset_rx_in: POR / VIO reset or an escalation). A cage that has
+// not locked since (empty, far end down) never escalates again. rx_wd_esc (below, one for both cages)
+// turns esc_req into a soft_reset_rx_in pulse, at most once per HOLDOFF_MS.
 `default_nettype none
 module rx_lock_wd #(
     parameter integer FR_HZ       = 100_000_000,   // freerun (eth10g clk, the wizard's sysclk_in)
     parameter integer BACKSTOP_MS = 100,
-    parameter integer PULSE       = 15_000         // 150 us at 100 MHz (the wizard waits 100 us)
+    parameter integer PULSE       = 15_000,        // 150 us at 100 MHz (the wizard waits 100 us)
+    parameter integer CONSEC      = 8,             // firings without a stable lock before esc_req
+    parameter integer STABLE_MS   = 10,            // lock with heartbeats this long clears the firing count
+    parameter integer ADAPT_US    = 3000           // < the wizard's 3.6 ms DFE adaptation time
 ) (
     input  wire       freerun,
     input  wire       rxclk,            // RX PCS clock (gated: stops while the RX gearbox is in reset)
@@ -38,11 +50,20 @@ module rx_lock_wd #(
     input  wire       gt_restart,       // freerun domain: the wizard RX FSM's RX MMCM reset
     output reg        data_valid = 1'b0,       // freerun domain, to the wizard's gtN_data_valid_in
     output reg  [7:0] retries_gray = 8'd0,
-    output reg  [7:0] restarts_gray = 8'd0
+    output reg  [7:0] restarts_gray = 8'd0,
+    output wire       esc_req,          // freerun domain, level: ask rx_wd_esc for a soft_reset_rx
+    input  wire       esc_ack,          // freerun domain, 1 cycle: the escalation started
+    input  wire       soft_rx           // freerun domain: the wizard's soft_reset_rx_in
 );
     localparam integer LIM = FR_HZ / 1000 * BACKSTOP_MS;
     localparam integer CW  = $clog2(LIM + 1);
     localparam integer PW  = $clog2(PULSE + 1);
+    localparam integer SLIM = FR_HZ / 1000 * STABLE_MS;
+    localparam integer SW  = $clog2(SLIM + 1);
+    localparam integer NW  = $clog2(CONSEC + 1);
+    localparam integer HBGAP = FR_HZ / 100_000;     // 10 us: heartbeats come every ~1.6 us while locked
+    localparam integer ALIM = FR_HZ / 1000 * ADAPT_US / 1000;
+    localparam integer AW  = $clog2(ALIM + 1);
 
     reg req_t = 1'b0;
     reg hb_t = 1'b0;
@@ -63,6 +84,12 @@ module rx_lock_wd #(
     reg  [7:0]    retries = 8'd0;
     reg  [7:0]    restarts = 8'd0;
     reg           gt_restart_d = 1'b1;   // the FSM's MMCM reset starts high at configuration: not a restart
+    reg  [SW-1:0] stable = 0;
+    reg  [NW-1:0] consec = 0;
+    reg  [AW-1:0] since = 0;               // freerun cycles since the last RX restart, saturating
+    reg           held = 1'b0;             // the wizard's DFE hold may be set
+    wire          alive = lock_s[1] && nolock < HBGAP;
+    assign        esc_req = (consec == CONSEC[NW-1:0]) && held;
     wire          fire = (req_s[2] ^ req_s[1]) | (nolock == LIM[CW-1:0]);
     always @(posedge freerun) begin
         req_s  <= {req_s[1:0], req_t};
@@ -77,11 +104,62 @@ module rx_lock_wd #(
             else if (nolock != LIM[CW-1:0]) nolock <= nolock + 1'b1;
             if (pulse != 0) pulse <= pulse - 1'b1;
         end
+        if (!alive) stable <= 0;
+        else if (stable != SLIM[SW-1:0]) stable <= stable + 1'b1;
+        if (esc_ack || stable == SLIM[SW-1:0]) consec <= 0;
+        else if (fire && consec != CONSEC[NW-1:0]) consec <= consec + 1'b1;
+        if (gt_restart || soft_rx) since <= 0;
+        else if (since != ALIM[AW-1:0]) since <= since + 1'b1;
+        if (soft_rx) held <= 1'b0;
+        else if (data_valid && since == ALIM[AW-1:0]) held <= 1'b1;
         gt_restart_d <= gt_restart;
         if (gt_restart && !gt_restart_d && restarts != 8'hFF) restarts <= restarts + 1'b1;
         data_valid    <= lock_s[1] && pulse == 0;
         retries_gray  <= retries ^ (retries >> 1);
         restarts_gray <= restarts ^ (restarts >> 1);
+    end
+endmodule
+
+// One for both cages: turns the cages' esc_req into a pulse on the wizard's soft_reset_rx_in, which
+// restarts both RX FSMs from INIT (clearing their DFE holds) and nothing else: the TX FSMs and the QPLL
+// have their own reset (soft_reset_tx_in). The other cage's RX drops for about 40 us. After a pulse no
+// other one for HOLDOFF_MS (a request waits for it).
+// esc_gray_a / _b: escalations requested by cage A / B (one asked by both counts in both), saturating
+// at 255, Gray coded for the register clock.
+module rx_wd_esc #(
+    parameter integer FR_HZ      = 100_000_000,
+    parameter integer HOLDOFF_MS = 10_000,
+    parameter integer PULSE      = 100            // soft_reset_rx high for 1 us
+) (
+    input  wire       freerun,
+    input  wire [1:0] req,                       // {B, A} esc_req
+    output reg  [1:0] ack = 2'b00,               // {B, A} esc_ack
+    output reg        soft_reset_rx = 1'b0,
+    output reg  [7:0] esc_gray_a = 8'd0,
+    output reg  [7:0] esc_gray_b = 8'd0
+);
+    localparam integer HLIM = FR_HZ / 1000 * HOLDOFF_MS;
+    localparam integer HW   = $clog2(HLIM + 1);
+    localparam integer PW   = $clog2(PULSE + 1);
+    reg [HW-1:0] hold = 0;
+    reg [PW-1:0] p = 0;
+    reg [7:0]    na = 8'd0, nb = 8'd0;
+    wire         go = (req != 2'b00) && hold == 0;
+    always @(posedge freerun) begin
+        ack <= 2'b00;
+        if (go) begin
+            hold <= HLIM[HW-1:0];
+            p    <= PULSE[PW-1:0];
+            ack  <= req;
+            if (req[0] && na != 8'hFF) na <= na + 1'b1;
+            if (req[1] && nb != 8'hFF) nb <= nb + 1'b1;
+        end else begin
+            if (hold != 0) hold <= hold - 1'b1;
+            if (p != 0) p <= p - 1'b1;
+        end
+        soft_reset_rx <= (p != 0);
+        esc_gray_a    <= na ^ (na >> 1);
+        esc_gray_b    <= nb ^ (nb >> 1);
     end
 endmodule
 `default_nettype wire
