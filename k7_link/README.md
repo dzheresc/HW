@@ -30,10 +30,24 @@ BAR0 (read-only): port A at 0x200, port B at 0x240: +00 rx good, +04 bad FCS, +0
 +0C RX FIFO drops, +10 ARP replies, +14 ping replies, +18 UDP replies, +1C TX frames, +20 IP,
 +24/+28 MAC, +2C link.
 
+**GT RX lock recovery** (`rtl/rx_lock_wd.v`, one per cage in `rtl/eth10g.v`, the same as k7_trader; see
+its README).
+- eth_phy_10g's RX reset request (about every 2 ms without a good lock) and a 100 ms no-lock backstop each
+  force the GT wizard's `data_valid` low for 150 us. The wizard's RX FSM then restarts that cage's RX:
+  GTRXRESET and RX MMCM reset, never the shared QPLL.
+- This covers what the wizard's own 100 us no-lock retry misses: a block lock toggling faster than 100 us,
+  lock held with saturated bad blocks, and an RX PCS clock that stopped with lock frozen at 1.
+- BAR0 0x044 ETH_RXWD (RO), each count saturating at 255:
+  - [7:0] A, [15:8] B: watchdog firings.
+  - [23:16] A, [31:24] B: all full RX restarts by the wizard, including bring-up.
+- `sim/run_rxwd.sh` runs `tb_rxwd` and `tb_rxwd_fsm`, both PASS. `tb_rxwd_fsm` uses the generated wizard RX
+  FSM; without the generated IP it runs `sim/gen_gtx10g.tcl` first.
+
 ## Build and simulate (Vivado 2024.2)
 
     sh sim/run_sim.sh      # xsim, plain and with the heartbeat (+define+HB); prints PASS twice
                            # (on the Linux build VM, in Docker: see the comment in run_sim.sh)
+    sh sim/run_rxwd.sh     # GT RX lock recovery (rx_lock_wd): tb_rxwd, tb_rxwd_fsm; prints PASS
     C:\Xilinx\Vivado\2024.2\bin\vivado.bat -mode batch -source build.tcl    # build/top.bit, build/top.bin
 
 `ip/*.xci` came from k7_cap (2017.4) and were upgraded once with `upgrade_ip.tcl`. Rerun it if Vivado reports a read-only `generate_synth_checkpoint`
