@@ -211,7 +211,9 @@ the tick-to-trade stats and histogram; and the log (seq without gaps, each heade
 first message, all kinds present, PCIe writes logged, a stats record).
 
 Load (phase 5, volatile over JTAG; tell R3 first): as k7_link, `program.tcl` with
-`build/top.bit`.
+`build/top.bit`. With more than one JTAG cable on the hw_server (oldgamer has one per card), set
+`K7_JTAG_SERIAL=<the K7 cable's serial>`: `open_k7.tcl` then opens only the target whose name contains it
+(the xc7k325t check stays as a guard); unset, it scans every target for the K7 as before.
 
 ## Hardware results (2026-11-30, TRADER_PORT=B, exsim + oec flow + oec md on zlab ens6d1)
 
