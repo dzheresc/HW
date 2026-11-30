@@ -275,8 +275,12 @@ module tb_logdma;
 
   // EN = 0, keep returning tail until BUSY = 0, consume to the final head
   task automatic stop_dma();
-    reg [31:0] v; int n;
     wr(L_CTRL, 0);
+    finish_stop();
+  endtask
+  // after EN = 0: keep consuming until BUSY = 0, then consume the final head
+  task automatic finish_stop();
+    reg [31:0] v; int n;
     for (int i = 0; i < 20000; i++) begin
       consume(n);
       rd(L_STATUS, v);
@@ -311,6 +315,20 @@ module tb_logdma;
     repeat (200) @(posedge tx_clk);
   endtask
 
+  // two LOG_CLEAR writes back to back: the drain ends at the first marker; the second marker must
+  // not reach the reader (tr_log drops a marker at the head outside a drain)
+  task automatic log_clear2();
+    wr(12'hE0C, 32'h800001FF);
+    wr(12'hE0C, 32'h800001FF);
+    repeat (20) @(posedge tx_clk);
+    for (int c = 0; c < 2; c++) begin
+      @(posedge tx_clk);
+      clr_v <= 1;
+      clr_rec <= {256'd0, 32'h800001FF, 16'd0, 16'd0, 32'hE0C, 32'd0, 16'd0, 16'h0100, 8'd0, 8'd0, 8'h20, 8'd2, 64'd0};
+      @(posedge tx_clk); clr_v <= 0;
+      while (clr_busy) @(posedge tx_clk);
+    end
+  endtask
   task automatic log_clear();
     // the user side starts draining at once; the core side gets the write a little later
     wr(12'hE0C, 32'h800001FF);
@@ -549,6 +567,59 @@ module tb_logdma;
       if (gaps_lost != lost0) fail("test 10: records lost after the restart");
     end
     stop_dma();
+
+    // ---- 11: two LOG_CLEARs back to back, in DMA mode and in PIO mode: no marker reaches the reader ----
+    $display("== 11: double LOG_CLEAR");
+    setup(2, 12, 64'h00A0_0000, 64'h0001_0000, 1024, 250);
+    wr(L_CTRL, 1);
+    begin
+      automatic longint unsigned g0 = got, c0 = clear_seen, lost0 = gaps_lost;
+      gen_gap = 3; gen_target = gen_n + 3000;
+      run_until_records(g0 + 200, 200);
+      log_clear2();                                     // DMA on
+      run_until_records(got + 200, 200);
+      stop_dma();
+      log_clear2();                                     // DMA off: PIO
+      wait_gen();
+      pio_drain();
+      if (clear_seen - c0 != 4) fail($sformatf("test 11: %0d LOG_CLEAR records, want 4", clear_seen - c0));
+      if (gaps_lost != lost0) fail("test 11: records lost outside the LOG_CLEAR gaps");
+      rd(12'hE00, v); if (v != 0) fail($sformatf("test 11: LOG_COUNT %0d after the drain (a marker left?)", v));
+    end
+
+    // ---- 12: 80 EN on/off cycles under traffic, PIO reads in between ----
+    $display("== 12: 80 stop / restart cycles");
+    setup(3, 12, 64'h00B0_0000, 64'h0001_0000, 512, 100);
+    begin
+      automatic longint unsigned g0 = got, lost0 = gaps_lost, n0 = gen_n;
+      automatic int busy_reads = 0;
+      automatic reg [31:0] d0 = u_drops, cnt, w;
+      gen_gap = 5; gen_target = gen_n + 8000;
+      for (int c = 0; c < 80; c++) begin
+        wr(L_CTRL, 1);
+        run_until_records(got + 30 + c % 7, 200);
+        wr(L_CTRL, 0);
+        // while BUSY with EN = 0, LOG_DATA must read 0 and pop nothing
+        rd(12'hE04, w); rd(L_STATUS, v);
+        if (v[1]) begin
+          busy_reads++;
+          if (w != 0) fail($sformatf("test 12: LOG_DATA read %h while BUSY", w));
+        end
+        finish_stop();
+        rd(12'hE00, cnt);                               // one record by PIO between DMA sessions
+        if (cnt != 0) begin
+          reg [511:0] x;
+          for (int i = 0; i < 16; i++) begin rd(12'hE04, w); x[32 * i +: 32] = w; end
+          check_rec(x, "pio");
+        end
+      end
+      wait_gen();
+      pio_drain();
+      $display("   %0d records, %0d of 80 LOG_DATA probes while BUSY", got - g0, busy_reads);
+      if (busy_reads < 20) fail("test 12: too few LOG_DATA probes landed while BUSY");
+      if ((got - g0) + (gaps_lost - lost0) != gen_n - n0) fail($sformatf("test 12: records %0d + lost %0d != %0d", got - g0, gaps_lost - lost0, gen_n - n0));
+      if (gaps_lost - lost0 != u_drops - d0) fail("test 12: lost != LOG_DROPS");
+    end
 
     rd(L_TLPS, v);
     $display("TLPs %0d, records %0d, errors %0d", tlps, got, errors);

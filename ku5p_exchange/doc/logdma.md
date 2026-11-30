@@ -76,12 +76,15 @@ minor (0x0010xxxx / 0x0011xxxx families unchanged); the host probes `LDMA_ID`, n
 
 `ABORT` stops the engine without a live ring, for a host that went away or a card left running:
 - `EN` goes to 0 at once and the engine takes no more records from the on-chip FIFO.
-- A TLP already being sent is completed (the link only carries whole TLPs). Its records are in host
-  memory and counted in `LDMA_HEAD`, but no head writeback follows any more: a host that aborts on
-  purpose reads `LDMA_HEAD` instead.
+- A TLP already started on the link interface is finished (a data TLP of at most MPS, or a head
+  writeback); no discontinued or poisoned TLPs. Nothing else is sent after it. Its records are in
+  host memory and counted in `LDMA_HEAD`, but no head writeback follows: `LDMA_HEAD` may be ahead of
+  the last written-back head. A host that aborts on purpose reads `LDMA_HEAD`; otherwise the ring is
+  invalid after an abort, and the host `RESET`s before the next session.
 - Every record the engine holds that is not in such a TLP is discarded and counted in
   `LDMA_ABORT_RECS`. Their log_seq numbers were used, so the next reader sees a gap.
 - `BUSY` clears as soon as that TLP has gone, within about 1 µs (unless the link is down).
+  `ABORT` also works with `EN` = 0 and `BUSY` = 1 (a stop stuck on a full ring: the dead-host case).
   `ABORTED` is set. The card is then in the PIO state: `RESET` works, `LOG_DATA` works, and the
   records still in the on-chip FIFO are there for the next reader. `EN` stays off (writes of bit 0
   are ignored) until a `RESET`, so an engine is never restarted on an old head.
@@ -130,8 +133,12 @@ left stuck with a full ring. `LDMA_KA_MS` = 0 turns this off (bring-up only).
 - Switching between PIO and DMA only with no reader active (`EN` = 0, `BUSY` = 0).
 - A link reset (`user_reset`) resets the engine like `RESET`; records it held are lost without a
   count (only the log_seq gap shows them).
-- Known, as in v1: two `LOG_CLEAR` writes back to back can let the second marker record (kind 0xFF,
-  component 0, no log_seq) through to the reader; readers ignore kind 0xFF.
+- Two `LOG_CLEAR` writes back to back: the drain ends at the first marker, so the second marker
+  later reaches the FIFO head outside a drain. Both cards pop and drop such a marker at once; it is
+  never offered to `LOG_DATA` or the DMA and never counted in `LOG_COUNT` (a v1 bug, fixed in PIO
+  mode too). Readers still skip kind 0xFF as a defence.
+- `LOG_COUNT` (PIO and DMA) = records written minus records popped, markers excluded; it may lag
+  the FIFO, never lead it.
 
 ## Rates
 
