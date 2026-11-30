@@ -8,7 +8,9 @@
 // gaps, never an overwritten record; TIMEOUT 1 with a trickle (partial batches, whole records);
 // EN = 0 drains and the PIO reader continues without a gap;
 // LOG_DATA reads 0 and pops nothing in DMA mode; LOG_CLEAR during DMA; RESET ignored while BUSY;
-// bus master off holds the engine; LDMA_ID.
+// bus master off holds the engine; LDMA_ID; ABORT in the middle of a TLP (finished, nothing after,
+// held records counted = gaps, EN blocked until RESET); keep-alive (no false expiry, expiry ~1 ms
+// after the last TAIL write); restart after an abort.
 // Run: sim/run_logdma.sh
 `timescale 1ns/1ps
 module tb_logdma;
@@ -79,7 +81,7 @@ module tb_logdma;
                     L_TLO = 12'h114, L_THI = 12'h118, L_TIMEOUT = 12'h11C, L_SLO = 12'h120,
                     L_SHI = 12'h124, L_THR = 12'h128, L_TAIL = 12'h12C, L_HLO = 12'h130,
                     L_HHI = 12'h134, L_RECS = 12'h138, L_TLPS = 12'h13C, L_STALLS = 12'h140,
-                    L_ID = 12'h17C;
+                    L_ID = 12'h17C, L_KA = 12'h108, L_ABREC = 12'h144;
 
   // ---------------- memory model fed by the TLP stream ----------------
   byte unsigned mem [longint unsigned];
@@ -218,7 +220,7 @@ module tb_logdma;
       wr(L_IDX, i); wr(L_TLO, blk[i][31:0]); wr(L_THI, blk[i][63:32]);
     end
     wr(L_SLO, stat_addr[31:0]); wr(L_SHI, stat_addr[63:32]);
-    wr(L_THR, thr); wr(L_TIMEOUT, tmo); wr(L_TAIL, 0);
+    wr(L_THR, thr); wr(L_TIMEOUT, tmo); wr(L_KA, 200); tail_wr_reg(0);
   endtask
 
   function automatic longint unsigned wb_head();
@@ -228,6 +230,13 @@ module tb_logdma;
   endfunction
 
   // consumes what the last head writeback covers; returns the number of records
+  // every TAIL write is also the keep-alive
+  realtime t_ka = 0;
+  bit host_ka = 1;                       // the host keeps the card alive while it polls
+  task automatic tail_wr_reg(input longint unsigned t);
+    wr(L_TAIL, t[31:0]);  tail_wr = t;  t_ka = $realtime;
+  endtask
+
   task automatic consume(output int n);
     longint unsigned h = wb_head();
     n = 0;
@@ -237,9 +246,22 @@ module tb_logdma;
       check_rec(r, "dma");
       tail += 64; n++;
       if (host_delay) repeat (host_delay) @(posedge uclk);
-      if (tail - tail_wr >= ring / 8) begin wr(L_TAIL, tail[31:0]); tail_wr = tail; end
+      if (tail - tail_wr >= ring / 8) tail_wr_reg(tail);
     end
-    if (tail != tail_wr) begin wr(L_TAIL, tail[31:0]); tail_wr = tail; end
+    if (tail != tail_wr || (host_ka && $realtime - t_ka > 200us)) tail_wr_reg(tail);
+  endtask
+
+  task automatic consume_to(input longint unsigned h);
+    while (tail < h) begin
+      reg [511:0] r = ring_rec(tail);
+      if ($isunknown(r)) begin fail($sformatf("ring byte %0d below LDMA_HEAD %0d never written", tail, h)); return; end
+      check_rec(r, "dma");
+      tail += 64;
+    end
+  endtask
+  task automatic rd_head(output longint unsigned h);
+    reg [31:0] lo, hi;
+    rd(L_HLO, lo); rd(L_HHI, hi); h = {hi, lo};
   endtask
 
   // consume until `cond` (polled) holds and nothing new arrives
@@ -311,7 +333,7 @@ module tb_logdma;
 
     rd(L_ID, v); if (v != 32'h4C444D41) fail($sformatf("LDMA_ID %h", v));
     rd(L_STATUS, v); if (v[1:0] != 0 || !v[2]) fail($sformatf("STATUS after reset %h", v));
-    rd(12'h108, v); if (v != 0) fail("reserved 0x108 not 0");
+    rd(L_KA, v); if (v != 200) fail($sformatf("LDMA_KA_MS reset value %0d", v));
 
     // ---- 1: three 4 KB blocks (non-contiguous, 3DW), MPS 128, steady source ----
     $display("== 1: 3 x 4 KB ring, MPS 128, 3DW");
@@ -433,6 +455,98 @@ module tb_logdma;
       run_until_records(g0 + 300, 200);
       if (got != g0 + 300) fail($sformatf("test 7: %0d of 300 records", got - g0));
       if (tlps - t0 < 300) fail($sformatf("test 7: %0d TLPs for 300 records: the trickle case was not reached", tlps - t0));
+    end
+    stop_dma();
+
+    // ---- 8: ABORT in the middle of a data TLP ----
+    $display("== 8: ABORT mid-TLP");
+    mps = 3'd1;
+    setup(4, 12, 64'h0070_0000, 64'h0001_0000, 4096, 2500);
+    wr(L_CTRL, 1);
+    begin
+      automatic longint unsigned lost0 = gaps_lost, g0 = got, tl, hr;
+      automatic reg [31:0] ab;
+      automatic realtime t0;
+      gen_gap = 1; gen_target = gen_n + 3000;
+      run_until_records(g0 + 300, 200);
+      ready_pct = 30;                                   // long TLPs on the stream
+      while (!(tx_tvalid && beat >= 3 && taddr != stat_addr)) @(posedge uclk);
+      wr(L_CTRL, 32'h5);                                // ABORT (with EN = 1 in the same write: ABORT wins)
+      if (!(dut.ws == 4 || dut.ws == 5 || dut.ws == 6)) fail("test 8: the abort did not land in a TLP");
+      t0 = $realtime;
+      do rd(L_STATUS, v); while (v[1] && $realtime - t0 < 5us);
+      ready_pct = 90;
+      if (v[1]) fail("test 8: BUSY still 1 5 us after ABORT");
+      if (v[0] || !v[4] || v[5]) fail($sformatf("test 8: STATUS after ABORT %h", v));
+      $display("   BUSY cleared %0.0f ns after the ABORT write", ($realtime - t0) / 1ns);
+      if (beat != 0) fail("test 8: BUSY cleared in the middle of a TLP");
+      tl = tlps;
+      repeat (3000) @(posedge uclk);
+      if (tlps != tl) fail("test 8: TLPs after the abort");
+      wr(L_CTRL, 1); rd(L_CTRL, v); if (v[0]) fail("test 8: EN accepted after an abort without RESET");
+      rd(L_ABREC, ab);
+      rd_head(hr);
+      if (hr % 64 != 0) fail("test 8: LDMA_HEAD not a multiple of 64");
+      consume_to(hr);
+      wait_gen();
+      pio_drain();
+      $display("   aborted records %0d", ab);
+      if (ab == 0) fail("test 8: nothing held at the abort: the case did not test it");
+      if (gaps_lost - lost0 != ab) fail($sformatf("test 8: log_seq gaps %0d != LDMA_ABORT_RECS %0d", gaps_lost - lost0, ab));
+      if (u_drops != 0) fail("test 8: LOG_DROPS");
+      rd(L_RECS, v); if (v * 64 != hr) fail($sformatf("test 8: RECORDS %0d after abort, head %0d", v, hr));
+    end
+
+    // ---- 9: keep-alive: no false expiry while the host polls, expiry once it stops ----
+    $display("== 9: keep-alive");
+    mps = 3'd0;
+    setup(2, 12, 64'h0080_0000, 64'h0001_0000, 1024, 250);
+    rd(L_STATUS, v); if (v[5:4] != 0) fail("test 9: sticky bits not cleared by RESET");
+    rd(L_ABREC, v); if (v != 0) fail("test 9: ABORT_RECS not cleared by RESET");
+    wr(L_KA, 1);                                        // 1 ms
+    wr(L_CTRL, 1);
+    begin
+      automatic longint unsigned lost0 = gaps_lost, g0 = got, tl, hr;
+      automatic reg [31:0] ab;
+      automatic realtime t_stop;
+      // 3 ms without records: the host's keep-alive TAIL writes keep it running
+      for (int i = 0; i < 30; i++) begin consume(n); repeat (25000) @(posedge uclk); end
+      rd(L_STATUS, v); if (!v[0] || v[4]) fail($sformatf("test 9: expired while the host was alive (STATUS %h)", v));
+      gen_gap = 7; gen_target = gen_n + 1500;
+      run_until_records(g0 + 300, 200);
+      host_ka = 0;                                      // the host "dies": no more TAIL writes
+      t_stop = t_ka;
+      do begin repeat (250) @(posedge uclk); rd(L_STATUS, v); end while (!v[5] && $realtime - t_stop < 3ms);
+      if (!v[5] || !v[4] || v[0]) fail($sformatf("test 9: keep-alive did not abort (STATUS %h)", v));
+      $display("   aborted %0.3f ms after the last TAIL write", ($realtime - t_stop) / 1ms);
+      if ($realtime - t_stop < 1ms || $realtime - t_stop > 1.1ms) fail("test 9: keep-alive not ~1 ms");
+      host_ka = 1;
+      do rd(L_STATUS, v); while (v[1]);
+      tl = tlps;
+      repeat (3000) @(posedge uclk);
+      if (tlps != tl) fail("test 9: TLPs after the keep-alive abort");
+      rd(L_ABREC, ab);
+      rd_head(hr);
+      consume_to(hr);
+      wait_gen();
+      pio_drain();
+      $display("   aborted records %0d", ab);
+      if (gaps_lost - lost0 != ab) fail($sformatf("test 9: log_seq gaps %0d != LDMA_ABORT_RECS %0d", gaps_lost - lost0, ab));
+      if (u_drops != 0) fail("test 9: LOG_DROPS");
+    end
+
+    // ---- 10: restart after an abort ----
+    $display("== 10: restart after abort");
+    setup(2, 12, 64'h0090_0000, 64'h0001_0000, 1024, 250);
+    rd(L_STATUS, v); if (v[5:4] != 0) fail("test 10: sticky bits not cleared by RESET");
+    wr(L_CTRL, 1);
+    rd(L_CTRL, v); if (!v[0]) fail("test 10: EN not accepted after RESET");
+    begin
+      automatic longint unsigned lost0 = gaps_lost, g0 = got;
+      gen_gap = 2; gen_target = gen_n + 600;
+      run_until_records(g0 + 600, 200);
+      if (got != g0 + 600) fail($sformatf("test 10: %0d of 600 records", got - g0));
+      if (gaps_lost != lost0) fail("test 10: records lost after the restart");
     end
     stop_dma();
 

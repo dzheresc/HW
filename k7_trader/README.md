@@ -118,6 +118,8 @@ host hugepages, BAR0 0x100..0x17F, the contract in `ku5p_exchange/doc/logdma.md`
 `rtl/tr_logdma.v` takes whole records from tr_log's FIFO while LDMA_CTRL.EN is set; the writer is
 k7_cap's cap_dma writer (posted MWr through a TX arbiter that gives MMIO completions priority).
 While the DMA is on or still busy, LOG_DATA reads return 0 and pop nothing. Reset: DMA off, PIO.
+ABORT (LDMA_CTRL[2]) and the keep-alive (LDMA_KA_MS, default 200 ms) stop the engine without a live
+ring host (logdma.md "Abort and keep-alive").
 
 Records follow `protocol.md` "Logging", with component 2 and port 0. Input message copies
 (0x04 MD in, 0x01 OE in) are taken when the core accepts the message. A datagram's header
@@ -231,9 +233,12 @@ the logdma.md polling contract: every record once, in order, intact; head writeb
 data and in whole records; TLPs <= MPS, never across an MPS boundary (MPS 128 and 256, 3DW and 4DW);
 ring wrap; a slow host (ring full, stalls, FIFO drops = log seq gaps + tail, no overwrite); EN = 0
 drains and PIO continues without a gap; LOG_DATA off in DMA mode; LOG_CLEAR during DMA; RESET
-ignored while busy; bus master off; TIMEOUT 1 with a trickle. Each of these mutants fails it: no
-whole-record rounding, no ring-space check, PIO not gated, EN = 0 stopping the writer at once, a
-double pop.
+ignored while busy; bus master off; TIMEOUT 1 with a trickle; ABORT in the middle of a TLP (the TLP
+finished, nothing after it, held records = LDMA_ABORT_RECS = gaps, EN blocked until RESET); the
+keep-alive (no expiry while the host writes TAIL, abort ~1 ms after it stops); restart after an
+abort. Each of these mutants fails it: no whole-record rounding, no ring-space check, PIO not gated,
+EN = 0 stopping the writer at once, a double pop, an abort that cuts a TLP, no abort count, a
+keep-alive not restarted by TAIL, EN accepted after an abort.
 
 Load (phase 5, volatile over JTAG; tell R3 first): as k7_link, `program.tcl` with
 `build/top.bit`. With more than one JTAG cable on the hw_server (oldgamer has one per card), set

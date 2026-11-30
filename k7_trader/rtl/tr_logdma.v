@@ -14,6 +14,11 @@
 //    final head back; BUSY stays 1 until then. RESET (ignored while BUSY) zeroes head, reported
 //    head, block index and the prefetch FIFO. `dma_mode` (EN or BUSY) turns tr_log's PIO LOG_DATA
 //    reads off.
+// 4. ABORT (LDMA_CTRL[2], or the keep-alive: no LDMA_TAIL write for LDMA_KA_MS ms while EN): EN off
+//    at once; a TLP already on the stream is finished, no further TLP (not even a head writeback);
+//    then the serializer and the prefetch FIFO are emptied and the records they held counted in
+//    LDMA_ABORT_RECS (log_seq gaps for the reader); BUSY clears; STATUS ABORTED / KA_EXPIRED stick
+//    until RESET.
 // Register writes here are not logged (they never reach the trader's 0xE00 range).
 `default_nettype none
 module tr_logdma (
@@ -48,6 +53,15 @@ module tr_logdma (
   // ---------------- registers ----------------
   reg         r_en = 1'b0;
   reg         r_rst = 1'b0;                 // one-cycle engine reset from LDMA_CTRL.RESET
+  reg  [15:0] r_ka_ms = 16'd200;            // keep-alive, ms (0 = off)
+  reg         ab_req = 1'b0;                // abort requested (bit 2 or keep-alive), until flushed
+  reg         ab_flush = 1'b0;              // one cycle: empty the serializer and the prefetch FIFO
+  reg         st_aborted = 1'b0, st_ka = 1'b0;
+  reg  [31:0] c_abort_recs = 32'd0;
+  reg         ka_restart = 1'b0;            // a TAIL write or EN set
+  reg  [17:0] ka_pre = 18'd0;               // 250000 cycles = 1 ms
+  reg  [15:0] ka_cnt = 16'd0;
+  wire        ka_fire = r_en && r_ka_ms != 16'd0 && ka_cnt >= r_ka_ms;
   reg  [4:0]  r_blk_shift = 5'd21;
   reg  [6:0]  r_nblocks = 7'd1;
   reg  [5:0]  r_tbl_idx = 6'd0;
@@ -63,11 +77,12 @@ module tr_logdma (
 
   wire        erst = rst | r_rst;           // engine reset
   reg         armed = 1'b0;                 // EN was set since the last reset: the writer runs
-  always @(posedge clk) if (erst) armed <= 1'b0; else if (r_en) armed <= 1'b1;
+  always @(posedge clk) if (erst || ab_flush) armed <= 1'b0; else if (r_en) armed <= 1'b1;
   wire        run = armed & bus_master_en;
 
   wire [63:0] head;
   reg  [63:0] c_records = 0, c_tlps = 0, c_stall = 0;
+  reg  [63:0] head_r = 0;                   // bytes written to the ring (the writer's head)
   reg         stalled = 1'b0;
   wire        busy;
   assign dma_mode = r_en | busy;
@@ -78,11 +93,13 @@ module tr_logdma (
   always @(posedge clk) begin
     r_rst  <= 1'b0;
     tbl_we <= 1'b0;
+    ka_restart <= 1'b0;
     if (req) begin
       rdata <= 32'd0;
       if (sel) case (addr[6:2])
         5'h00: rdata <= {31'd0, r_en};
-        5'h01: rdata <= {28'd0, stalled, bus_master_en, busy, r_en};
+        5'h01: rdata <= {26'd0, st_ka, st_aborted, stalled, bus_master_en, busy, r_en};
+        5'h02: rdata <= {16'd0, r_ka_ms};
         5'h03: rdata <= {5'd0, 4'd0, r_nblocks, 11'd0, r_blk_shift};
         5'h04: rdata <= {26'd0, r_tbl_idx};
         5'h05: rdata <= r_tbl_lo;
@@ -97,6 +114,7 @@ module tr_logdma (
         5'h0E: rdata <= c_records[31:0];
         5'h0F: rdata <= c_tlps[31:0];
         5'h10: rdata <= c_stall[31:0];
+        5'h11: rdata <= c_abort_recs;
         5'h1F: rdata <= 32'h4C444D41;       // "LDMA"
         default: rdata <= 32'd0;
       endcase
@@ -104,9 +122,13 @@ module tr_logdma (
     if (r_rst) r_tail <= 32'd0;               // TAIL counts from 0 after RESET
     if (wr) case (addr[6:2])
       5'h00: begin
-        r_en <= wdata[0];
+        // ABORT wins over EN in the same write; after an abort EN stays off until RESET
+        r_en <= wdata[0] & ~wdata[2] & ~st_aborted & ~ab_req;
+        if (wdata[0] && !r_en) ka_restart <= 1'b1;
         if (wdata[1] && !busy) r_rst <= 1'b1;   // ignored while BUSY
+        if (wdata[2]) ab_req <= 1'b1;
       end
+      5'h02: r_ka_ms <= wdata[15:0];
       5'h03: begin
         r_blk_shift <= (wdata[4:0] < 5'd12) ? 5'd12 : (wdata[4:0] > 5'd30 ? 5'd30 : wdata[4:0]);
         r_nblocks   <= (wdata[26:16] == 0) ? 7'd1 : (wdata[26:16] > 11'd64 ? 7'd64 : wdata[22:16]);
@@ -121,12 +143,28 @@ module tr_logdma (
       5'h08: r_stat_addr[31:0]  <= {wdata[31:3], 3'b000};
       5'h09: r_stat_addr[63:32] <= wdata;
       5'h0A: r_stat_thr <= wdata;
-      5'h0B: r_tail <= wdata;
+      5'h0B: begin r_tail <= wdata; ka_restart <= 1'b1; end
       default: ;
     endcase
+    // keep-alive expiry: abort as if bit 2 had been written
+    if (ka_fire) begin r_en <= 1'b0;  ab_req <= 1'b1;  st_ka <= 1'b1; end
+    if (ab_req) st_aborted <= 1'b1;
+    if (ab_flush) ab_req <= 1'b0;
+    if (r_rst) begin st_aborted <= 1'b0;  st_ka <= 1'b0; end
     if (rst) begin
-      r_en <= 1'b0;  r_rst <= 1'b0;  r_tail <= 32'd0;
+      r_en <= 1'b0;  r_rst <= 1'b0;  r_tail <= 32'd0;  ab_req <= 1'b0;  st_aborted <= 1'b0;  st_ka <= 1'b0;
+      r_ka_ms <= 16'd200;
     end
+  end
+
+  // keep-alive timer: ms since the last TAIL write / EN set, counted only while EN
+  always @(posedge clk) begin
+    if (!r_en || ka_restart || erst) begin
+      ka_pre <= 18'd0;  ka_cnt <= 16'd0;
+    end else if (ka_pre == 18'd249999) begin
+      ka_pre <= 18'd0;
+      if (ka_cnt != 16'hFFFF) ka_cnt <= ka_cnt + 1'b1;
+    end else ka_pre <= ka_pre + 1'b1;
   end
 
   // ---------------- record serializer -> prefetch FIFO ----------------
@@ -139,8 +177,8 @@ module tr_logdma (
   reg  [63:0] pf_wdata = 0;
 
   afifo #(.W(64), .AW(9), .SAME_CLK(1)) prefetch (
-    .wclk(clk), .wrst(erst), .wr_en(pf_we), .wr_data(pf_wdata), .wr_free(pf_free),
-    .rclk(clk), .rrst(erst), .rd_data(pf_data), .rd_valid(pf_valid), .rd_pop(pf_pop), .rd_avail(pf_avail)
+    .wclk(clk), .wrst(erst | ab_flush), .wr_en(pf_we), .wr_data(pf_wdata), .wr_free(pf_free),
+    .rclk(clk), .rrst(erst | ab_flush), .rd_data(pf_data), .rd_valid(pf_valid), .rd_pop(pf_pop), .rd_avail(pf_avail)
   );
 
   // registered: room for one whole record plus the one being written
@@ -151,7 +189,7 @@ module tr_logdma (
   assign rec_take = r_en && rec_ready && sn == 4'd0 && pf_room && !erst;
   always @(posedge clk) begin
     pf_we <= 1'b0;
-    if (erst) begin
+    if (erst || ab_flush) begin
       sn <= 4'd0;
     end else if (rec_take) begin
       sr <= rec_data;  sn <= 4'd8;
@@ -160,6 +198,8 @@ module tr_logdma (
       pf_we <= 1'b1;  pf_wdata <= sr[63:0];
       sr <= sr >> 64;  sn <= sn - 1'b1;
     end
+    // abort: the records taken but not sent are discarded; RECORDS then counts the records written
+    if (ab_flush) c_records <= {6'd0, head_r[63:6]};
     if (erst) c_records <= 0;
   end
 
@@ -176,7 +216,6 @@ module tr_logdma (
   localparam W_RESET = 4'd0, W_CALC = 4'd1, W_DECIDE = 4'd2, W_HDR1 = 4'd3, W_DATA = 4'd4,
              W_LAST = 4'd5, W_END = 4'd6, W_LOAD = 4'd7, W_CALC2 = 4'd8;
   reg [3:0]  ws = W_RESET;
-  reg [63:0] head_r = 0;
   assign head = head_r;
   reg [63:0] addr_b = 0;           // bus address of head
   reg [31:0] blk_off = 0;
@@ -291,7 +330,7 @@ module tr_logdma (
         W_DECIDE: if (adv) begin
           stalled <= run && q_nz && !q_free_ok;
           if (run && q_nz && !q_free_ok && !stalled) c_stall <= c_stall + 1'b1;  // a new wait for ring space
-          if (run && (go_stat_th || go_data || go_stat_idle)) begin
+          if (run && !ab_req && (go_stat_th || go_data || go_stat_idle)) begin
             t_stat  <= sel_stat;
             t_4dw   <= h_4dw;
             t_addr  <= h_addr;
@@ -366,12 +405,21 @@ module tr_logdma (
         default: ws <= W_RESET;
       endcase
     end
-    if (erst) begin c_tlps <= 0; c_stall <= 0; end
+    // abort, once no TLP is on the stream: nothing more is sent (no head writeback either); what the
+    // engine held is discarded and counted (records taken minus records written)
+    if (ab_flush) begin
+      ws <= W_RESET;  reported <= head_r;  stalled <= 1'b0;  wait_cnt <= 0;  settle <= 0;
+      c_abort_recs <= c_abort_recs + (c_records[31:0] - head_r[37:6]);
+    end
+    if (erst) begin c_tlps <= 0; c_stall <= 0; c_abort_recs <= 32'd0; end
   end
 
-  // BUSY: EN, a record in the serializer or the prefetch FIFO, a TLP in progress, or a head not
-  // yet written back. Stretched over 4 cycles to cover the pipeline between those.
-  wire busy_raw = r_en | (sn != 4'd0) | pf_we | (pf_avail != 0) | unrep |
+  wire at_tlp_boundary = !(ws == W_HDR1 || ws == W_DATA || ws == W_LAST || ws == W_END) && !tx_tvalid;
+  always @(posedge clk) ab_flush <= ab_req && !ab_flush && at_tlp_boundary && !erst;
+
+  // BUSY: EN, a record in the serializer or the prefetch FIFO, a TLP in progress, a head not yet
+  // written back, or an abort not yet done. Stretched over 4 cycles to cover the pipeline between those.
+  wire busy_raw = r_en | ab_req | ab_flush | (sn != 4'd0) | pf_we | (pf_avail != 0) | unrep |
                   (ws == W_HDR1) | (ws == W_DATA) | (ws == W_LAST) | (ws == W_END);
   reg  [3:0] busy_sh = 4'd0;
   always @(posedge clk) busy_sh <= erst ? 4'd0 : {busy_sh[2:0], busy_raw};

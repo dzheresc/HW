@@ -83,7 +83,8 @@ minor (0x0010xxxx / 0x0011xxxx families unchanged); the host probes `LDMA_ID`, n
   `LDMA_ABORT_RECS`. Their log_seq numbers were used, so the next reader sees a gap.
 - `BUSY` clears as soon as that TLP has gone, within about 1 µs (unless the link is down).
   `ABORTED` is set. The card is then in the PIO state: `RESET` works, `LOG_DATA` works, and the
-  records still in the on-chip FIFO are there for the next reader.
+  records still in the on-chip FIFO are there for the next reader. `EN` stays off (writes of bit 0
+  are ignored) until a `RESET`, so an engine is never restarted on an old head.
 
 **Keep-alive.** While `EN` = 1, every write to `LDMA_TAIL` (the same value is fine) restarts a
 timer of `LDMA_KA_MS` ms; so does setting `EN`. If it runs out, the card aborts as above and also
