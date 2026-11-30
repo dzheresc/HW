@@ -210,9 +210,8 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
   rx.start();
   if (c.cpu >= 0) avoid_cpu(nullptr, c.cpu);  // this (processing) thread: off the receiver's CPU
   // Log ts: records about a datagram carry its receive time (the receiver's), not the time this
-  // thread got to it, which is later when it lags. Stats: the receive time of the last datagram
-  // counted while datagrams are still queued, else now.
-  uint64_t last_t = 0;
+  // thread got to it, which is later when it lags. Stats: while a datagram is queued, its receive
+  // time (every datagram counted so far was received before it), else now.
   while (!g_stop) {
     if (end && mono_ns() >= end) break;
     if (count && msgs >= count) break;
@@ -220,17 +219,20 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
     if (!sl) {
       timespec ts{0, 200000};  // idle 0.2 ms: the receiver thread keeps the socket drained meanwhile
       nanosleep(&ts, nullptr);
+      sl = rx.front();  // look again: a datagram that came during the sleep is older than "now" below
     }
     if (top) draw(false);
     if (mono_ns() - last_stats >= 1000000000ull) {
       uint32_t w[8] = {uint32_t(dgrams), uint32_t(msgs), uint32_t(hbs), uint32_t(gaps),
                        uint32_t(missing), uint32_t(resets), uint32_t(bad), uint32_t(mismatches)};
-      g_log.event_at(sl && last_t ? last_t : now_ns(), tp::kLogStats, kStatMd, expected, 0, 0, w, 8);
+      const uint64_t now = now_ns();  // taken before the last look at the queue, so it can't postdate one queued since
+      if (!sl) sl = rx.front();
+      g_log.event_at(sl ? sl->t : now, tp::kLogStats, kStatMd, expected, 0, 0, w, 8);
       last_stats = mono_ns();
     }
     if (!sl) continue;
     const ssize_t r = sl->len;
-    const uint64_t t = last_t = sl->t;
+    const uint64_t t = sl->t;
     const uint32_t sip = sl->ip;
     const uint16_t sport = sl->port;
     if (sl->drops != sock_drops) {  // datagrams the kernel dropped before the receiver read them

@@ -76,7 +76,8 @@ class Log {
   std::string path_;
   uint32_t seq_ = 0;
   uint16_t dgram_ = 0;
-  uint64_t lost_ = 0;                          // records fwrite() failed to write (writer thread)
+  uint64_t lost_ = 0;                          // records write(2) failed to write (writer thread, or the
+                                               // logging thread when sync)
   int lost_errno_ = 0;
   std::vector<tp::LogRecord> ring_;            // power-of-2 size; empty = sync
   alignas(64) std::atomic<uint64_t> head_{0};  // written by the logging thread
