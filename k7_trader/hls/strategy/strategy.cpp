@@ -150,8 +150,9 @@ static void fill(int s, bool sell, ap_uint<32> fv, msg_t m, hls::stream<log_word
   // new values in locals first; arrays and packed output registers are written from them
   ap_int<64> np = sell ? ap_int<64>(pos[s] - q) : ap_int<64>(pos[s] + q);
   pos[s] = np;
-  room_b[s] = ap_int<64>(p_maxpos[s]) - np;
-  room_s[s] = ap_int<64>(p_maxpos[s]) + np;
+  // rooms move by q from their own registers (max_pos - pos / max_pos + pos), not via the new pos: one add each
+  room_b[s] = sell ? ap_int<64>(room_b[s] + q) : ap_int<64>(room_b[s] - q);
+  room_s[s] = sell ? ap_int<64>(room_s[s] - q) : ap_int<64>(room_s[s] + q);
   // the realised edges live only in the packed output registers (a separate eb/es array next to them came out
   // wrong in co-sim, the RTL lost the accumulated value; cause not isolated, this form is verified)
   for (int k = 0; k < NSYM; k++) {
@@ -179,7 +180,7 @@ void strategy(hls::stream<in_word>& in, hls::stream<prm_word>& prm, hls::stream<
 #else
 #pragma HLS INTERFACE mode=ap_ctrl_none port=return
 #endif
-#pragma HLS INTERFACE mode=axis port=in
+#pragma HLS INTERFACE mode=ap_fifo port=in
 #pragma HLS INTERFACE mode=axis port=prm
 #pragma HLS INTERFACE mode=axis port=orders
 #pragma HLS INTERFACE mode=axis port=log
@@ -199,12 +200,12 @@ void strategy(hls::stream<in_word>& in, hls::stream<prm_word>& prm, hls::stream<
 #else
 #pragma HLS INTERFACE mode=ap_none port=now_ns register
 #pragma HLS INTERFACE mode=ap_none port=now_ms register
-#pragma HLS INTERFACE mode=ap_none port=pos_o register
-#pragma HLS INTERFACE mode=ap_none port=eb_o register
-#pragma HLS INTERFACE mode=ap_none port=es_o register
-#pragma HLS INTERFACE mode=ap_none port=n_timeouts register
-#pragma HLS INTERFACE mode=ap_none port=n_late register
-#pragma HLS INTERFACE mode=ap_none port=n_unmatched register
+#pragma HLS INTERFACE mode=ap_none port=pos_o
+#pragma HLS INTERFACE mode=ap_none port=eb_o
+#pragma HLS INTERFACE mode=ap_none port=es_o
+#pragma HLS INTERFACE mode=ap_none port=n_timeouts
+#pragma HLS INTERFACE mode=ap_none port=n_late
+#pragma HLS INTERFACE mode=ap_none port=n_unmatched
 #endif
 #pragma HLS ARRAY_PARTITION variable=p_fv type=complete
 #pragma HLS ARRAY_PARTITION variable=p_edge type=complete

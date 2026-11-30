@@ -122,7 +122,7 @@ Interface, as R3's shell expects it (`k7_trader/README.md` "Strategy core interf
 
 | port | HLS | content |
 |---|---|---|
-| `in` | axis 400 | msg, tag `{rx_ts_cycles, peer_ip, peer_port, dgram_id}`, flags |
+| `in` | **ap_fifo** 400 (v0.2) | msg `[255:0]`, tag `[383:256]` = `{rx_ts_cycles, peer_ip, peer_port, dgram_id}` MSB first (rx_ts at `[383:320]`), flags `[399:384]`. Wiring to the shell: `in_r_dout` = TDATA, `in_r_empty_n` = TVALID, `in_r_read` = TREADY (asserted only while empty_n). No register slice: the shell's FIFO output flop drives the core directly |
 | `prm` | axis 48 | `[7:0]` id, `[15:8]` sym, `[47:16]` raw value (the core clamps). The shell's FIFO is 8 deep. A parameter write goes before a waiting input |
 | `orders` | axis 289 | `'O'` message, `[287:256]` aux, `[288]` auxv (1 when a market input fired it) |
 | `log` | axis 512 | record with ts, component and log_seq left 0 |
@@ -242,3 +242,26 @@ The run-to-run spread of OOC WNS is about ±0.1 ns. Earlier variants of these ch
 +0.12 to +0.28 ns. They were limited by the input AXIS regslice's load enable (about 300 loads)
 and by the fv ± edge and room adds. `register_mode=reverse` on `in` is ignored by HLS 2024.2 here:
 the RTL still has a `regslice_both`.
+
+## v0.2 (tx-hls-ooc)
+
+- **Bug fix (R3's integration sim):** `rx_ts` now comes from `tag[127:64]` = `in[383:320]`. Core,
+  types, adapter and TB had the low half; they agreed with each other, so the bit-exact TB passed.
+  - The TB now checks every order's aux against the rx_ts it packed into the input (model-free).
+  - The adapter calls the model's `on_word_tag` with the raw 128-bit tag.
+- **Directed cases** after the setup in every run: gap / epoch / both, each with a `'Q'` for another
+  symbol, followed by per-symbol and global parameter writes. They expect 0x10/8 "top unknown", as
+  in R3's case. They pass in C-sim and co-sim, also with main's v0 core, so the core handles
+  unknown tops correctly here.
+- **Timing:**
+  - `in` is ap_fifo: HLS 2024.2 ignores `register_mode` on axis, and the input regslice's
+    ~300-bit load mux was the limiting path.
+  - The position rooms move by `q` from their own registers.
+  - The status outputs are unregistered ap_none; they are driven from the core's packed registers
+    and land in the shell's snapshot flops.
+- OOC (`ooc_wrap.v` boundary flops, 6.2 ns, 0.15 ns uncertainty): **post-route WNS +0.313 ns, WHS
+  +0.020 ns**. 20.1k LUT and 23.0k FF including the wrapper.
+  - The worst path is the room update at a `max_pos` write: clamp, then a 64-bit subtract.
+  - Run-to-run spread is about ±0.1 ns; the same netlist before the last two changes gave
+    +0.117 to +0.26.
+- `./run.sh regress` PASS. A firing `'Q'` event takes 12 cycles.
