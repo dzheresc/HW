@@ -43,21 +43,29 @@ class Flow {
   size_t rr_ = 0;
   uint64_t t0_ = 0;
   std::vector<tp::Msg> rx_;
+  // Orders not done yet, by token (the same order as t_.orders): what step() looks at. t_.orders
+  // also holds the finished ones until the next prune (~1000 at 20k msg/s), which step() must not
+  // scan on every slot. Pointers into t_.orders stay valid: prune_done() erases only done orders.
+  std::map<uint32_t, OrderState*> live_;
+  std::vector<uint32_t> pick_;  // step() scratch
 
   uint32_t clampb(int64_t p) const {
     int64_t lo = f_.band_base, hi = int64_t(f_.band_base) + tp::kBandTicks - 1;
     return uint32_t(p < lo ? lo : p > hi ? hi : p);
   }
-  // Ladder prices for (sym, side), best first.
-  std::vector<uint32_t> ladder(uint16_t sym, uint8_t side) const {
-    int64_t bb = int64_t(mid_.at(sym)) - f_.spread / 2, ba = bb + f_.spread;
-    std::vector<uint32_t> v;
-    for (uint32_t i = 0; i < f_.depth; i++) v.push_back(clampb(side == tp::kBuy ? bb - i : ba + i));
-    return v;
+  // Ladder price of level i (0 = best) for (sym, side).
+  uint32_t level_px(uint32_t mid, uint8_t side, uint32_t i) const {
+    int64_t bb = int64_t(mid) - f_.spread / 2, ba = bb + f_.spread;
+    return clampb(side == tp::kBuy ? bb - i : ba + i);
   }
+  // On one of the depth levels: clampb is monotonic, so the levels cover one contiguous price range.
   bool on_ladder(const OrderState& o) const {
-    auto l = ladder(o.sym, o.side);
-    return std::find(l.begin(), l.end(), o.price) != l.end();
+    uint32_t mid = mid_.at(o.sym), a = level_px(mid, o.side, 0), b = level_px(mid, o.side, f_.depth - 1);
+    return o.price >= std::min(a, b) && o.price <= std::max(a, b);
+  }
+  void track_done(uint32_t tok) {  // after a response: an order that is done leaves live_
+    auto it = t_.orders.find(tok);
+    if (it != t_.orders.end() && it->second.done) live_.erase(tok);
   }
   bool enter(uint16_t sym, uint8_t side, uint32_t px, uint32_t qty, uint8_t tif, uint16_t user, uint32_t tok,
              uint16_t ev);
@@ -76,6 +84,7 @@ bool Flow::enter(uint16_t sym, uint8_t side, uint32_t px, uint32_t qty, uint8_t 
   tp::Msg m = make_enter(side, tif, sym, user, tok, px, qty);
   auto& o = t_.orders[tok];
   o.sym = sym, o.user = user, o.side = side, o.tif = tif, o.price = px, o.qty = o.leaves = qty;
+  if (!o.done) live_[tok] = &o;
   o.sent_ns = now_ns();
   uint32_t w[4] = {sym, side, px, qty};
   g_log.event(tp::kLogDecision, ev, tok, sym, mid_.count(sym) ? mid_[sym] : 0, w, 4);
@@ -103,6 +112,7 @@ bool Flow::cancel(uint32_t tok, uint16_t ev) {
 void Flow::handle(const tp::Msg& m) {
   uint32_t tok = t_.apply(m, now_ns());
   if (!tok) g_log.event(tp::kLogError, kErrUnmatched, m.type, 0, 0);
+  else track_done(tok);
   if (tok && m.type == tp::kAccepted) {
     auto& o = t_.orders[tok];
     if (o.zombie && !o.done && !o.cancel_sent) {
@@ -114,16 +124,20 @@ void Flow::handle(const tp::Msg& m) {
     printf("<- %s%s\n", fmt_msg(Dir::Response, m).c_str(), tok ? "" : "  (unmatched)");
 }
 
+// Handles responses until mono time dl. Whatever has already arrived is read even when dl is past:
+// when the schedule runs behind, step() needs the 'A's to free ladder levels, and an unread
+// response only ages in the socket (before: send-only spins of up to 50 ms, zlab 20k run 2026-11-30).
 void Flow::drain_until(uint64_t dl) {
   while (!g_stop) {
     int64_t left = int64_t(dl - mono_ns());
-    if (left <= 0) return;
+    if (left < 0) left = 0;
     rx_.clear();
     if (s_.recv(rx_, left) < 0) {
       g_stop = 1;  // socket error (exchange not reachable)
       return;
     }
     for (auto& m : rx_) handle(m);
+    if (left == 0 && s_.last_batch() == 0) return;  // time is up and the socket is empty
   }
 }
 
@@ -168,19 +182,20 @@ bool Flow::step() {
       g_log.event(tp::kLogDecision, kEvMidMove, s, 0, mid_[s], &old, 1);
     }
   uint16_t sym = f_.syms[rr_++ % f_.syms.size()];
-  // 1) cancel an order that fell off the ladder
-  for (auto& kv : t_.orders) {
-    auto& o = kv.second;
+  // 1) cancel an order that fell off the ladder (the lowest token first)
+  for (auto& kv : live_) {
+    auto& o = *kv.second;
     if (o.sym == sym && o.acked && !o.done && !o.cancel_sent && o.cancel_rejects < 3 && !on_ladder(o))
       return cancel(kv.first, kEvCancelOff);
   }
   // 2) fill an empty ladder level (best levels first, alternating sides)
+  const uint32_t mid = mid_.at(sym);
   for (uint32_t i = 0; i < f_.depth; i++)
     for (uint8_t side : {tp::kBuy, tp::kSell}) {
-      uint32_t px = ladder(sym, side)[i];
+      uint32_t px = level_px(mid, side, i);
       bool occ = false;
-      for (auto& kv : t_.orders) {
-        auto& o = kv.second;
+      for (auto& kv : live_) {
+        auto& o = *kv.second;
         if (o.sym == sym && o.side == side && o.price == px && !o.done && !o.cancel_sent && !o.zombie) {
           occ = true;
           break;
@@ -193,12 +208,13 @@ bool Flow::step() {
     }
   // 3) ladder full: cancel/replace a random live order (its level is refilled after the 'C')
   if (U(rng_) < f_.replace_frac) {
-    std::vector<uint32_t> live;
-    for (auto& kv : t_.orders)
-      if (kv.second.sym == sym && kv.second.acked && !kv.second.done && !kv.second.cancel_sent &&
-          kv.second.cancel_rejects < 3)
-        live.push_back(kv.first);
-    if (!live.empty()) return cancel(live[std::uniform_int_distribution<size_t>(0, live.size() - 1)(rng_)], kEvReplace);
+    pick_.clear();
+    for (auto& kv : live_) {
+      auto& o = *kv.second;
+      if (o.sym == sym && o.acked && !o.done && !o.cancel_sent && o.cancel_rejects < 3) pick_.push_back(kv.first);
+    }
+    if (!pick_.empty())
+      return cancel(pick_[std::uniform_int_distribution<size_t>(0, pick_.size() - 1)(rng_)], kEvReplace);
   }
   return true;
 }

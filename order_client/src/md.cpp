@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <ctime>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -31,6 +32,112 @@ struct Top {
   bool have = false;
   uint32_t last_px = 0, last_qty = 0;
   uint64_t msgs = 0, trades = 0;
+};
+
+// Receive side of md (README "Performance"): a thread that only reads the socket (recvmmsg, up to
+// kBatch datagrams per call) straight into a ring of datagram slots, with the receive time and the
+// kernel's drop count. The main thread checks, logs and prints from the ring, so a slow write to the
+// log or to stdout never leaves the socket unread. Single producer, single consumer.
+struct Slot {
+  uint64_t t;      // now_ns() when read (the log ts, as before)
+  uint32_t drops;  // SO_RXQ_OVFL running count as of this datagram
+  uint32_t ip;     // source, host order
+  uint16_t port;
+  int32_t len;     // bytes, or -errno: the receiver stopped on a socket error
+  uint8_t buf[2048];
+};
+class Rx {
+ public:
+  Rx(int fd, const Common& c) : fd_(fd), c_(c), ring_(kSlots) {}
+  void start() { th_ = std::thread([this] { loop(); }); }
+  void stop() {
+    stop_ = true;
+    if (th_.joinable()) th_.join();
+  }
+  // Consumer: the oldest slot, or nullptr if none; pop() releases it.
+  const Slot* front() {
+    if (tail_ == head_seen_ && tail_ == (head_seen_ = head_.load(std::memory_order_acquire))) return nullptr;
+    return &ring_[tail_ & (kSlots - 1)];
+  }
+  void pop() { tail_pub_.store(++tail_, std::memory_order_release); }
+
+ private:
+  static constexpr size_t kSlots = 8192;  // 17 MB: ~0.6 s of MD at 13k datagrams/s
+  static constexpr int kBatch = 32;
+  int fd_;
+  const Common& c_;
+  std::vector<Slot> ring_;
+  std::thread th_;
+  std::atomic<bool> stop_{false};
+  alignas(64) std::atomic<uint64_t> head_{0};     // producer
+  alignas(64) std::atomic<uint64_t> tail_pub_{0};  // consumer
+  alignas(64) uint64_t tail_ = 0, head_seen_ = 0;  // consumer's own
+  alignas(64) uint32_t drops_ = 0;                 // producer: SO_RXQ_OVFL running count
+
+  void loop() {
+    if (c_.cpu >= 0) pin_this_thread(c_.cpu);
+    mmsghdr mh[kBatch];
+    iovec iov[kBatch];
+    sockaddr_in src[kBatch];
+    char ctl[kBatch][CMSG_SPACE(sizeof(uint32_t))];
+    uint64_t h = 0;  // next slot to fill
+    while (!stop_.load(std::memory_order_relaxed)) {
+      if (!c_.spin) {
+        pollfd p{fd_, POLLIN, 0};
+        int pr = poll(&p, 1, 50);
+        if (pr < 0 && errno != EINTR) return fail(h, errno);
+        if (pr <= 0) continue;
+      }
+      // free slots; none: the main thread is behind (0.6 s of MD queued); the socket buffer waits
+      uint64_t free = kSlots - (h - tail_pub_.load(std::memory_order_acquire));
+      if (free == 0) {
+        timespec ts{0, 50000};
+        nanosleep(&ts, nullptr);
+        continue;
+      }
+      int nb = int(std::min<uint64_t>(free, kBatch));
+      for (int i = 0; i < nb; i++) {
+        Slot& sl = ring_[(h + i) & (kSlots - 1)];
+        iov[i] = {sl.buf, sizeof sl.buf};
+        mh[i].msg_hdr = msghdr{};
+        mh[i].msg_hdr.msg_name = &src[i];
+        mh[i].msg_hdr.msg_namelen = sizeof src[i];
+        mh[i].msg_hdr.msg_iov = &iov[i];
+        mh[i].msg_hdr.msg_iovlen = 1;
+        mh[i].msg_hdr.msg_control = ctl[i];
+        mh[i].msg_hdr.msg_controllen = sizeof ctl[i];
+      }
+      int n = recvmmsg(fd_, mh, unsigned(nb), MSG_DONTWAIT, nullptr);
+      uint64_t t = now_ns();
+      if (n < 0) {
+        if (errno == EAGAIN || errno == EINTR) continue;
+        return fail(h, errno);
+      }
+      for (int i = 0; i < n; i++) {
+        Slot& sl = ring_[(h + i) & (kSlots - 1)];
+        for (cmsghdr* cm = CMSG_FIRSTHDR(&mh[i].msg_hdr); cm; cm = CMSG_NXTHDR(&mh[i].msg_hdr, cm))
+          if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SO_RXQ_OVFL) memcpy(&drops_, CMSG_DATA(cm), sizeof drops_);
+        sl.t = t;
+        sl.drops = drops_;
+        sl.ip = ntohl(src[i].sin_addr.s_addr);
+        sl.port = ntohs(src[i].sin_port);
+        sl.len = int32_t(mh[i].msg_len);
+      }
+      h += uint64_t(n);
+      head_.store(h, std::memory_order_release);
+    }
+  }
+  void fail(uint64_t h, int e) {  // one error slot (waits for room), then the thread ends
+    while (kSlots - (h - tail_pub_.load(std::memory_order_acquire)) == 0)
+      if (stop_) return;
+      else std::this_thread::yield();
+    Slot& sl = ring_[h & (kSlots - 1)];
+    sl.t = now_ns();
+    sl.drops = drops_;
+    sl.ip = 0, sl.port = 0;
+    sl.len = -e;
+    head_.store(h + 1, std::memory_order_release);
+  }
 };
 
 }  // namespace
@@ -99,12 +206,17 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
     fflush(stdout);
   };
 
+  Rx rx(fd, c);
+  rx.start();
+  if (c.cpu >= 0) avoid_cpu(nullptr, c.cpu);  // this (processing) thread: off the receiver's CPU
   while (!g_stop) {
     if (end && mono_ns() >= end) break;
     if (count && msgs >= count) break;
-    pollfd p{fd, POLLIN, 0};
-    int pr = poll(&p, 1, 100);
-    if (pr < 0 && errno != EINTR) break;
+    const Slot* sl = rx.front();
+    if (!sl) {
+      timespec ts{0, 200000};  // idle 0.2 ms: the receiver thread keeps the socket drained meanwhile
+      nanosleep(&ts, nullptr);
+    }
     if (top) draw(false);
     if (mono_ns() - last_stats >= 1000000000ull) {
       uint32_t w[8] = {uint32_t(dgrams), uint32_t(msgs), uint32_t(hbs), uint32_t(gaps),
@@ -112,20 +224,24 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
       g_log.event(tp::kLogStats, kStatMd, expected, 0, 0, w, 8);
       last_stats = mono_ns();
     }
-    if (pr <= 0) continue;
-    sockaddr_in src{};
-    socklen_t sl = sizeof src;
-    (void)sl;
-    ssize_t r = recv_counted(fd, buf, sizeof buf, &src, &sock_drops);
-    uint64_t t = now_ns();
+    if (!sl) continue;
+    const ssize_t r = sl->len;
+    const uint64_t t = sl->t;
+    const uint32_t sip = sl->ip;
+    const uint16_t sport = sl->port;
+    if (sl->drops != sock_drops) {  // datagrams the kernel dropped before the receiver read them
+      g_log.event(tp::kLogError, kErrSockDrop, sl->drops - sock_drops, 0, sl->drops);
+      if (!top) fprintf(stderr, "oec md: receive socket dropped %u datagrams (buffer full; total %u)\n",
+                        sl->drops - sock_drops, sl->drops);
+      sock_drops = sl->drops;
+    }
+    if (r > 0) memcpy(buf, sl->buf, size_t(r));
+    rx.pop();
     if (r < 0) {
-      if (errno == EINTR) continue;
-      g_log.event(tp::kLogError, kErrSocket, uint32_t(errno), 2, 0);
-      fprintf(stderr, "oec md: recv: %s\n", strerror(errno));
+      g_log.event(tp::kLogError, kErrSocket, uint32_t(-r), 2, 0);
+      fprintf(stderr, "oec md: recv: %s\n", strerror(int(-r)));
       break;
     }
-    uint32_t sip = ntohl(src.sin_addr.s_addr);
-    uint16_t sport = ntohs(src.sin_port);
     if (from_ip && sip != from_ip) continue;
     tp::Header h;
     if (r < tp::kHdrBytes) {
@@ -287,6 +403,7 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
       }
     }
   }
+  rx.stop();
   if (top) draw(true);
   close(fd);
   printf("md: %llu datagrams, %llu messages, %llu heartbeats, %llu gaps (%llu lost), %llu backwards, %llu resets, "

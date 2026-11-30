@@ -2,6 +2,8 @@
 #include "oec.h"
 #include <csignal>
 #include <cstring>
+#include <sched.h>
+#include <sys/prctl.h>
 
 using namespace oec;
 
@@ -50,6 +52,7 @@ static void usage() {
           "common options:\n"
           "  --host IP|default (required to send: default = 10.30.0.1, or $OEC_HOST)  --port N (9000)  --md-port N (9100)  --bind IP  --src-port N\n"
           "  --user N (1; flow 2)  --tick T (0.01)  --log FILE (oec-<date>.log)  --no-log  --wait MS (200)  --timeout MS (1000)  --quiet\n"
+          "  --cpu N (pin the socket thread to CPU N)  --spin (busy-poll the socket: lowest latency, one core at 100%%)\n"
           "PRICE: integer = ticks; with a decimal point = price / tick (12.34 = 1234 ticks at --tick 0.01).\n"
           "  -q (= --quiet)\n"
           "Source port: 9000 + user (users 1..99), else --src-port.\n"
@@ -64,7 +67,7 @@ int main(int argc, char** argv) {
   }
   // The command is the first word that is not an option or an option's value.
   static const char* with_val[] = {"--host", "--port", "--md-port", "--bind", "--user", "--log",
-                                   "--wait", "--timeout", "--src-port", "--tick"};
+                                   "--wait", "--timeout", "--src-port", "--tick", "--cpu"};
   size_t ci = 0;
   while (ci < a.size() && a[ci].size() > 1 && a[ci][0] == '-') {
     bool v = false;
@@ -112,6 +115,13 @@ int main(int argc, char** argv) {
   if (o.u32("--wait", v)) c.wait_ms = int(v);
   if (o.u32("--timeout", v)) c.timeout_ms = int(v);
   c.quiet = o.flag("--quiet") || o.flag("-q");
+  if (o.u32("--cpu", v)) {
+    cpu_set_t m;
+    if (v >= CPU_SETSIZE || sched_getaffinity(0, sizeof m, &m) != 0 || !CPU_ISSET(v, &m))
+      return fprintf(stderr, "oec: --cpu %u is not a CPU this process may use (taskset / cpuset)\n", v), 2;
+    c.cpu = int(v);
+  }
+  c.spin = o.flag("--spin");
   std::string tick;
   if (o.str("--tick", tick) && !set_tick(tick)) return fprintf(stderr, "oec: bad --tick %s\n", tick.c_str()), 2;
   // Flow trades as user 2 unless --user is given (README).
@@ -153,9 +163,16 @@ int main(int argc, char** argv) {
 
   signal(SIGINT, on_sig);
   signal(SIGTERM, on_sig);
+  // Timer slack 1 us (default 50 us): poll timeouts pace flow's sends; a 20k msg/s schedule has 50 us gaps.
+  prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
   if (!c.no_log) {
     if (c.log_path.empty()) c.log_path = default_log_path();
     if (!g_log.open(c.log_path)) return 1;
+  }
+  if (c.cpu >= 0) {
+    g_log.avoid_cpu(c.cpu);  // the log writer runs anywhere but there
+    // md receives in a thread of its own and pins that one (md.cpp)
+    if (cmd != "md" && !pin_this_thread(c.cpu)) return 2;
   }
   int rc;
   if (cmd == "buy") rc = cmd_order(c, tp::kBuy, a);
