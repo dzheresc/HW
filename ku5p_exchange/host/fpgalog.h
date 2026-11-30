@@ -768,6 +768,7 @@ struct Options {
   double duration = 0;
   int interval_us = -1;  // poll interval when idle: PIO 1000, DMA 100
   std::string transport = "auto";  // auto | pio | dma
+  std::string fake_ring_file;      // test: the fake ring in a kept, never-cleared file
   uint32_t ring_mb = 16, ka_ms = 200;
   bool fake_dma = false;
   uint32_t fake_dma_burst = 0, fake_ring_shift = 12, fake_ring_blocks = 2, fake_bad_head_at = 0, fake_arrive_us = 0;
@@ -795,7 +796,7 @@ inline void usage(const Target& t) {
                "  --enable K,.. set the LOG_CTRL kind enables first (all | none | 0x01,0x02,..,0x40)\n"
                "  --expect-major 0xNNNN  accept another VERSION family (bring-up only)\n"
                "  test: --fake-bar FILE [--fake-fifo RECORDS] [--fake-visible N] [--fake-drop-every N] [--fake-preload N]\n"
-               "        [--fake-dma [--fake-dma-burst N] [--fake-ring-shift S] [--fake-ring-blocks N] [--fake-dma-bad-head-at N] [--fake-arrive-us N]]\n",
+               "        [--fake-dma [--fake-dma-burst N] [--fake-ring-shift S] [--fake-ring-blocks N] [--fake-dma-bad-head-at N] [--fake-arrive-us N] [--fake-ring-file F]]\n",
                t.tool, t.tool, t.design);
 }
 
@@ -837,19 +838,13 @@ inline std::unique_ptr<Bar> open_bar(const Target& t, const std::string& bdf_in,
     return bar;
   }
   auto all = scan(t);
-  if (bdf.empty()) {
-    if (all.empty()) die("no " + std::string(t.design) + " device (PCI ID " + pid + ") found");
-    if (all.size() > 1) {
-      std::string m = "several devices found, pick one with -d:";
-      for (auto& b : all) m += "\n  " + b;
-      die(m);
-    }
-    bdf = all[0];
-  } else {
-    bool ok = false;
-    for (auto& b : all) ok = ok || b == bdf;
-    if (!ok) die(bdf + " is not a " + t.design + " device (wrong PCI ID or not present)");
+  if (all.empty()) die("no " + std::string(t.design) + " device (PCI ID " + pid + ") found");
+  if (all.size() > 1) {
+    std::string m = "several devices found, pick one with -d:";
+    for (auto& b : all) m += "\n  " + b;
+    die(m);
   }
+  bdf = all[0];
   bar.reset(new SysfsBar(bdf));
   return bar;
 }
@@ -886,13 +881,27 @@ class DmaRing {
     size_t blk = size_t(1) << shift;
     if (fake) {
       bytes_ = size_t(nblocks) * blk + 4096;  // ring, then the writeback page
-      void* p = std::aligned_alloc(blk > 4096 ? blk : 4096, (bytes_ + blk - 1) / blk * blk);
-      if (!p) die("fake ring: out of memory");
-      base_ = static_cast<uint8_t*>(p);
-      std::memset(base_, 0, bytes_);
+      if (!file.empty()) {
+        // --fake-ring-file: a regular file kept between runs and never cleared, like the real
+        // hugetlbfs ring (so a test can show that a stale head from the last session is never used)
+        int fd = open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (fd < 0) die("open " + file + ": " + strerror(errno));
+        if (ftruncate(fd, off_t(bytes_)) < 0) { close(fd); die("ftruncate " + file); }
+        void* p = mmap(nullptr, bytes_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (p == MAP_FAILED) die("mmap " + file);
+        base_ = static_cast<uint8_t*>(p);
+        mapped_ = true;
+      } else {
+        void* p = std::aligned_alloc(blk > 4096 ? blk : 4096, (bytes_ + blk - 1) / blk * blk);
+        if (!p) die("fake ring: out of memory");
+        base_ = static_cast<uint8_t*>(p);
+        std::memset(base_, 0xA5, bytes_);  // not zero: nothing may depend on a cleared ring
+      }
       for (uint32_t i = 0; i < nblocks; i++) bus_.push_back(reinterpret_cast<uint64_t>(base_ + i * blk));
       stat_ = base_ + size_t(nblocks) * blk;
       stat_bus_ = reinterpret_cast<uint64_t>(stat_);
+      zero_head();
       return;
     }
     if (shift != 21) die("log DMA ring: hugepage blocks are 2 MB");
@@ -940,7 +949,7 @@ class DmaRing {
     // reused file keeps its pages, so a restart costs no zeroing). Only the head writeback word
     // must be 0 before EN: a reused file holds the last session's head.
     stat_ = base_ + size_t(nblocks) * kHuge;
-    __atomic_store_n(reinterpret_cast<uint64_t*>(stat_), uint64_t(0), __ATOMIC_RELEASE);
+    zero_head();
     int pm = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
     if (pm < 0) die("open /proc/self/pagemap");
     for (size_t i = 0; i < pages; i++) {
@@ -953,9 +962,11 @@ class DmaRing {
     startup_mark("physical addresses (pagemap)");
   }
   ~DmaRing() {
-    if (hugepages_) munmap(base_, bytes_);
+    if (hugepages_ || mapped_) munmap(base_, bytes_);
     else std::free(base_);
   }
+  // The head writeback word must be 0 before EN: a reused ring (file) holds the last session's head.
+  void zero_head() { __atomic_store_n(reinterpret_cast<uint64_t*>(stat_), uint64_t(0), __ATOMIC_RELEASE); }
   DmaRing(const DmaRing&) = delete;
   DmaRing& operator=(const DmaRing&) = delete;
   uint64_t ring_bytes() const { return uint64_t(nblocks_) << shift_; }
@@ -975,7 +986,7 @@ class DmaRing {
     if (!(ent >> 63) || (ent & ((uint64_t(1) << 55) - 1)) == 0) die("pagemap gives no physical address (run as root)");
     return (ent & ((uint64_t(1) << 55) - 1)) * 4096 + (va & 4095);
   }
-  bool fake_, hugepages_ = false;
+  bool fake_, hugepages_ = false, mapped_ = false;
   std::string file_;
   uint32_t nblocks_, shift_;
   size_t bytes_ = 0;
@@ -1195,6 +1206,7 @@ inline int run(const Target& t, int argc, char** argv) {
       else if (a == "--ka-ms") o.ka_ms = num("--ka-ms", val());
       else if (a == "--fake-dma-bad-head-at") o.fake_bad_head_at = num("--fake-dma-bad-head-at", val());
       else if (a == "--fake-arrive-us") o.fake_arrive_us = num("--fake-arrive-us", val());
+      else if (a == "--fake-ring-file") { const char* v = val(); if (!v) die("--fake-ring-file needs a file"); o.fake_ring_file = v; }
       else if (a == "--fake-dma") o.fake_dma = true;
       else if (a == "--fake-dma-burst") o.fake_dma_burst = num("--fake-dma-burst", val());
       else if (a == "--fake-ring-shift") o.fake_ring_shift = num("--fake-ring-shift", val());
@@ -1269,7 +1281,7 @@ inline int run(const Target& t, int argc, char** argv) {
     std::unique_ptr<DmaRing> ring;
     if (use_dma) {
       try {
-        if (bar->fake()) ring.reset(new DmaRing(true, o.fake_ring_blocks, o.fake_ring_shift));
+        if (bar->fake()) ring.reset(new DmaRing(true, o.fake_ring_blocks, o.fake_ring_shift, o.fake_ring_file));
         else {
           std::string why = iommu_problem(bar->where());
           if (!why.empty()) die(why);
@@ -1283,9 +1295,24 @@ inline int run(const Target& t, int argc, char** argv) {
     }
     if (o.interval_us < 0) o.interval_us = use_dma ? 100 : 1000;
 
+    // The output file is opened and the signal handlers installed before EN (both cost microseconds):
+    // a bad -o then stops before the engine takes any record, and a signal never finds the engine on
+    // without a handler.
+    FILE* out = nullptr;
+    if (!o.out.empty()) {
+      out = std::fopen(o.out.c_str(), "ab");
+      if (!out) die("open " + o.out + ": " + strerror(errno));
+      std::setvbuf(out, nullptr, _IOFBF, 1 << 20);
+    }
+    // Every way a drain is normally ended goes through the stop sequence below (and the DMA stop):
+    // Ctrl-C, kill, a dropped ssh session, Ctrl-\. A closed stdout / output file (EPIPE, ENOSPC)
+    // shows as a write error, which also stops it (exit 2).
+    for (int sig : {SIGINT, SIGTERM, SIGHUP, SIGQUIT}) std::signal(sig, [](int) { g_stop = 1; });
+    std::signal(SIGPIPE, SIG_IGN);
+    startup_mark("output open, signal handlers");
     uint32_t ctrl = bar->rd(R_LOG_CTRL), drops0 = bar->rd(R_LOG_DROPS), seq0 = bar->rd(R_LOG_SEQ);
-    // EN as early as possible: under load the card's FIFO covers ~20 ms; everything not needed for
-    // the engine (the output file, the summary text) comes after
+    // EN as early as possible: under load the card's FIFO covers ~20 ms; only the header text and the
+    // rest of the start-up report come after
     std::unique_ptr<DmaSession> sessp;
     if (use_dma) {
       sessp.reset(new DmaSession(*bar, *ring, o.ka_ms));
@@ -1317,17 +1344,6 @@ inline int run(const Target& t, int argc, char** argv) {
       }
     }
 
-    FILE* out = nullptr;
-    if (!o.out.empty()) {
-      out = std::fopen(o.out.c_str(), "ab");
-      if (!out) die("open " + o.out + ": " + strerror(errno));
-      std::setvbuf(out, nullptr, _IOFBF, 1 << 20);
-    }
-    // Every way a drain is normally ended goes through the stop sequence below (and the DMA stop):
-    // Ctrl-C, kill, a dropped ssh session, Ctrl-\. A closed stdout / output file (EPIPE, ENOSPC)
-    // shows as a write error, which also stops it (exit 2).
-    for (int sig : {SIGINT, SIGTERM, SIGHUP, SIGQUIT}) std::signal(sig, [](int) { g_stop = 1; });
-    std::signal(SIGPIPE, SIG_IGN);
     bool out_error = false, dma_aborted = false;
     StdoutWriter sout;
 

@@ -6,7 +6,7 @@
 - It appends the raw 64-byte records to a file and/or decodes them to stdout.
 - It warns on `log_seq` gaps and reports `LOG_DROPS`.
 
-The core is `fpgalog.h` (sha256 prefix `c32bc0a94f117799`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `exlog.cpp` only names the target.
+The core is `fpgalog.h` (sha256 prefix `14fd2590513d11da`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `exlog.cpp` only names the target.
 
 ## Build
 
@@ -38,7 +38,7 @@ Options:
 - `--batch N`: PIO only, at most N records per `LOG_COUNT` read (default 256).
 - `--interval-us N`: poll interval while nothing new arrives (default PIO 1000, DMA 100).
 - `--strict`: records dropped before the drainer started (the idle backlog) count as loss too: rc 1.
-- `--startup-timing`: print where the time from start to the log DMA's EN went. Under load the card's FIFO (~4k records) covers only ~20 ms, so the engine is turned on before anything not needed for it (output file, report text), the ring file is reused without clearing (only its head writeback word is zeroed), pagemap is opened once, and `-d BDF` skips the PCI bus scan. Every DMA run prints `log DMA on N ms after start`.
+- `--startup-timing`: print where the time from start to the log DMA's EN went. Under load the card's FIFO (~4k records) covers only ~20 ms, so the engine is turned on right after the ring, the output file and the signal handlers (a bad `-o` stops before EN; only the header text comes after), the ring file is reused without clearing (only its head writeback word is zeroed), pagemap is opened once, and `-d BDF` skips the PCI bus scan. Every DMA run prints `log DMA on N ms after start`.
 - Decoded output goes to stdout without ever blocking a stop: if the reader stops reading, a SIGINT/SIGTERM is still acted on, stdout gets 1 s more, then the decoded output is cut (rc 2; the `-o` file is complete).
 - `--quiet`.
 

@@ -475,15 +475,42 @@ mkbar dbar10 $ID $(printf '0x%04x0003' $MAJOR)
 out=$(timeout 10 "$TOOL" --fake-bar dbar10 --fake-dma --ka-ms 20 --follow --duration 0.5 -o /dev/null 2>&1); rc=$?
 [ $rc = 0 ] && ! grep -qE 'abort|ERROR' <<< "$out" && pass "DMA: idle for 25 keep-alive periods: still alive" || fail "DMA idle keep-alive" "rc $rc: $out"
 
-# 15. Start-up: the log DMA is on well inside the FIFO's ~20 ms at load (fake card: no hugepages, so
-#     this checks the order and the report, not the real ring's time; R3 measures that on the card).
+# 15. Start-up order (not wall-clock time, which depends on the host): engine quiesced, then the
+#     output file and signal handlers, then EN; the report says how long it took. A bad -o stops
+#     before EN, so the engine never takes records nobody will write: the DMA block is not even
+#     programmed (LDMA_KA_MS / BLKCFG in the fake BAR file stay 0).
 mkbar dbar12 $ID $(printf '0x%04x0003' $MAJOR)
 out=$(timeout 10 "$TOOL" --fake-bar dbar12 --fake-dma --fake-fifo recs --startup-timing -o /dev/null 2>&1); rc=$?
-ms=$(sed -n 's/.*log DMA on \([0-9.]*\) ms after start.*/\1/p' <<< "$out")
-if [ $rc = 0 ] && [ -n "$ms" ] && python3 -c "import sys; sys.exit(0 if float('$ms') < 10 else 1)" \
-   && grep -q 'startup .* log DMA enabled (EN)$' <<< "$out" && grep -q 'startup .* engine quiesced$' <<< "$out"; then
-  pass "DMA: start-up report; EN ${ms} ms after start (< 10)"
-else fail "DMA start-up" "rc $rc, '$ms': $(grep -E 'startup|log DMA on' <<< "$out" | head -8)"; fi
+order=$(grep -oE 'startup .* (engine quiesced|output open, signal handlers|log DMA enabled \(EN\))$' <<< "$out" | sed 's/.*) //' | tr '\n' '|')
+mkbar dbar12b $ID $(printf '0x%04x0003' $MAJOR)
+out2=$(timeout 10 "$TOOL" --fake-bar dbar12b --fake-dma --fake-fifo recs --startup-timing -o /nonexistent-dir/x 2>&1); rc2=$?
+if [ $rc = 0 ] && [ "$order" = "engine quiesced|output open, signal handlers|log DMA enabled (EN)|" ] && grep -q 'log DMA on [0-9.]* ms after start' <<< "$out" \
+   && [ $rc2 = 2 ] && grep -q 'open /nonexistent-dir/x' <<< "$out2" && ! grep -q 'log DMA on' <<< "$out2" \
+   && [ "$(reg dbar12b 0x108)" = 0x0 ] && [ "$(reg dbar12b 0x10c)" = 0x0 ]; then
+  pass "DMA: start-up order quiesce -> output/handlers -> EN; a bad -o stops before EN"
+else fail "DMA start-up order" "rc $rc/$rc2, order '$order': $(tail -2 <<< "$out2")"; fi
+
+# 16. A reused ring that is never cleared (as the hugetlbfs file): the last session's records and
+#     head stay in it. The next session must deliver exactly its own records: its head word is
+#     zeroed before EN. Session pairs: 100 then 40; 120 then 300 (the new head wraps over the old
+#     records in a 128-record ring); 64 then none (idle card).
+python3 - <<'PY'
+d = open('recs', 'rb').read()
+def cut(name, a, n): open(name, 'wb').write(d[64 * a:64 * (a + n)])
+cut('rA1', 0, 100);   cut('rB1', 5000, 40)
+cut('rA2', 0, 120);   cut('rB2', 6000, 300)
+cut('rA3', 0, 64);    open('rB3', 'wb').close()
+PY
+ok=1; det=""
+for k in 1 2 3; do
+  mkbar dbar13_$k $ID $(printf '0x%04x0003' $MAJOR)
+  timeout 10 "$TOOL" --fake-bar dbar13_$k --fake-dma --fake-ring-file rfile$k --fake-fifo rA$k -o s1_$k > /dev/null 2>&1 || { ok=0; det="$det session-1/$k"; }
+  timeout 10 "$TOOL" --fake-bar dbar13_$k --fake-dma --fake-ring-file rfile$k --fake-fifo rB$k -o s2_$k > s2_$k.err 2>&1; r=$?
+  touch s2_$k
+  if [ $r != 0 ] || ! cmp -s rB$k s2_$k; then ok=0; det="$det pair-$k(rc $r, $(stat -c %s s2_$k) B: $(tail -1 s2_$k.err))"; fi
+done
+[ $ok = 1 ] && pass "DMA: reused, never-cleared ring file: each next session delivers exactly its own records (3 pairs)" \
+  || fail "DMA reused ring" "$det"
 
 # 11. Optional: a real log of this component (e.g. exsim's), pushed through the fake FIFO.
 if [ -n "$REAL" ]; then
