@@ -488,7 +488,7 @@ int main(int argc, char** argv) {
     FILE* ef = std::fopen(expect.c_str(), "r");
     if (!ef) { std::perror(expect.c_str()); return 2; }
     std::printf("\nexpectations (%s)\n", expect.c_str());
-    std::set<std::string> listed;
+    std::set<std::string> listed, fault_ok;
     char line[512];
     auto in_range = [](double v, const std::string& r) {
       if (r == "any") return true;
@@ -510,8 +510,8 @@ int main(int argc, char** argv) {
       else { name = rest.substr(0, rest.find(' ')); range = rest.substr(name.size()); }
       while (!range.empty() && range[0] == ' ') range.erase(0, 1);
       double v;
-      // a scenario that lists any fault.* metric expects the injected faults
-      if (kind == "metric" && name.rfind("fault.", 0) == 0) listed.insert("test faults injected");
+      // a fault type is expected only if the scenario lists its fault.* metric with a range that excludes 0
+      if (kind == "metric" && name.rfind("fault.", 0) == 0 && !in_range(0, range)) fault_ok.insert(name);
       if (kind == "check") { listed.insert(name); v = double(V.count.count(name) ? V.count[name] : 0); }
       else if (kind == "metric") {
         if (!M.count(name)) { std::printf("  MISS  unknown metric %s\n", name.c_str()); misses++; continue; }
@@ -522,6 +522,12 @@ int main(int argc, char** argv) {
       std::printf("  %-4s  %-6s %-34s %-12s got %.0f\n", ok ? "ok" : "MISS", kind.c_str(), name.c_str(), range.c_str(), v);
     }
     std::fclose(ef);
+    // injected faults pass only if every type that occurred is one the scenario expects (range excludes 0)
+    static const char* fname[4] = {"", "fault.oe_drop", "fault.oe_delay", "fault.md_drop"};
+    bool faults_expected = true;
+    for (auto& kv : ex_fault)
+      if (kv.second && !(kv.first >= 1 && kv.first <= 3 && fault_ok.count(fname[kv.first]))) faults_expected = false;
+    if (faults_expected) listed.insert("test faults injected");
     total = 0;  // violations of checks the expect file doesn't list
     for (auto& kv : V.count)
       if (!listed.count(kv.first)) { total += kv.second; std::printf("  MISS  check  %-34s 0            got %" PRIu64 "\n", kv.first.c_str(), kv.second); }

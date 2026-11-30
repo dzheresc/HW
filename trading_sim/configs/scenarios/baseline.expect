@@ -10,4 +10,3 @@ metric trader.maxabs.0       40
 metric trader.maxabs.1       30
 metric trader.edge.0          180..542      # ±50% around 361
 metric trader.edge.1          186..560      # ±50% around 373
-metric fault.oe_drop         0

@@ -38,6 +38,15 @@ mixed mixed components
 rate_burst trader rate
 fault_record test faults injected
 LIST
+# the fault guard with an expect file: a fault the scenario doesn't expect (range excluding 0) must fail it
+EXP=$HERE/../configs/scenarios/baseline.expect
+python3 "$HERE/mutate.py" "$LOGS" "$T/fault_vs_expect" fault_record "$TP" && \
+  "$SC" --trader-port "$TP" --expect "$EXP" "$T/fault_vs_expect/exsim.log" "$T/fault_vs_expect/trsim.log" \
+    "$T/fault_vs_expect/flow.log" "$T/fault_vs_expect/md.log" > "$T/out.txt" 2>&1; rc=$?
+if [ $rc = 1 ] && grep -q "MISS  check  test faults injected" "$T/out.txt"; then echo "PASS fault_vs_expect: an injected fault fails baseline.expect"
+else echo "FAIL fault_vs_expect: exit $rc"; fail=1; fi
+"$SC" --trader-port "$TP" --expect "$EXP" "$LOGS/exsim.log" "$LOGS/trsim.log" "$LOGS/flow.log" "$LOGS/md.log" > "$T/out.txt" 2>&1 \
+  && echo "PASS clean_vs_expect: clean logs pass baseline.expect" || { echo "FAIL clean_vs_expect"; fail=1; }
 python3 "$HERE/test_layout.py" "$SC" || fail=1
 rm -rf "$T"
 exit $fail
