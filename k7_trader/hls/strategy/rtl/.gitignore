@@ -1,0 +1,6 @@
+vectors.txt
+xsim.dir/
+*.out
+*.log
+*.jou
+*.pb

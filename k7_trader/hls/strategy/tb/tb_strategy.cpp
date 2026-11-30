@@ -135,6 +135,19 @@ struct Tb {
   }
 };
 
+// hex of the low `bits` bits, most significant digit first (for $fscanf %h in the RTL TB)
+template <int W>
+static std::string hexw(const ap_uint<W>& v, int bits) {
+  std::string s;
+  char b[2] = {0, 0};
+  for (int i = (bits + 3) / 4 - 1; i >= 0; i--) {
+    unsigned d = 0;
+    for (int k = 0; k < 4; k++) if (4 * i + k < bits && v[4 * i + k]) d |= 1u << k;
+    b[0] = "0123456789abcdef"[d]; s += b;
+  }
+  return s;
+}
+
 static std::string hex(const ap_uint<512>& v, int bytes) {
   std::string s;
   char b[4];
@@ -187,6 +200,7 @@ int main() {
   if (qlat) setup.push_back(tb.prm(P_ACK, 0, 0));
 
   const size_t ndir = 11;
+  FILE* vec = getenv("ST_VEC") ? fopen(getenv("ST_VEC"), "w") : nullptr;
   for (long n = 0; n < N; n++) {
     tb.ev = n;
     uint64_t step = qlat ? 640 : (tb.p(0.01) ? tb.r(30000000) : 50 + tb.r(40000));
@@ -267,6 +281,22 @@ int main() {
 
     RefOut ro;
     if (is_prm) gold.param(pw, tb.now, ro); else gold.word(iw, tb.now, ro);
+    if (vec) {  // ST_VEC: the event and the model's expected outputs, for the ap_ctrl_none RTL check (rtl/)
+      if (is_prm) fprintf(vec, "P %s %s %s\n", hexw<64>(tb.now, 64).c_str(), hexw<64>(ms, 64).c_str(), hexw<48>(pw, 48).c_str());
+      else fprintf(vec, "I %s %s %s\n", hexw<64>(tb.now, 64).c_str(), hexw<64>(ms, 64).c_str(), hexw<400>(iw, 400).c_str());
+      for (auto& o : ro.orders) fprintf(vec, "O %s\n", hexw<289>(o, 289).c_str());
+      for (auto& l : ro.log) fprintf(vec, "L %s\n", hexw<512>(l, 512).c_str());
+      fprintf(vec, "V");
+      for (int c = 1; c < 9; c++) fprintf(vec, " %x", ro.ev_count[c]);
+      const tr::Strategy& M0 = gold.model();
+      ap_uint<128> po = 0; ap_uint<256> b = 0, e = 0;
+      for (int k = 0; k < NSYM; k++) {
+        po(32 * k + 31, 32 * k) = (uint32_t)(int32_t)M0.position(k);
+        b(64 * k + 63, 64 * k) = (uint64_t)M0.edge_buy(k); e(64 * k + 63, 64 * k) = (uint64_t)M0.edge_sell(k);
+      }
+      fprintf(vec, "\nS %s %s %s %08x %08x %08x\nX\n", hexw<128>(po, 128).c_str(), hexw<256>(b, 256).c_str(),
+              hexw<256>(e, 256).c_str(), M0.stats().timeouts, M0.stats().late, M0.stats().unmatched);
+    }
     bool ok = cmp<289>("orders", n, dor, ro.orders) & cmp<512>("log", n, dlg, ro.log);
     for (int c = 0; c < 9; c++)
       if (dev[c] != ro.ev_count[c]) { printf("MISMATCH at event %ld: ev code %d x%u, model x%u\n", n, c, dev[c], ro.ev_count[c]); ok = false; }
@@ -310,6 +340,7 @@ int main() {
   printf("%ld events, seed %llu, now0 %llu%s\n", N, (unsigned long long)seed, (unsigned long long)now0,
          qlat ? ", latency mode" : "");
   for (auto& kv : st) printf("  %-12s %ld\n", kv.first.c_str(), kv.second);
+  if (vec) fclose(vec);
   printf("reference: tr::Strategy (k7_trader/model), bit-exact\nTEST PASSED\n");
   return 0;
 }
