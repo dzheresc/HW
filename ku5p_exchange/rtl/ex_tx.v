@@ -193,10 +193,23 @@ module ex_tx (
     integer q;
     initial for (q = 0; q < 16; q = q + 1) sseq[q] = 32'd1;
 
+    // the older full buffer goes first (tracked explicitly: the fill pointer alone can't tell once
+    // both are full), and an MD buffer stays the job until all its copies are sent (tb_model found
+    // a datagram's later copies taken from the next buffer: lost and duplicated MD)
+    reg  [1:0] o_full_q = 2'b00, m_full_q = 2'b00;
+    reg        o_old = 1'b0, m_old = 1'b0;
+    reg        m_lock = 1'b0, m_cb = 1'b0;     // MD copies in progress for buffer m_cb
+    always @(posedge clk) begin
+        o_full_q <= o_full;  m_full_q <= m_full;
+        if (o_full[0] & ~o_full_q[0]) o_old <= o_full_q[1] ? 1'b1 : 1'b0;
+        if (o_full[1] & ~o_full_q[1]) o_old <= o_full_q[0] ? 1'b0 : 1'b1;
+        if (m_full[0] & ~m_full_q[0]) m_old <= m_full_q[1] ? 1'b1 : 1'b0;
+        if (m_full[1] & ~m_full_q[1]) m_old <= m_full_q[0] ? 1'b0 : 1'b1;
+    end
     wire       jo_v = o_full[0] | o_full[1];
-    wire       jo_b = o_full[~o_wb] ? ~o_wb : o_wb;   // the older one first
+    wire       jo_b = (o_full == 2'b11) ? o_old : o_full[1];
     wire       jm_v = m_full[0] | m_full[1];
-    wire       jm_b = m_full[~m_wb] ? ~m_wb : m_wb;
+    wire       jm_b = m_lock ? m_cb : (m_full == 2'b11) ? m_old : m_full[1];
     assign s_idx = o_ss[jo_b];
     assign t_idx = o_e[jo_b][7:0];
 
@@ -277,8 +290,9 @@ module ex_tx (
                         if (l >= f_dst && dst_ok(md_dst[97*l +: 97])) begin found = 1'b1; dl = l; end
                     f_b_r <= jm_b;
                     if (!found) begin
-                        r_done_m <= 1'b1;  f_dst <= 3'd0;  st <= S_GAP;
+                        r_done_m <= 1'b1;  f_dst <= 3'd0;  m_lock <= 1'b0;  st <= S_GAP;
                     end else begin
+                        m_lock <= 1'b1;  m_cb <= jm_b;
                         f_md <= 1'b1;  f_n <= m_cnt[jm_b];  f_lane <= dl;
                         f_dmac <= md_dst[97*dl + 48 +: 48];  f_dip <= md_dst[97*dl + 16 +: 32];
                         f_dport <= md_dst[97*dl +: 16];
@@ -317,7 +331,7 @@ module ex_tx (
             default: st <= S_IDLE;
         endcase
         if (rst) begin
-            st <= S_IDLE;  tx_valid <= 4'd0;  f_dst <= 3'd0;  oe_epoch <= 8'd1;
+            st <= S_IDLE;  tx_valid <= 4'd0;  f_dst <= 3'd0;  oe_epoch <= 8'd1;  m_lock <= 1'b0;
             for (q = 0; q < 16; q = q + 1) sseq[q] <= 32'd1;
         end
     end

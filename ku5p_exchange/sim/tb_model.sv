@@ -173,7 +173,8 @@ module tb_model;
                 k = (pp == 9001) ? gi[0] : (pp == 9002) ? gi[1] : gi[2];
                 while (k < ngo && got_oe_port[k] != pp) k = k + 1;
                 if (k >= ngo) begin $display("FAIL OE #%0d to %0d missing", e, pp); err = err + 1; end
-                else if (mask(got_oe[k], 1) !== mask(exp_oe[e], 1)) begin
+                else if (got_oe[k][191:0] !== exp_oe[e][191:0] ||
+                         (exp_oe[e][7:0] == 8'h45 && got_oe[k][255:192] !== exp_oe[e][255:192])) begin   // 'E' has no ts
                     $display("FAIL OE #%0d to %0d:\n  got  %h\n  want %h", e, pp, got_oe[k], exp_oe[e]); err = err + 1; end
                 if (pp == 9001) gi[0] = k + 1; else if (pp == 9002) gi[1] = k + 1; else gi[2] = k + 1;
             end
@@ -181,7 +182,7 @@ module tb_model;
         // MD in order
         if (ngm != nem) begin $display("FAIL MD count: got %0d want %0d", ngm, nem); err = err + 1; end
         for (i = 0; i < nem && i < ngm && err < 20; i = i + 1)
-            if (mask(got_md[i], 0) !== mask(exp_md[i], 0)) begin
+            if (got_md[i][191:0] !== exp_md[i][191:0]) begin        // bytes 24..31 = ts
                 $display("FAIL MD #%0d:\n  got  %h\n  want %h", i, got_md[i], exp_md[i]); err = err + 1; end
         if (err == 0) $display("PASS model: %0d inputs, %0d OE responses and %0d MD messages equal to the model", ni, neo, nem);
         else $display("FAIL model: %0d errors", err);

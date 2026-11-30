@@ -25,7 +25,7 @@ set_property generate_synth_checkpoint false [get_files *.xci]
 generate_target all [get_ips]
 read_verilog [concat [glob $d/rtl/*.v] [glob $d/rtl/verilog-ethernet/*.v]]
 read_verilog -sv [glob $d/rtl/*.vh]
-set_property file_type {Verilog Header} [get_files *.vh]
+set_property file_type {Verilog Header} [get_files $d/rtl/*.vh]   ;# only ours: IP headers are read-only
 read_xdc $d/top.xdc
 if {$dual} { read_xdc $d/dual_qspi.xdc }
 set defs {EX_HLS_IP}
@@ -59,10 +59,10 @@ if {$dual} {
 } else {
   write_cfgmem -force -format bin -size 16 -interface SPIx4 -loadbit "up 0x0 build/top.bit" build/top.bin
 }
-# size gate: the exchange goes into the MultiBoot update slot (ku5p_10g README, MultiBoot:
-# 0x680000-0xFFFFFF, 9961472 bytes)
+# size gate: the exchange goes into the MultiBoot update slot (ku5p_10g README, MultiBoot, v2 layout with
+# the ku5p_pcie golden: 0x520000-0xFFFFFF, 11403264 bytes)
 set sz [file size build/top.bin]
-if {$sz > 9961472} { error "SIZE GATE: build/top.bin is $sz bytes > update slot 9961472" }
-puts "SIZE GATE OK: $sz bytes (update slot 9961472)"
+if {$sz > 11403264} { error "SIZE GATE: build/top.bin is $sz bytes > update slot 11403264" }
+puts "SIZE GATE OK: $sz bytes (update slot 11403264, [expr {11403264 - $sz}] spare)"
 set wns [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]
 puts "BUILD DONE  part $part  dual $dual  WNS $wns"

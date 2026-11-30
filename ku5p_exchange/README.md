@@ -179,10 +179,17 @@ packaged HLS IP for tb_ex):
 - `tb_ex`: ex_core with the HLS match_engine RTL, the MMCM, and a real link_port MAC per lane against a
   verilog-ethernet peer MAC: an order and a crossing IOC (every OE response frame and both MD copies byte
   for byte), counters, CLEAR, a bad-version drop, snapshots, the log over BAR0 (contiguous seq, order),
-  0xDEADBEEF with the core clock stopped. PASS (2.5 ms simulated). The expected values are derived from
-  protocol.md and the engine README; a comparison against the C++ model's outputs is still to do.
+  0xDEADBEEF with the core clock stopped. PASS (2.5 ms simulated).
+- `tb_model`: a random scenario (`sim/model_gen.cpp`, SEED/N, default 1/300: three sessions on lanes 1
+  and 2, orders, IOCs, cancels incl. other users' refs, rejects, band and halt writes) through the C++
+  golden model and through ex_core; every OE response per destination port and every sequenced MD
+  message compared (ts masked), datagram seqs contiguous. PASS: 292 OE inputs + 8 register writes,
+  604 OE responses and 415 MD messages equal to the model. It found an ex_tx bug (both MD buffers full:
+  the second destination's copy taken from the newer buffer, losing and duplicating datagrams), fixed.
 
 **Build**: `./timed_build.sh ku5p_exchange 2024.2 0 gen_ip build` from the HW root, after packaging the
 HLS core (`cd hls/match_engine && NODE=0 ./run.sh csynth && NODE=0 ./run.sh package`). build.tcl reads the
 packaged IP (ip_repo_paths, `match_engine_0`) and fails if build/top.bin is larger than the MultiBoot
-update slot (9961472 bytes).
+update slot (v2 layout, golden = ku5p_pcie: 0x520000-0xFFFFFF, 11403264 bytes). The first full build
+(pre-fix, 2026-11-30) was 10094904 B: 66.2k LUT (30.5 %), 106k FF (24.5 %), 110 BRAM, 24 URAM, WNS +0.168 ns;
+it did not fit the v1 slot (9961472 B), which is why the golden moved to ku5p_pcie.
