@@ -283,12 +283,15 @@ cd ..
 start_stub
 out3=$(cd tgt && OEC_HOST=127.0.0.1 timeout 10 "$OEC" --port "$OP" --src-port "$SRCP" --log ../tg.log buy 0 1@10100 2>&1); r3=$?
 stop_stub > /dev/null
+start_stub
+out5=$(OEC_HOST=127.0.0.1 timeout 10 "$OEC" -q --port "$OP" --src-port "$SRCP" --no-log buy 0 1@10100 2>&1)
+stop_stub > /dev/null
 out4=$(timeout 1 "$OEC" --md-port "$((BASE + 91))" --no-log md --quiet 2>&1)
 if [ $r1 = 2 ] && [ $r2 = 2 ] && grep -q 'no target exchange' <<< "$out" && grep -q 'Nothing was sent' <<< "$out2" && [ -z "$(ls tgt)" ] \
    && [ $r3 = 0 ] && grep -q 'target 127.0.0.1:[0-9]* (OEC_HOST)' <<< "$out3" && grep -q 'A accept' <<< "$out3" \
-   && grep -q 'md: listening on 0.0.0.0:[0-9]* (Ctrl-C to stop)' <<< "$out4"; then
-  pass "no target: buy/flow refuse (nothing sent, no log); OEC_HOST works; md says Ctrl-C to stop"
-else fail "explicit target" "$r1/$r2/$r3: $out | $out2 | $out3 | $out4 | $(ls tgt)"; fi
+   && grep -q 'md: listening on 0.0.0.0:[0-9]* (Ctrl-C to stop)' <<< "$out4" && grep -q 'target 127.0.0.1:[0-9]* (OEC_HOST)' <<< "$out5"; then
+  pass "no target: buy/flow refuse (nothing sent, no log); OEC_HOST works; the target line prints even with -q; md says Ctrl-C to stop"
+else fail "explicit target" "$r1/$r2/$r3: $out | $out2 | $out3 | $out4 | -q: $out5 | $(ls tgt)"; fi
 
 echo "$fails failed"
 exit $fails

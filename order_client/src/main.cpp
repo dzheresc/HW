@@ -133,7 +133,8 @@ int main(int argc, char** argv) {
       return 2;
     }
     if (c.host == "default") c.host = kLabExchange, how += " default";
-    if (!c.quiet) fprintf(stderr, "oec %s: target %s:%u (%s)\n", cmd.c_str(), c.host.c_str(), c.port, how.c_str());
+    // Always printed, also with -q: a safety line that says where this run sends.
+    fprintf(stderr, "oec %s: target %s:%u (%s)\n", cmd.c_str(), c.host.c_str(), c.port, how.c_str());
   }
   // Fixed source port 9000 + user (protocol.md "Sessions"): the exchange keys sessions by source
   // port and frees them only at CLEAR. 9100 is the MD port, so users >= 100 need --src-port.

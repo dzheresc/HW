@@ -31,6 +31,35 @@ static std::string trader_reg(uint32_t off) {
   return "";
 }
 
+// Strategy core parameter ids (st_types.h P_*, tr::kP*): per symbol 1..5, global 16..19.
+static std::string param_name(uint32_t id, uint32_t sym) {
+  const char* n = id == 1 ? "fv" : id == 2 ? "edge" : id == 3 ? "clip" : id == 4 ? "max_pos" : id == 5 ? "enable"
+                : id == 16 ? "kill" : id == 17 ? "user" : id == 18 ? "rate" : id == 19 ? "ack-timeout" : nullptr;
+  char b[48];
+  if (!n) std::snprintf(b, sizeof b, "id %u sym %u", id, sym);
+  else if (id <= 5) std::snprintf(b, sizeof b, "%s[%u]", n, sym);
+  else std::snprintf(b, sizeof b, "%s", n);
+  return b;
+}
+static std::string param_value(uint32_t id, uint32_t v) {
+  char b[48];
+  if (id == 5 || id == 16) std::snprintf(b, sizeof b, "%s", v ? "on" : "off");
+  else if (id == 18) std::snprintf(b, sizeof b, "%u/ms", v);
+  else if (id == 19) std::snprintf(b, sizeof b, "%u us", v);
+  else std::snprintf(b, sizeof b, "%u", v);
+  return b;
+}
+// " C reason U", " J reason R", " E qty 5 leaves 0" for the OE response copied into msg.
+static std::string resp_detail(const tp::LogRecord& r) {
+  tp::Msg m;
+  std::memcpy(m.raw, r.msg, 32);
+  char b[64] = "";
+  if (m.type == tp::kCanceled) std::snprintf(b, sizeof b, " reason %c", fpgalog::pc(m.canceled.reason));
+  else if (m.type == tp::kRejected) std::snprintf(b, sizeof b, " reason %c", fpgalog::pc(m.rejected.reason));
+  else if (m.type == tp::kExecuted) std::snprintf(b, sizeof b, " qty %u leaves %u", m.executed.qty, m.executed.leaves);
+  return b;
+}
+
 static std::string trader_describe(const tp::LogRecord& r) {
   char b[240];
   uint32_t w[8];
@@ -40,6 +69,45 @@ static std::string trader_describe(const tp::LogRecord& r) {
   if (r.kind == tp::kLogState && r.code == 0x0101) {
     std::snprintf(b, sizeof b, "md-epoch %u -> %u", r.peer_ip, r.aux);
     return b;
+  }
+  // ---- strategy core records (k7_trader/hls/strategy, st_types.h: K_STATE S_*, K_ERR E_*; the
+  // fields are strategy.cpp's log_put(kind, code, w20 = peer_ip, w24 = peer_port, aux, msg)) ----
+  if (r.kind == tp::kLogState && r.code == 1) {  // S_PARAM: peer_ip = param id, peer_port = sym (0: global), aux = applied value
+    std::snprintf(b, sizeof b, "param %s = %s (applied)", param_name(r.peer_ip, r.peer_port).c_str(),
+                  param_value(r.peer_ip, r.aux).c_str());
+    return b;
+  }
+  if (r.kind == tp::kLogState && r.code == 2) {  // S_TOPS_UNKNOWN: aux bit 0 = MD gap, bit 1 = epoch change
+    std::snprintf(b, sizeof b, "tops-unknown (all symbols) after %s%s%s", (r.aux & 1) ? "md-gap" : "",
+                  (r.aux & 3) == 3 ? " + " : "", (r.aux & 2) ? "epoch-change" : "");
+    return b;
+  }
+  if (r.kind == tp::kLogState && r.code == 4) {  // S_DONE: peer_ip = token, peer_port = sym, aux = filled qty, msg = final response
+    std::snprintf(b, sizeof b, "order-done sym %u tok %u filled %u (final '%c'%s)", r.peer_port, r.peer_ip, r.aux,
+                  fpgalog::pc(r.msg[0]), resp_detail(r).c_str());
+    return b;
+  }
+  if (r.kind == tp::kLogError && r.code >= 1 && r.code <= 5) {
+    switch (r.code) {
+      case 1:  // E_UNMATCHED: an OE response for no known order of ours
+        std::snprintf(b, sizeof b, "unmatched-response sym %u tok %u '%c'%s", r.peer_port, r.peer_ip,
+                      fpgalog::pc(r.msg[0]), resp_detail(r).c_str());
+        return b;
+      case 2:  // E_BAD_PARAM: peer_ip = param id, peer_port = sym, aux = value (not applied)
+        std::snprintf(b, sizeof b, "bad-param %s value %u (rejected)", param_name(r.peer_ip, r.peer_port).c_str(), r.aux);
+        return b;
+      case 3:  // E_TIMEOUT: peer_ip = token, peer_port = sym, aux = filled so far; the symbol is disabled
+        std::snprintf(b, sizeof b, "ack-timeout sym %u tok %u filled %u (symbol disabled until re-enabled)", r.peer_port,
+                      r.peer_ip, r.aux);
+        return b;
+      case 4:  // E_LATE: response to a timed-out order; aux = fill qty for an 'E', else 0
+        std::snprintf(b, sizeof b, "late-response sym %u tok %u '%c' qty %u", r.peer_port, r.peer_ip,
+                      fpgalog::pc(r.msg[0]), r.aux);
+        return b;
+      case 5:  // E_UNMATCHED_FILL: an 'E' for no known order; position still moves
+        std::snprintf(b, sizeof b, "unmatched-fill sym %u tok %u qty %u (position moved)", r.peer_port, r.peer_ip, r.aux);
+        return b;
+    }
   }
   if (r.kind == tp::kLogState && r.code == 3) {  // peer_ip = new position (s32), peer_port = symbol, aux = fill qty
     std::snprintf(b, sizeof b, "position sym %u = %d (fill qty %u)", r.peer_port, int32_t(r.peer_ip), r.aux);
