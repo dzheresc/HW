@@ -4,4 +4,4 @@
 // fpgaflash (ku5p_pcie/host/fpgaflash.cpp, kUpdate) must hold the same value: build.tcl checks it,
 // and fpgaflash compares it with the running design's MBADDR register (BAR0 0x038).
 `define MB_GOLDEN_ADDR 32'h0000_0000
-`define MB_UPDATE_ADDR 32'h0052_0000
+`define MB_UPDATE_ADDR 32'h0050_0000
