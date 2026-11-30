@@ -114,17 +114,28 @@ start_stub
 python3 -c "
 print('side,symbol,qty,price,tif')
 for i in range(3000): print('B,%d,1,%d,DAY' % (i % 4, 10000 + i % 4096))" > big.csv
-t0=$(date +%s%N)
-out=$(oec batch big.csv --quiet --timeout 2000 2>&1); rc=$?
-ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+out=$(LOG=pace.log oec batch big.csv --quiet --timeout 2000 2>&1); rc=$?
 stop_stub > /dev/null
+# Pacing from oec's own send timestamps (OE-out header records), not the wall clock around the run:
+# the schedule is absolute (from just before the first send), so the last send is >= 2999 gaps
+# (299.9 ms) after it however loaded the host is, less any delay of the first send itself; the bound
+# is 290 ms. Unpaced, 3000 sends take a few ms.
+ms=$(python3 - pace.log <<'PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+ts = [struct.unpack_from('<Q', d, i)[0] for i in range(0, len(d) - 63, 64)
+      if d[i + 9] == 5 and struct.unpack_from('<H', d, i + 12)[0] == 2 and d[i + 34] > 0]  # header count (msg offset 2): not the session heartbeat
+print(int((ts[-1] - ts[0]) / 1e6) if len(ts) > 1 else 0, len(ts))
+PY
+)
+nd=${ms#* }; ms=${ms%% *}
 sdrop=$(sed -n 's/^rx_dropped //p' stub.out)
 odrop=$(sed -n 's/.*receive socket drops \([0-9]*\).*/\1/p' <<< "$out")
 nA=$(sed -n 's/^responses: A \([0-9]*\) .*/\1/p' <<< "$out")
 nT=$(sed -n 's/.*timeouts \([0-9]*\)$/\1/p' <<< "$out")
-if [ "$ms" -ge 280 ] && [ "$((nA + nT))" = 3000 ] && [ "$nT" = "$((sdrop + odrop))" ]; then
-  pass "batch paced: 3000 orders in $ms ms, $nA A, $nT lost = socket drops (stub $sdrop, oec $odrop)"
-else fail "batch pacing" "$ms ms, A $nA timeouts $nT, socket drops stub $sdrop oec $odrop: $(tail -1 <<< "$out")"; fi
+if [ "$nd" = 3000 ] && [ "$ms" -ge 290 ] && [ "$((nA + nT))" = 3000 ] && [ "$nT" = "$((sdrop + odrop))" ]; then
+  pass "batch paced: 3000 orders sent over $ms ms (oec's send ts), $nA A, $nT lost = socket drops (stub $sdrop, oec $odrop)"
+else fail "batch pacing" "$nd sends over $ms ms, A $nA timeouts $nT, socket drops stub $sdrop oec $odrop: $(tail -1 <<< "$out")"; fi
 
 # 7. A snapshot between an event's L3 and its 'Q' is not a mismatch (LOW).
 start_stub --split-md
