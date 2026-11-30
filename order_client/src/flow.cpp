@@ -321,6 +321,7 @@ int Flow::run() {
   bool interrupted = g_stop;
   g_stop = 0;  // let cleanup run after Ctrl-C
   int crc = f_.cleanup ? do_cleanup() : 0;
+  s_.sync_drops();
   stats(true);
   if (k_.late_acks) printf("flow: %llu late 'A's (after --timeout) were canceled on arrival\n",
                            (unsigned long long)k_.late_acks);
@@ -428,6 +429,7 @@ int Flow::run_replay() {
   bool interrupted = g_stop;
   g_stop = 0;
   int crc = f_.cleanup ? do_cleanup() : 0;
+  s_.sync_drops();
   stats(true);
   if (skipped) printf("replay: %d cancels skipped\n", skipped);
   g_log.event(tp::kLogState, kStStop, uint32_t(t_.open_count()), interrupted, uint32_t(skipped));

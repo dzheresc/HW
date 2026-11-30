@@ -107,22 +107,35 @@ else fail "md port exclusive" "rc $rc: $out"; fi
 
 # 6. batch is paced by default (10k msg/s) and gets every answer (LOW). Loopback UDP can still drop
 #    under CPU load (net.core.rmem_max caps the socket buffers), so a lost answer only passes if a
-#    socket drop counter (stub's OE socket or oec's, SO_RXQ_OVFL) accounts for it.
+#    socket drop counter (stub's OE socket or oec's) accounts for it. Both counters include drops after
+#    the last datagram read (SO_MEMINFO at the end; SO_RXQ_OVFL alone missed those under load), and the
+#    timeout is 2 s, so a slow answer on a loaded host is not mistaken for a lost one.
 start_stub
 python3 -c "
 print('side,symbol,qty,price,tif')
 for i in range(3000): print('B,%d,1,%d,DAY' % (i % 4, 10000 + i % 4096))" > big.csv
-t0=$(date +%s%N)
-out=$(oec batch big.csv --quiet --timeout 500 2>&1); rc=$?
-ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+out=$(LOG=pace.log oec batch big.csv --quiet --timeout 2000 2>&1); rc=$?
 stop_stub > /dev/null
+# Pacing from oec's own send timestamps (OE-out header records), not the wall clock around the run:
+# the schedule is absolute (from just before the first send), so the last send is >= 2999 gaps
+# (299.9 ms) after it however loaded the host is, less any delay of the first send itself; the bound
+# is 290 ms. Unpaced, 3000 sends take a few ms.
+ms=$(python3 - pace.log <<'PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+ts = [struct.unpack_from('<Q', d, i)[0] for i in range(0, len(d) - 63, 64)
+      if d[i + 9] == 5 and struct.unpack_from('<H', d, i + 12)[0] == 2 and d[i + 34] > 0]  # header count (msg offset 2): not the session heartbeat
+print(int((ts[-1] - ts[0]) / 1e6) if len(ts) > 1 else 0, len(ts))
+PY
+)
+nd=${ms#* }; ms=${ms%% *}
 sdrop=$(sed -n 's/^rx_dropped //p' stub.out)
 odrop=$(sed -n 's/.*receive socket drops \([0-9]*\).*/\1/p' <<< "$out")
 nA=$(sed -n 's/^responses: A \([0-9]*\) .*/\1/p' <<< "$out")
 nT=$(sed -n 's/.*timeouts \([0-9]*\)$/\1/p' <<< "$out")
-if [ "$ms" -ge 280 ] && [ "$((nA + nT))" = 3000 ] && [ "$nT" = "$((sdrop + odrop))" ]; then
-  pass "batch paced: 3000 orders in $ms ms, $nA A, $nT lost = socket drops (stub $sdrop, oec $odrop)"
-else fail "batch pacing" "$ms ms, A $nA timeouts $nT, socket drops stub $sdrop oec $odrop: $(tail -1 <<< "$out")"; fi
+if [ "$nd" = 3000 ] && [ "$ms" -ge 290 ] && [ "$((nA + nT))" = 3000 ] && [ "$nT" = "$((sdrop + odrop))" ]; then
+  pass "batch paced: 3000 orders sent over $ms ms (oec's send ts), $nA A, $nT lost = socket drops (stub $sdrop, oec $odrop)"
+else fail "batch pacing" "$nd sends over $ms ms, A $nA timeouts $nT, socket drops stub $sdrop oec $odrop: $(tail -1 <<< "$out")"; fi
 
 # 7. A snapshot between an event's L3 and its 'Q' is not a mismatch (LOW).
 start_stub --split-md
@@ -292,6 +305,72 @@ if [ $r1 = 2 ] && [ $r2 = 2 ] && grep -q 'no target exchange' <<< "$out" && grep
    && grep -q 'md: listening on 0.0.0.0:[0-9]* (Ctrl-C to stop)' <<< "$out4" && grep -q 'target 127.0.0.1:[0-9]* (OEC_HOST)' <<< "$out5"; then
   pass "no target: buy/flow refuse (nothing sent, no log); OEC_HOST works; the target line prints even with -q; md says Ctrl-C to stop"
 else fail "explicit target" "$r1/$r2/$r3: $out | $out2 | $out3 | $out4 | -q: $out5 | $(ls tgt)"; fi
+
+# 20. The log ring never drops and never hands out a slot before its record is written (review of
+#     #69, mutants L1/L4): flow logs into a FIFO whose reader starts 2.5 s late, through a 256-record
+#     ring (OEC_LOG_RING), so the ring is full for over a second. Every log_seq 1..N must arrive once,
+#     in order, N = the count oec reports, and the records must show the stall (a gap >= 0.5 s).
+start_stub
+mkfifo ring.fifo
+( sleep 2.5; cat ) < ring.fifo > ring.log &
+RD=$!
+out=$(OEC_LOG_RING=256 LOG=ring.fifo oec flow --syms 0,1 --rate 5000 --duration 3 --timeout 60000 --seed 3 2>&1); rc=$?
+wait $RD
+stop_stub > /dev/null
+n=$(sed -n 's/^log: \([0-9]*\) records.*/\1/p' <<< "$out")
+chk=$(python3 - ring.log "${n:-0}" <<'PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+n = len(d) // 64
+seqs = [struct.unpack_from('<I', d, i * 64 + 16)[0] for i in range(n)]
+ts = [struct.unpack_from('<Q', d, i * 64)[0] for i in range(n)]
+gap = max((b - a for a, b in zip(ts, ts[1:])), default=0) / 1e9
+ok = len(d) % 64 == 0 and seqs == list(range(1, n + 1)) and n == int(sys.argv[2]) and gap >= 0.5
+print('ok' if ok else 'bad', n, 'records, seq in order:', seqs == list(range(1, n + 1)), 'max gap %.2f s' % gap)
+PY
+)
+if [ $rc = 0 ] && [ "${chk%% *}" = ok ]; then pass "log ring full for > 1 s (late FIFO reader): ${chk#ok }"
+else fail "log ring" "rc $rc, reported ${n:-?}: $chk"; fi
+
+# 21. md logs kernel socket drops (0x30 code 12; review of #69, mutant M3). md is stopped (SIGSTOP)
+#     while a burst larger than its receive buffer arrives, continued, then sent a few more datagrams
+#     (the drop count rides on the next datagram queued after the loss). The drop records must add up
+#     to the summary's count, which must be > 0.
+MP2=$((BASE + 92))
+"$OEC" --md-port "$MP2" --bind 127.0.0.1 --log mdd.log md --quiet --duration 3 > mdd.out 2>&1 &
+MDP=$!   # md itself (not under timeout: SIGSTOP must reach it); --duration ends it
+wait_ready mdd.out
+kill -STOP $MDP
+burst() { python3 - "$MP2" "$1" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 23)   # what md asks for; the kernel caps it the same way
+n = int(sys.argv[2]) or 4 * s.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) // 256
+for i in range(n): s.sendto(bytes(48), ('127.0.0.1', int(sys.argv[1])))
+PY
+}
+burst 0
+kill -CONT $MDP
+sleep 0.3
+burst 5
+wait $MDP
+nd=$(sed -n 's/.*socket drops \([0-9]*\).*/\1/p' mdd.out)
+logged=$("$OEC" log-dump mdd.log 2>/dev/null | sed -n 's/.*socket-drop w20 \([0-9]*\) .*/\1/p' | awk '{ s += $1 } END { if (NR) print s }')
+if [ "${nd:-0}" -gt 0 ] && [ "${logged:-0}" = "$nd" ]; then pass "md socket drops logged: $nd in the summary, $nd in 0x30/12 records"
+else fail "md drop records" "summary ${nd:-?}, logged ${logged:-none}: $(tail -1 mdd.out)"; fi
+
+# 22. Flow's decisions for a seed, against a stub that answers at once, at a rate slow enough that
+#     every answer is in before the next slot (review of #69: catches ladder and live-order index
+#     mutants F2/F3, which the other cases miss). The sequence of decision records (0x10; log_seq
+#     and ts stripped) must equal test/flow-seed11.dec. When flow's decision logic changes on
+#     purpose, regenerate that file with the command below and review the diff.
+start_stub
+LOG=dec.log oec flow --syms 0,1 --rate 100 --duration 3 --walk-hz 20 --seed 11 --quiet > /dev/null 2>&1; rc=$?
+stop_stub > /dev/null
+dec_of() { "$OEC" log-dump "$1" --kind 16 2>/dev/null | sed -n 's/.* DECIDE /DECIDE /p'; }
+DEC=$(cd "$(dirname "$OEC")/../test" && pwd)/flow-seed11.dec
+if [ $rc = 0 ] && diff <(dec_of dec.log) "$DEC" > dec.diff; then pass "seeded flow decisions = test/flow-seed11.dec ($(wc -l < "$DEC") records)"
+else fail "seeded flow decisions" "rc $rc, first differences: $(head -4 dec.diff | tr '\n' ' ')"; fi
 
 echo "$fails failed"
 exit $fails
