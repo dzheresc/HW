@@ -25,9 +25,11 @@ report_utilization -file build/util.rpt
 report_clock_interaction -file build/clock_interaction.rpt
 report_cdc -file build/cdc.rpt
 report_drc -file build/drc.rpt
-report_bus_skew -file build/bus_skew.rpt
+set bskew [report_bus_skew -return_string]
+set f [open build/bus_skew.rpt w]; puts $f $bskew; close $f
 report_exceptions -ignored -file build/exceptions_ignored.rpt
-if {[regexp {VIOLATED} [report_bus_skew -return_string]]} { error "bus skew VIOLATED: see build/bus_skew.rpt" }
+if {[regexp {VIOLATED} $bskew]} { error "bus skew VIOLATED: see build/bus_skew.rpt" }
+if {[regexp {No bus skew paths found} $bskew]} { error "a set_bus_skew constraint has no paths: see build/bus_skew.rpt" }
 write_bitstream -force build/top.bit
 write_debug_probes -force build/top.ltx
 write_cfgmem -force -format bin -interface SPIx4 -size 32 -loadbit "up 0x0 build/top.bit" -file build/top.bin
