@@ -150,12 +150,14 @@ ex_tap / ex_rx / ex_merge / ex_tx / ex_regs records -> ex_log (URAM) -> BAR0 (ex
 **GT RX lock recovery (`rtl/rx_lock_wd.v`).** Each lane's GT RX datapath reset (gtwiz_reset_rx_datapath_in,
 i.e. GTRXRESET: PMA, CDR, DFE, PCS) is pulsed by eth_phy_10g's own RX watchdog (`serdes_rx_reset_req`: no
 block lock or saturated bad blocks for 16 x 125 us, so a retry about every 2 ms), as in Corundum, and by a
-backstop in the free-running clock when block lock has not been seen for 100 ms; QCTRL[7:4] still
+backstop in the free-running clock when no block-lock heartbeat (an rxclk toggle every 256 cycles while
+locked, so a stopped rxclk counts as no lock) has arrived for 100 ms; QCTRL[7:4] still
 resets a lane by hand. No PLL reset: QPLL0 is shared by all four lanes. The count of watchdog resets per
 lane reads in bits [15:8] of the lane status register (0xC20 + 0x20 n). Before this a lane that came out
 of its one reset unlocked stayed down until the next load (lane 2 after one JTAG load of b226b23: hiBER,
 RX clock +1870 ppm). `tb_rxwd` covers it (requests during PCS reset ignored, one 16-cycle pulse per
-request, backstop every 100 ms without lock, manual bit, saturating count); mutants FAIL.
+request, backstop every 100 ms without lock, also with rxclk stopped while locked, manual bit,
+saturating count); mutants FAIL.
 
 **Clocks.** core_clk = 156.25 MHz from an MMCM on the QSFP 100 MHz oscillator (100 x 12.5 / 8), the same
 oscillator as the GTs, so no drift; not a lane's TXUSRCLK2, because the four TX user clocks come from
