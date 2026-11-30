@@ -60,8 +60,10 @@ proc ethcdc_skew {from to what} {
 
 set ethcdc_n 0
 set ethcdc_nskew 0
+set ethcdc_found [dict create]
 foreach a [get_cells -quiet -hier -regexp {.*rd_ptr_gray_sync1_reg_reg\[0\]}] {
   set p [regsub {/?rd_ptr_gray_sync1_reg_reg\[0\]$} $a ""]
+  dict set ethcdc_found $p 1
   set pf [expr {$p eq "" ? "" : "$p/"}]
   # read pointer (Gray) -> write clock
   # (rd_ptr_reg too: synthesis may merge the Gray MSB, equal to the binary MSB, into it)
@@ -102,12 +104,26 @@ foreach a [get_cells -quiet -hier -regexp {.*(tx|rx)_sync_reg_2_reg\[0\]}] {
   if {[llength $c]} { set_property ASYNC_REG TRUE $c; incr ethcdc_nmac }
 }
 
-# cross-check against the cell type where the hierarchy is kept
+# cross-check against the cell type where the hierarchy is kept. A FIFO of that type not found by its
+# synchronizer registers is accepted only as a same-clock FIFO (s_clk = m_clk) whose synchronizers
+# synthesis removed: no pointer synchronizer left and every clock pin inside on one clock. Anything else
+# is an error.
 set ethcdc_ntype 0
+set ethcdc_nsame 0
 foreach c [get_cells -quiet -hier -filter {IS_PRIMITIVE == 0 && ORIG_REF_NAME == axis_async_fifo}] {
   incr ethcdc_ntype
+  if {[dict exists $ethcdc_found [get_property NAME $c]]} { continue }
+  set inside [get_cells -quiet -hier -regexp -filter {IS_PRIMITIVE} "[ethcdc_re [get_property NAME $c]]/.*"]
+  set syncs [filter -quiet $inside {NAME =~ *ptr_gray_sync* || NAME =~ *ptr_commit_sync*}]
+  set clks [get_clocks -quiet -of_objects [get_pins -quiet -of_objects $inside -filter {IS_CLOCK}]]
+  if {[llength $syncs] == 0 && [llength $clks] == 1} {
+    puts "eth_cdc: [get_property NAME $c]: same clock ([get_property NAME $clks]), synchronizers removed by synthesis, not a crossing"
+    incr ethcdc_nsame
+  } else {
+    error "eth_cdc: axis_async_fifo [get_property NAME $c] not found by its synchronizer registers ([llength $syncs] sync cells, [llength $clks] clocks)"
+  }
 }
-if {$ethcdc_ntype > 0 && $ethcdc_ntype != $ethcdc_n} {
-  error "eth_cdc: $ethcdc_n axis_async_fifo found by register names, $ethcdc_ntype by cell type"
+if {$ethcdc_ntype > 0 && $ethcdc_ntype != $ethcdc_n + $ethcdc_nsame} {
+  error "eth_cdc: $ethcdc_n axis_async_fifo found by synchronizer registers + $ethcdc_nsame same-clock, $ethcdc_ntype by cell type"
 }
-puts "eth_cdc: $ethcdc_n axis_async_fifo ($ethcdc_ntype by cell type), $ethcdc_nskew bus-skew constraints, $ethcdc_nmac eth_mac_10g_fifo status synchronizers"
+puts "eth_cdc: $ethcdc_n axis_async_fifo by synchronizer registers + $ethcdc_nsame same-clock without them ($ethcdc_ntype by cell type), $ethcdc_nskew bus-skew constraints, $ethcdc_nmac eth_mac_10g_fifo status synchronizers"
