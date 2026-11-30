@@ -1210,6 +1210,18 @@ inline int run(const Target& t, int argc, char** argv) {
     bool out_error = false, dma_aborted = false;
 
     uint64_t n = 0, gaps = 0, lost = 0, other_comp = 0, clear_gaps = 0;
+    // Records numbered up to LOG_SEQ at start (seq0) were in the FIFO or already dropped before this
+    // drainer ran (a record's fate is decided when it is numbered): their gaps are the idle backlog,
+    // reported separately and not a reason for rc 1. Only gaps and drops after the start are.
+    uint64_t pre_gaps = 0, pre_lost = 0;
+    // splits the missing seqs (a, b) (exclusive) into pre-start and during-drain counts
+    auto split_missing = [&](uint32_t a, uint32_t b, uint64_t& pre) -> uint32_t {
+      if (b <= a + 1) return 0;
+      uint32_t hi_pre = b - 1 <= seq0 ? b - 1 : seq0;  // last missing seq that is pre-start
+      uint32_t npre = hi_pre > a ? hi_pre - a : 0;
+      pre += npre;
+      return (b - a - 1) - npre;
+    };
     uint32_t last_seq = 0;
     bool have_seq = false;
     timespec t0;
@@ -1219,7 +1231,7 @@ inline int run(const Target& t, int argc, char** argv) {
       clock_gettime(CLOCK_MONOTONIC, &t1);
       return double(t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
     };
-    uint64_t tail_lost = 0;
+    uint64_t tail_lost = 0, tail_pre = 0;
     uint32_t left_in_fifo = 0;
     uint32_t drops_base = drops0;  // LOG_DROPS value that means "nothing new dropped"
 
@@ -1244,11 +1256,22 @@ inline int run(const Target& t, int argc, char** argv) {
             std::fprintf(stderr, "%s: log_seq gap %u -> %u explained by LOG_CLEAR (%u records cleared)\n", t.tool,
                          last_seq, r.log_seq, miss);
         } else {
-          gaps++;
-          lost += miss;
-          if (!o.quiet)
-            std::fprintf(stderr, "%s: WARNING log_seq gap: %u -> %u (%u records lost; LOG_DROPS now %u)\n", t.tool,
-                         last_seq, r.log_seq, miss, bar->rd(R_LOG_DROPS));
+          uint64_t pre = 0;
+          uint32_t during = r.log_seq > last_seq ? split_missing(last_seq, r.log_seq, pre) : 0;
+          if (pre) {
+            pre_gaps++;
+            pre_lost += pre;
+            if (!o.quiet)
+              std::fprintf(stderr, "%s: log_seq gap %u -> %u: %llu records dropped before this drainer started%s\n", t.tool,
+                           last_seq, r.log_seq, (unsigned long long)pre, during ? " (and some after, below)" : "");
+          }
+          if (during || !pre) {
+            gaps++;
+            lost += during;
+            if (!o.quiet)
+              std::fprintf(stderr, "%s: WARNING log_seq gap: %u -> %u (%u records lost; LOG_DROPS now %u)\n", t.tool,
+                           last_seq, r.log_seq, during ? during : miss, bar->rd(R_LOG_DROPS));
+          }
         }
       }
       if (r.kind == tp::kLogState && r.code == kCodeRegWrite && r.peer_ip == R_LOG_CTRL && (r.aux & kCtrlClear))
@@ -1256,6 +1279,7 @@ inline int run(const Target& t, int argc, char** argv) {
       last_seq = r.log_seq;
       have_seq = true;
       tail_lost = 0;
+      tail_pre = 0;
       if (out && std::fwrite(&r, sizeof r, 1, out) != 1) out_error = true;
       if (o.decode && std::printf("%s\n", fmt_record(r).c_str()) < 0) out_error = true;
       if (out_error) g_stop = 1;
@@ -1271,7 +1295,8 @@ inline int run(const Target& t, int argc, char** argv) {
         if (cnt == 0) {
           // FIFO empty: everything numbered up to LOG_SEQ that we have not seen was dropped. This also
           // reveals drops after the last record, which no log_seq gap can show.
-          tail_lost = have_seq && seqnow > last_seq ? seqnow - last_seq : 0;
+          tail_pre = 0;
+          tail_lost = have_seq ? split_missing(last_seq, seqnow + 1, tail_pre) : 0;
           if (!o.follow) break;
           if (out && std::fflush(out) != 0) { out_error = true; break; }
           usleep(useconds_t(o.interval_us));
@@ -1370,7 +1395,8 @@ inline int run(const Target& t, int argc, char** argv) {
           // Engine empty: a record numbered by LOG_SEQ is consumed, dropped, or still in the FIFO.
           uint32_t seqnow = bar->rd(R_LOG_SEQ);
           uint32_t cnt = bar->rd(R_LOG_COUNT);
-          if (cnt == 0) tail_lost = have_seq && seqnow > last_seq ? seqnow - last_seq : 0;
+          tail_pre = 0;
+          if (cnt == 0) tail_lost = have_seq ? split_missing(last_seq, seqnow + 1, tail_pre) : 0;
           else left_in_fifo = cnt;
         }
       }
@@ -1390,6 +1416,9 @@ inline int run(const Target& t, int argc, char** argv) {
                    (unsigned long long)clear_gaps, (unsigned long long)tail_lost, bar->rd(R_LOG_SEQ), drops0, drops1,
                    new_drops,
                    other_comp ? ", WARNING records of another component" : "", inexact ? " -- replay is not exact" : "");
+    if (pre_lost + tail_pre)
+      std::fprintf(stderr, "%s: %llu records were dropped before this drainer started (idle backlog: FIFO full; "
+                   "LOG_DROPS %u at start): not counted as loss\n", t.tool, (unsigned long long)(pre_lost + tail_pre), drops0);
     if (markers && !o.quiet) std::fprintf(stderr, "%s: %llu LOG_CLEAR marker records skipped\n", t.tool, (unsigned long long)markers);
     if (out_error) {
       std::fprintf(stderr, "%s: output error (%s): stopped\n", t.tool, std::strerror(errno));

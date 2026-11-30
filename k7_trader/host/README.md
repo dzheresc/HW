@@ -6,7 +6,7 @@
 - It appends the raw 64-byte records to a file and/or decodes them to stdout.
 - It warns on `log_seq` gaps and reports `LOG_DROPS`.
 
-The core is `fpgalog.h` (sha256 prefix `84871734a17e684c`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `trlog.cpp` only names the target.
+The core is `fpgalog.h` (sha256 prefix `62e937e0773a2acb`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `trlog.cpp` only names the target.
 
 ## Build
 
@@ -46,7 +46,7 @@ Options:
 
 The raw file is the input for `oec log-dump`, which decodes and merges it with `oec`'s and the other card's logs.
 
-**Exit codes:** 0 = clean; 1 = `log_seq` gaps or `LOG_DROPS` grew, so a replay is not exact; 2 = error or wrong device.
+**Exit codes:** 0 = clean; 1 = `log_seq` gaps or `LOG_DROPS` grew while draining, so a replay is not exact; 2 = error, wrong device, an output error, or the card aborted the DMA. Records the card dropped before the drainer started (the idle backlog: their log_seq is at most `LOG_SEQ` at start) are reported on a line of their own, with `LOG_DROPS` at start, and don't make rc 1.
 
 ## Safety
 
@@ -104,6 +104,7 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
 - a byte-identical drain and the decoding;
 - trickling arrival with `--follow`;
 - drops, where the surviving records must be byte-identical and the gaps must match LOG_DROPS;
+- the idle backlog: drops before the drainer started are reported apart and leave rc 0 (PIO and DMA); with more drops while draining only those count (rc 1);
 - `--batch 1`;
 - records of another component;
 - `--clear` (byte-exact expected output), a gap explained by LOG_CLEAR against a real loss, `--enable` filtering, register-write decoding, and the tail drop seen via LOG_SEQ;

@@ -111,6 +111,27 @@ if [ $rc = 1 ] && cmp -s expect3 raw3 && grep -q "gaps $((want - 1)) ($((want - 
   pass "drops: LOG_DROPS +$want = $((want - 1)) log_seq gaps + 1 tail drop seen via LOG_SEQ, rc 1, survivors byte-identical"
 else fail "drops" "rc $rc: $(tail -1 <<< "$out")"; fi
 
+# 4b. An idle backlog: every record already numbered when the drainer starts (all preloaded), every
+#     100th dropped before it ran. Those gaps (and the tail drop) are pre-start: reported on their
+#     own line with LOG_DROPS at start, no WARNING, rc 0. With DMA the same.
+mkbar bar4b $ID $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 30 "$TOOL" --fake-bar bar4b --fake-fifo recs --fake-drop-every 100 --fake-preload $N -o raw4b 2>&1); rc=$?
+mkbar dbar4b $ID $(printf '0x%04x0003' $MAJOR)
+out2=$(timeout 30 "$TOOL" --fake-bar dbar4b --fake-dma --fake-fifo recs --fake-drop-every 100 --fake-preload $N -o draw4b 2>&1); rc2=$?
+if [ $rc = 0 ] && [ $rc2 = 0 ] && cmp -s expect3 raw4b && cmp -s expect3 draw4b \
+   && grep -q "$((N / 100)) records were dropped before this drainer started (idle backlog: FIFO full; LOG_DROPS $((N / 100)) at start)" <<< "$out" \
+   && grep -q "gaps 0 (0 lost), LOG_CLEAR gaps 0, lost after the last record 0" <<< "$out" && ! grep -q WARNING <<< "$out" \
+   && grep -q "$((N / 100)) records were dropped before this drainer started" <<< "$out2" && ! grep -q WARNING <<< "$out2"; then
+  pass "pre-start backlog drops ($((N / 100))): own line, LOG_DROPS at start, rc 0 (PIO and DMA)"
+else fail "pre-start gaps" "rc $rc/$rc2: $(tail -2 <<< "$out") | $(tail -2 <<< "$out2")"; fi
+# a backlog with drops, and more drops while draining: the pre-start part is still not loss, the rest is (rc 1)
+mkbar bar4c $ID $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 30 "$TOOL" --fake-bar bar4c --fake-fifo recs --fake-drop-every 100 --fake-preload 5000 --fake-visible 50 --follow --duration 1.5 --interval-us 10 -o raw4c 2>&1); rc=$?
+if [ $rc = 1 ] && cmp -s expect3 raw4c && grep -q "50 records were dropped before this drainer started" <<< "$out" \
+   && grep -q "gaps 149 (149 lost), LOG_CLEAR gaps 0, lost after the last record 1 (LOG_SEQ $N), LOG_DROPS 50 -> 200 (+150)" <<< "$out"; then
+  pass "pre-start 50 + 150 while draining: 50 reported apart, 150 = gaps 149 + tail 1 = LOG_DROPS +150, rc 1"
+else fail "pre-start + during" "rc $rc: $(grep -E 'before this|records in' <<< "$out")"; fi
+
 # 5. --batch 1 (one record per LOG_COUNT read).
 run --fake-fifo recs --batch 1 -o raw4 > /dev/null 2>&1
 cmp -s recs raw4 && pass "--batch 1: byte-identical" || fail "--batch 1" "differs"
