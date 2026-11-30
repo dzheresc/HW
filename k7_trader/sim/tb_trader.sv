@@ -511,8 +511,10 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
                                    logq[0][255:224], logq[0][159:128], s0 + 4 + 2 * HLS));
             end
             rd(12'hE08, v);  if (v != 0) fail("LOG_DROPS after LOG_CLEAR");
+            // (the clk side is jammed by forcing clr_busy, which stops both the pop and the apply branch;
+            // forcing w_pop alone would re-apply the head write every cycle)
             // write FIFO overflow: jam the clk side, write 80 times, KILL last; KILL must still apply
-            force shell.w_pop = 1'b0;
+            force shell.clr_busy = 1'b1;
             for (int i = 0; i < 80; i++) wr(12'hE14, 200 + i);
             wr(12'hE10, 1);
             #1000;
@@ -520,7 +522,7 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
             rd(12'hE2C, v);  if (!v[1]) fail("STATUS write-lost bit not set");
             rd(12'hFD0, v);  if (v == 0) fail("WR_LOST is 0");
             $display("write FIFO overflow: %0d writes lost, KILL applied", v);
-            release shell.w_pop;
+            release shell.clr_busy;
             #20000;
             rd(12'hE14, v);  if (v < 200) fail($sformatf("USER read-back %0d", v));
             rd(12'hE10, v);  if (v != 1) fail("KILL read-back");
@@ -537,25 +539,25 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
             wr(par(0, 3), 50);  #5000;          // room to buy again (pos 10)
             rxq = {};
             wr(12'hE10, 1);  #2000;
-            force shell.w_pop = 1'b0;
+            force shell.clr_busy = 1'b1;
             wr(par(0, 0), 10092);               // new fv: no edge on ask 10094 / bid 10090
             wr(12'hE10, 0);
             #2000;
             if (shell.p_kill !== 1'b1) fail("KILL released ahead of a queued write");
             begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(5, 2, m)); end
             expect_none("KILL release overtaking a queued fv write");
-            release shell.w_pop;
+            release shell.clr_busy;
             #5000;
             if (shell.p_kill !== 1'b0) fail("KILL not released after the queue drained");
             begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(6, 2, m)); end
             expect_none("new fv applied before the release");
             // 20 engage / release pairs inside one backlog (more than a 4-bit sequence holds):
             // engaged throughout, released only when the last KILL=0 is applied
-            force shell.w_pop = 1'b0;
+            force shell.clr_busy = 1'b1;
             for (int i = 0; i < 20; i++) begin wr(12'hE10, 1); wr(12'hE10, 0); end
             #1000;
             if (shell.p_kill !== 1'b1) fail("KILL released inside a backlog of 20 engage/release pairs");
-            release shell.w_pop;
+            release shell.clr_busy;
             #5000;
             if (shell.p_kill !== 1'b0) fail("KILL not released after 20 pairs");
         end
