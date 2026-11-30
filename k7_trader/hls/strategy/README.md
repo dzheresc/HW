@@ -303,7 +303,8 @@ R3's integration found two bugs that only the deployed `ap_ctrl_none` RTL had. C
 - `syn.rtl.reset=state`, and no busy-wait loop.
 
 **Results:**
-- `./run.sh regress` PASS: 3 × 300k, now at 2^60, co-sim, latency co-sim, RTL check 4000 events.
+- `./run.sh regress` PASS: 3 × 300k, now at 2^60, co-sim, latency co-sim, RTL check 4000 events at
+  37f45ac/6f64db1 (now 20000 isolated + 20000 stress, see below).
 - Firing `'Q'` event: 16 cycles (12 before). The order write is still 6 FSM states after the input
   read.
 - csynth: 20.2k LUT, slack +0.09 ns (est.).
