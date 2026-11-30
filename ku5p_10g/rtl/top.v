@@ -1,3 +1,4 @@
+`include "mb_layout.vh"
 // KU5P board: ku5p_10g = ku5p_pcie (PCIe endpoint 10ee:9021, BAR0 4 KB, config-flash SPI master,
 // REBOOT register, ID "KUPC", so `fpgaflash -b ku5p` keeps working) plus 4 x 10GBASE-R on the
 // QSFP28 cage (qsfp10g.v, registers at 0xC00, see q_regs below).
@@ -50,9 +51,14 @@ module top #(
 );
   localparam NDW = DATA_W / 32;
 `ifdef DUAL_QSPI
-  localparam [31:0] FEAT = 32'hB;   // [0] second flash, [1] reboot, [3] QSFP 4x10G
+  localparam [31:0] FEAT = 32'hF;   // [0] second flash, [1] reboot, [2] MultiBoot, [3] QSFP 4x10G
 `else
-  localparam [31:0] FEAT = 32'hA;   // [1] reboot, [3] QSFP 4x10G (registers at 0xC00)
+  localparam [31:0] FEAT = 32'hE;   // [1] reboot, [2] MultiBoot, [3] QSFP 4x10G (registers at 0xC00)
+`endif
+`ifdef MB_UPDATE
+  localparam [31:0] VERSION = 32'h000A0005;   // MultiBoot update-slot test image (same RTL as the golden)
+`else
+  localparam [31:0] VERSION = 32'h000A0004;   // golden: v3 (0x000A0003) + MultiBoot reboot targets / BOOTSTS
 `endif
 
   // ---------------- clocks / resets ----------------
@@ -210,13 +216,16 @@ module top #(
                              user_lnk_up, neg_width, 2'b00, cur_speed, 2'b00, ltssm};
 
   // user_clk is 250 MHz here: reset SCK half period 8 -> 15.6 MHz (as on the K7)
-  spi_regs #(.ID(32'h4B555043), .VERSION(32'h000A0003), .FEAT(FEAT), .HALF_RESET(8'd8)) regs (
+  wire [1:0]  reboot_sel;  wire bs_rd;
+  wire [31:0] bootsts, bootinfo;
+  spi_regs #(.ID(32'h4B555043), .VERSION(VERSION), .FEAT(FEAT), .HALF_RESET(8'd8)) regs (
     .clk(user_clk), .rst(por),
     .req(r_req), .we(r_we), .addr(r_addr), .wdata(r_wdata), .ack(bus_ack), .rdata(spi_rdata),
     .link_status(link_status),
     .dbg0(dbg0), .dbg1(pio_dw0), .dbg2(pio_dw2),
     .spi_sck(spi_sck), .spi_cs_n(spi_cs_n), .spi_mosi(spi_mosi), .spi_miso(spi_miso),
-    .spi_sel(spi_sel), .busy_o(spi_busy), .reboot_go(reboot_go)
+    .spi_sel(spi_sel), .busy_o(spi_busy), .reboot_go(reboot_go), .reboot_sel(reboot_sel), .bs_rd(bs_rd),
+    .bootsts(bootsts), .bootinfo(bootinfo), .mbaddr(`MB_UPDATE_ADDR)
   );
 
   // ---------------- primary flash via STARTUPE3 ----------------
@@ -241,7 +250,11 @@ module top #(
   // ---------------- reboot from flash (IPROG via ICAPE3, clocked by CFGMCLK ~50 MHz) ----------------
   wire icap_clk;
   BUFG cfgmclk_bufg (.I(cfgmclk), .O(icap_clk));
-  fpga_reboot #(.FAMILY("USP")) reboot (.clk(user_clk), .go(reboot_go), .icap_clk(icap_clk), .busy());
+  // BOOT: WBSTAR 0 (golden), UPDT: the update slot, GOLD: the golden (= BOOT in the golden-first layout)
+  fpga_reboot #(.FAMILY("USP"), .WBSTAR(`MB_GOLDEN_ADDR), .WBSTAR_UPDATE(`MB_UPDATE_ADDR),
+                .WBSTAR_GOLDEN(`MB_GOLDEN_ADDR)) reboot (
+    .clk(user_clk), .go(reboot_go), .sel(reboot_sel), .rd_go(bs_rd), .icap_clk(icap_clk), .busy(),
+    .bootsts(bootsts), .bootsts_info(bootinfo));
 
   reg miso0_q;
   always @(posedge user_clk) miso0_q <= sdi[1];

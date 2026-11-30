@@ -62,7 +62,8 @@ set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]
 ## Reboot (IPROG) logic runs on STARTUPE3 CFGMCLK (nominal 50 MHz, constrained with margin)
 create_clock -period 16.000 -name cfgmclk [get_pins startup/CFGMCLK]
 # (clock groups: at the end of the file, after the QSFP clock exists)
-# The only crossing into cfgmclk is the sticky reboot request into a 3-flop synchronizer.
+# Crossings: the sticky reboot request (3-flop synchronizer) and its target select (captured with it, static
+# afterwards) into cfgmclk; the BOOTSTS done flag (2-flop synchronizer) and the static BOOTSTS values back.
 set_false_path -to [get_cells {reboot/req_s_reg[0]}]
 
 ## QSFP28 on GTY quad 227 (schematic sheet 11: connector Rx1..4 / Tx1..4 -> MGT227 channel 0..3,
