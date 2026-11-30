@@ -189,6 +189,9 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
         if (HLS && n_kparam - p0 != writes) fail($sformatf("%s: %0d KILL S_PARAM records for %0d writes", what, n_kparam - p0, writes));
     endtask
 
+    // a parameter beat pushed into a full FIFO is lost (the core's copy would differ from the shell's)
+    always @(posedge shell.clk) if (shell.pf_push & ~shell.u_pf.room) fail("parameter beat pushed into a full FIFO");
+
     int oe_next = 2;
     task automatic ack(input int tok, input [15:0] sym);
         automatic bq_t pl = hdr(16'h454F, 1, oe_next, 1, 0, 2, 48'h5000 + tok);
@@ -558,7 +561,7 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
             #1000;
             if (shell.p_kill !== 1'b1) fail("KILL released inside a backlog of 20 engage/release pairs");
             release shell.clr_busy;
-            #5000;
+            #20000;                             // 40 KILL beats, each re-evaluating every symbol in the core
             if (shell.p_kill !== 1'b0) fail("KILL not released after 20 pairs");
         end
 

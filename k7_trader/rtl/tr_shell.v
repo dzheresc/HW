@@ -78,9 +78,9 @@ module tr_shell #(
     // parameter writes for the core: {id, sym, value}
     reg         pf_push = 1'b0;
     reg  [47:0] pf_d = 48'd0;
-    wire        pf_room, pf_valid, pf_ready;
+    wire        pf_room, pf_valid, pf_ready;   // pf_room: >= 2 free, as pf_push is registered
     wire [47:0] pf_q;
-    tr_lfifo #(.W(48), .AW(3)) u_pf (.clk(clk), .rst(rst), .push(pf_push), .d(pf_d), .room(pf_room),
+    tr_lfifo #(.W(48), .AW(3)) u_pf (.clk(clk), .rst(rst), .push(pf_push), .d(pf_d), .room(), .room2(pf_room),
         .valid(pf_valid), .q(pf_q), .pop(pf_ready));
 
     // ---------------- dgram ids ----------------
