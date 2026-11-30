@@ -30,7 +30,9 @@ st.log_opts.copies = false;                       // leave the message copies to
 ```
 
 `out.orders` holds the IOC `'O'` messages to send. `out.log` holds the component-2 log records. The
-transport fills in `log_seq`, `dgram_id`, the peer address and the tick-to-trade `aux` of the OE-out copy.
+transport fills in `log_seq`, `dgram_id` (the datagram's for message copies; for every other record the input
+datagram being processed, 0 for a parameter write, as the K7 core wrapper does), the peer address and the
+tick-to-trade `aux` of the OE-out copy.
 
 ## Rules
 
