@@ -317,6 +317,43 @@ want=$([ $COMP = 1 ] && echo 5 || echo 7)
 if [ $rc = 0 ] && [ "$ok" = "$want" ] && cmp -s bar4 bar4.before; then pass "--stats: counters by name, read-only"
 else fail "--stats" "rc $rc, $ok/$want: $out"; fi
 
+# 12. Log DMA (logdma.md) against the fake BAR's DMA model (--fake-dma): a 2 x 4 KB ring (128
+#     records) unless said otherwise, so 20000 records wrap it ~150 times and the fake stalls on a
+#     full ring until the tool gives space back through LDMA_TAIL.
+mkbar dbar $ID $(printf '0x%04x0003' $MAJOR)
+out=$(run --fake-fifo recs -o /dev/null 2>&1); rc=$?
+out2=$(run --fake-fifo recs --transport dma -o /dev/null 2>&1); rc2=$?
+if [ $rc = 0 ] && grep -q 'transport PIO$' <<< "$out" && [ $rc2 = 2 ] && grep -q 'has no log DMA' <<< "$out2"; then
+  pass "DMA: auto on a v1 card is PIO; --transport dma refused there"
+else fail "DMA v1 card" "rc $rc/$rc2: $(head -1 <<< "$out") | $out2"; fi
+out=$(timeout 30 "$TOOL" --fake-bar dbar --fake-dma --fake-fifo recs -o draw1 2>&1); rc=$?
+if [ $rc = 0 ] && cmp -s recs draw1 && grep -q 'transport DMA, ring 2 x 4 KB$' <<< "$out" && grep -q "$N records.*gaps 0" <<< "$out" \
+   && [ "$(reg dbar 0x100)" = 0x0 ] && [ "$(reg dbar 0x12c)" = $(printf '0x%x' $((N * 64 % 4294967296))) ]; then
+  pass "DMA: $N records through a 128-record ring byte-identical, EN 0 and TAIL = all bytes at the end"
+else fail "DMA drain" "rc $rc, CTRL $(reg dbar 0x100), TAIL $(reg dbar 0x12c): $(tail -2 <<< "$out")"; fi
+out=$(timeout 30 "$TOOL" --fake-bar dbar --fake-dma --fake-fifo recs --fake-visible 7 --fake-dma-burst 5 --follow --duration 1.5 --interval-us 10 -o draw2 2>&1); rc=$?
+cmp -s recs draw2 && [ $rc = 0 ] && pass "DMA: trickle (7 arrive, 5 moved per poll) with --follow: byte-identical" || fail "DMA trickle" "rc $rc: $(tail -1 <<< "$out")"
+out=$(timeout 30 "$TOOL" --fake-bar dbar --fake-dma --fake-fifo recs --fake-ring-shift 16 --fake-ring-blocks 3 --decode -o draw3 2>&1 > ddec3); rc=$?
+if [ $rc = 0 ] && cmp -s recs draw3 && cmp -s dec1 ddec3; then pass "DMA: 3 x 64 KB ring (not a power of 2): raw and decode identical to PIO"
+else fail "DMA 3 x 64 KB" "rc $rc: $(tail -1 <<< "$out")"; fi
+mkbar dbar4 $ID $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 30 "$TOOL" --fake-bar dbar4 --fake-dma --fake-fifo recs --fake-drop-every 100 --fake-visible 50 --follow --duration 1.5 --interval-us 10 -o draw4 2>&1); rc=$?
+d=$((N / 100))
+if [ $rc = 1 ] && cmp -s expect3 draw4 && grep -q "gaps $((d - 1)) ($((d - 1)) lost), LOG_CLEAR gaps 0, lost after the last record 1 (LOG_SEQ $N), LOG_DROPS 0 -> $d (+$d)" <<< "$out"; then
+  pass "DMA: drops = log_seq gaps + the tail drop seen via LOG_SEQ after the stop, rc 1"
+else fail "DMA drops" "rc $rc: $(tail -1 <<< "$out")"; fi
+mkbar dbar5 $ID $(printf '0x%04x0003' $MAJOR) $MAGIC 5
+out=$(timeout 30 "$TOOL" --fake-bar dbar5 --fake-dma --fake-fifo recs --fake-preload 1000 --clear -o draw5 2>&1); rc=$?
+if [ $rc = 0 ] && cmp -s expect7 draw5 && grep -q 'LOG_DROPS 0,' <<< "$out"; then pass "DMA: --clear before the DMA starts: as PIO"
+else fail "DMA --clear" "rc $rc: $(tail -1 <<< "$out")"; fi
+out=$(timeout 10 "$TOOL" --fake-bar dbar --fake-dma --stats 2>&1); rc=$?
+out2=$(timeout 10 "$TOOL" --fake-bar dbar --stats 2>&1)
+if [ $rc = 0 ] && grep -q '^LDMA *off, 3 x 64 KB, head 0, tail 1280000, ' <<< "$out" && grep -q '^LDMA *none' <<< "$out2"; then pass "DMA: --stats shows the LDMA block (or none)"
+else fail "DMA --stats" "$out | $out2"; fi
+out=$(timeout 10 "$TOOL" --fake-bar dbar --ring-mb 3 2>&1); rc=$?
+out2=$(timeout 10 "$TOOL" --fake-bar dbar --transport fast 2>&1); rc2=$?
+[ $rc = 2 ] && [ $rc2 = 2 ] && pass "DMA: bad --ring-mb / --transport refused" || fail "DMA options" "rc $rc/$rc2"
+
 # 11. Optional: a real log of this component (e.g. exsim's), pushed through the fake FIFO.
 if [ -n "$REAL" ]; then
   head -c $((64 * 200000)) "$REAL" > real
