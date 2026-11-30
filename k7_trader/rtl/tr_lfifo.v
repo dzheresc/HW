@@ -16,8 +16,11 @@ module tr_lfifo #(
 );
     (* ram_style = "distributed" *) reg [W-1:0] mem [0:(1<<AW)-1];
     reg [AW:0] wp = 0, rp = 0;
-    assign room  = (wp - rp) != (1 << AW);
-    assign room2 = (wp - rp) < (1 << AW) - 1;
+    // the fill count at the pointers' own width: `wp - rp` against the 32-bit `1 << AW` would be a
+    // 32-bit difference, wrong once wp has wrapped and rp not (room 1 while full, room2 0 while not)
+    wire [AW:0] cnt = wp - rp;
+    assign room  = cnt != (1 << AW);
+    assign room2 = cnt < (1 << AW) - 1;
     assign valid = wp != rp;
     assign q     = mem[rp[AW-1:0]];
     always @(posedge clk) begin

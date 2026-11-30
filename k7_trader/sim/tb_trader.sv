@@ -192,6 +192,31 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
     // a parameter beat pushed into a full FIFO is lost (the core's copy would differ from the shell's)
     always @(posedge shell.clk) if (shell.pf_push & ~shell.u_pf.room) fail("parameter beat pushed into a full FIFO");
 
+    // tr_lfifo room / room2 against a fill count at the pointers' own width, every cycle, for the
+    // parameter FIFO (8 deep) and the six log source FIFOs (16 deep); coverage: each filled after a
+    // pointer wrap, and the log sources' pushes into a full FIFO (they count in LOG_DROPS)
+    bit pf_wrapped = 0, pf_hi = 0;  int lf_full_push = 0;  bit [5:0] lf_wrapped = 0, lf_full = 0;
+    always @(posedge shell.clk) begin
+        automatic bit [3:0] c = shell.u_pf.wp - shell.u_pf.rp;
+        if (shell.u_pf.room !== (c != 4'd8) || shell.u_pf.room2 !== (c < 4'd7))
+            fail($sformatf("param FIFO count %0d: room %b room2 %b", c, shell.u_pf.room, shell.u_pf.room2));
+        if (shell.u_pf.wp[3]) pf_wrapped = 1;
+        if (pf_wrapped && c >= 4'd7) pf_hi = 1;
+    end
+    genvar lg;
+    generate for (lg = 0; lg < 6; lg++) begin : g_lf
+        always @(posedge shell.clk) begin
+            automatic bit [4:0] c = shell.u_log.src[lg].f.wp - shell.u_log.src[lg].f.rp;
+            if (shell.u_log.src[lg].f.room !== (c != 5'd16))
+                fail($sformatf("log source %0d count %0d: room %b", lg, c, shell.u_log.src[lg].f.room));
+            if (shell.u_log.src[lg].f.wp[4]) lf_wrapped[lg] = 1;
+            if (lf_wrapped[lg] && c == 5'd16) lf_full[lg] = 1;
+            if (shell.u_log.push[lg] && c == 5'd16) lf_full_push++;
+        end
+    end endgenerate
+    int n_pbeat = 0;
+    always @(posedge shell.clk) if (shell.pf_valid & shell.pf_ready) n_pbeat++;
+
     int oe_next = 2;
     task automatic ack(input int tok, input [15:0] sym);
         automatic bq_t pl = hdr(16'h454F, 1, oe_next, 1, 0, 2, 48'h5000 + tok);
@@ -599,6 +624,47 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
         wr(12'hE10, 0);
         for (int s = 0; s < 4; s++) expect_order("B", s, 10094, 5, $sformatf("burst %0d of 4", s + 1));
         expect_none("burst: only four");
+
+        // fill the parameter FIFO: the core sees it empty while 12 parameter writes arrive; the FIFO
+        // stops at 7 (room2), the rest wait in the write queue; then all 12 beats arrive, in order
+        begin
+            automatic int b0 = n_pbeat;
+            force shell.pf_valid = 1'b0;
+            for (int i = 0; i < 12; i++) wr(par(2, 1), 4 + (i % 2));     // edge 4, 5, 4, ...: no fills
+            #3000;
+            if (n_pbeat != b0) fail("parameter beats taken while the core saw an empty FIFO");
+            release shell.pf_valid;
+            #10000;
+            if (n_pbeat - b0 != 12) fail($sformatf("parameter FIFO fill: %0d beats for 12 writes", n_pbeat - b0));
+            if (!pf_hi) fail("parameter FIFO never filled after a pointer wrap");
+        end
+        // fill the log source FIFOs: tr_log stops popping while MD comes in (the RX path waits for room in
+        // sources 0/1) and bad datagrams are dropped (tr_rx's records, source 4, are pushed regardless);
+        // records that find their source FIFO full are dropped and counted in LOG_DROPS, nothing is overwritten
+        begin
+            automatic int d0, fp0 = lf_full_push;
+            rd(12'hE08, v);  d0 = v;
+            force shell.u_log.pop = '0;
+            for (int i = 0; i < 8; i++) begin
+                bq_t m[$];
+                for (int s = 0; s < 4; s++) m.push_back(msg_q(s, 10090, 20, 10110, 30));   // no edge
+                send(md(9 + i, 2, m));
+            end
+            // tr_rx logs a record per dropped datagram without backpressure (source 4): overflow it
+            for (int i = 0; i < 24; i++) begin
+                bq_t m[$];  m.push_back(msg_q(0, 10090, 20, 10110, 30));
+                send(md(17, 2, m, 0, 3));                                        // bad version
+            end
+            #2000;
+            release shell.u_log.pop;
+            #5000;
+            rd(12'hE08, v);
+            if (lf_full == 0) fail("no log source FIFO filled after a pointer wrap");
+            if (lf_full_push - fp0 == 0) fail("log stall: no record found its source FIFO full");
+            if (v - d0 != lf_full_push - fp0)
+                fail($sformatf("log stall: LOG_DROPS +%0d, pushes into a full source FIFO %0d", v - d0, lf_full_push - fp0));
+            $display("log source FIFOs full after a wrap: %b, %0d records dropped and counted", lf_full, lf_full_push - fp0);
+        end
 
         if (errors == 0) $display("TEST PASSED");
         else $display("TEST FAILED (%0d errors)", errors);
