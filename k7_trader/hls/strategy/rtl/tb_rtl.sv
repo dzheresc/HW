@@ -65,6 +65,34 @@ module tb_rtl;
     log_r = ($urandom(seed) % 10) >= 3; seed = seed + 1;
   end
 
+  // ---- latency (isolated mode only; reported, not checked) ----
+  // lat: cycles from the read handshake edge of an input that fires to the edge that raises orders_TVALID.
+  // occ: cycles from the read handshake edge to the edge where the FSM is back in its idle state 1 (state 2 reads,
+  // so back-to-back events are occ + 1 cycles apart), per class: 0 param, 1 'Q' that fires, 2 'Q' that does not,
+  // 3 other MD ('A'/'X'/'E'...), 4 OE response.
+  realtime t_rd; integer lat_pend = 0, occ_pend = 0, cls = 0, x;
+  integer l_n = 0, l_min = 1 << 30, l_max = 0, l_sum = 0;
+  integer o_n [0:4], o_min [0:4], o_max [0:4], o_sum [0:4];
+  initial for (x = 0; x < 5; x = x + 1) begin o_n[x] = 0; o_min[x] = 1 << 30; o_max[x] = 0; o_sum[x] = 0; end
+  always @(negedge clk) if (!stress) begin
+    if (lat_pend && ord_v) begin
+      x = $rtoi(($realtime - 3.1 - t_rd) / 6.2 + 0.5); lat_pend = 0;
+      l_n = l_n + 1; l_sum = l_sum + x; if (x < l_min) l_min = x; if (x > l_max) l_max = x;
+    end
+    if (occ_pend && dut.ap_CS_fsm[0]) begin
+      x = $rtoi(($realtime - 3.1 - t_rd) / 6.2 + 0.5); occ_pend = 0;
+      o_n[cls] = o_n[cls] + 1; o_sum[cls] = o_sum[cls] + x; if (x < o_min[cls]) o_min[cls] = x; if (x > o_max[cls]) o_max[cls] = x;
+    end
+  end
+  task report_latency;
+    begin
+      if (l_n) $display("LAT read->order TVALID: n %0d min %0d max %0d mean %0.2f cycles", l_n, l_min, l_max, 1.0 * l_sum / l_n);
+      for (x = 0; x < 5; x = x + 1) if (o_n[x])
+        $display("OCC %s: n %0d min %0d max %0d mean %0.2f cycles", x == 0 ? "param   " : x == 1 ? "Q fires " :
+                 x == 2 ? "Q no fire" : x == 3 ? "other MD" : "OE resp ", o_n[x], o_min[x], o_max[x], 1.0 * o_sum[x] / o_n[x]);
+    end
+  endtask
+
   integer fd, r, i, k, e, errors = 0;
   reg [8*64-1:0] vecfile;
   reg [8*2-1:0] tok;
@@ -139,6 +167,8 @@ module tb_rtl;
         if (e_isp[e]) begin prm_d = e_w[e][47:0]; prm_v = 1; end else begin in_d = e_w[e]; in_v = 1; end
         @(posedge clk);
         while (!(e_isp[e] ? prm_r : in_rd)) @(posedge clk);
+        t_rd = $realtime; occ_pend = 1; lat_pend = !e_isp[e] && e_no[e] > 0;
+        cls = e_isp[e] ? 0 : !e_w[e][384] ? 4 : e_w[e][7:0] != "Q" ? 3 : e_no[e] > 0 ? 1 : 2;
         @(negedge clk); prm_v = 0; in_v = 0;
         repeat (WIN) @(posedge clk);
         if (ngo - o_base != e_no[e] || ngl - l_base != e_nl[e]) begin
@@ -160,6 +190,7 @@ module tb_rtl;
         check_caps;
         if (errors) begin $display("input: %s %h", e_isp[e] ? "P" : "I", e_w[e]); $display("FAIL (%0d errors)", errors); $finish; end
       end
+      report_latency;
       $display("PASS: %0d events, ap_ctrl_none RTL == model (isolated)", ne);
     end else begin
       // ---- stress: back to back, backpressure, param + input offered together ----

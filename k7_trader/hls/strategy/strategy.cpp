@@ -26,8 +26,10 @@ static bool tdis[NSYM];               // timed out: disabled until the next enab
 // from these; a 'Q''s reserved bytes are 0 on the wire (protocol.md), so the rebuilt message equals the received one.
 static ap_uint<200> top[NSYM];
 static bool known[NSYM];
-// position per symbol, 64-bit, packed (symbol s at [64s +: 64]); kept packed like the edges, see fill()
-static ap_uint<256> pos64_pk;
+// position and realised edge of buys / sells per symbol, 64-bit two's complement. Separate per-symbol registers,
+// written only at the single fill site (see the OE path), so each has its own load enable; the status ports are
+// their concatenation.
+static ap_int<64> pos64[NSYM], eb[NSYM], es[NSYM];
 // max_pos - pos (buy room) and max_pos + pos (sell room), kept up to date at every max_pos write and fill, so
 // the 'Q' path has no 64-bit add
 static ap_int<64> room_b[NSYM], room_s[NSYM];
@@ -47,15 +49,9 @@ static ap_uint<64> window;
 static ap_uint<32> in_window;
 static ap_uint<32> next_token = 1;
 static ap_uint<32> cnt_timeouts, cnt_late, cnt_unmatched;
-// the status outputs as packed registers, updated where they change (a fill) and copied to the ports at the end of
-// every event (packing pos / eb / es there made HLS load all 12 values into wide registers with one high-fanout
-// enable, the OOC critical path; the ports are written every event so co-sim sees them per transaction)
-static ap_uint<128> pos_pk;
-static ap_uint<256> eb_pk, es_pk;
 
 
 struct Glob { bool kill; ap_uint<16> user; ap_uint<32> rate; ap_uint<64> ack_ns; };
-struct Status { ap_uint<128>* pos_o; ap_uint<256>* eb_o; ap_uint<256>* es_o; ap_uint<32>* n_to; ap_uint<32>* n_late; ap_uint<32>* n_unm; };
 
 static void log_put(hls::stream<log_word>& lg, ap_uint<8> kind, ap_uint<16> code, ap_uint<32> w20,
                     ap_uint<16> w24, ap_uint<32> aux, msg_t m) {
@@ -67,7 +63,7 @@ static void log_put(hls::stream<log_word>& lg, ap_uint<8> kind, ap_uint<16> code
 }
 
 // The 4 compares run in parallel; the rare hits are handled (and logged in symbol order) after.
-static void check_timeouts(const Glob& g, hls::stream<log_word>& lg, ap_uint<64> now, Status& o) {
+static void check_timeouts(const Glob& g, hls::stream<log_word>& lg, ap_uint<64> now) {
 #pragma HLS INLINE
   ap_uint<NSYM> hit = 0;
   for (int s = 0; s < NSYM; s++) {
@@ -89,11 +85,14 @@ static void check_timeouts(const Glob& g, hls::stream<log_word>& lg, ap_uint<64>
 
 // One evaluation of symbol s against its last known top: one ev beat, a 0x10 record when it fires or the
 // reason changed since the last record for s, and maybe one order.
+// For a 'Q' (auxv), tq is its new top: stored here, in the evaluation, and used directly.
 static void evaluate(const Glob& g, int s, ap_uint<64> now, ap_uint<64> now_ms, ap_uint<32> aux, bool auxv,
-                     hls::stream<ord_word>& orders, hls::stream<log_word>& lg, hls::stream<ev_word>& ev) {
+                     ap_uint<200> tq, hls::stream<ord_word>& orders, hls::stream<log_word>& lg,
+                     hls::stream<ev_word>& ev) {
 #pragma HLS INLINE
   ap_uint<32> fv = p_fv[s];
-  ap_uint<200> tp = top[s];
+  ap_uint<200> tp = auxv ? tq : top[s];
+  top[s] = tp;
   ap_uint<8> flags = tp(7, 0);
   ap_uint<32> bid_px = tp(39, 8), bid_qty = tp(71, 40), ask_px = tp(103, 72), ask_qty = tp(135, 104);
   msg_t t = 0;  // the 'Q' as received
@@ -125,21 +124,21 @@ static void evaluate(const Glob& g, int s, ap_uint<64> now, ap_uint<64> now_ms, 
   // the model updates the window when the rate check is reached (position limit passed)
   if (code == D_RATE || code == D_FIRED) { win_ok = true; window = now_ms; in_window = inw; }
   ev.write(code);
-  msg_t rec_msg = code == D_UNKNOWN ? msg_t(0) : t;
   ap_uint<8> rec_side = (code == D_POS || code == D_RATE || code == D_FIRED) ? side_c : ap_uint<8>(0);
   ap_uint<32> rec_aux = (code == D_RATE || code == D_FIRED) ? ap_uint<32>(q(31, 0)) : ap_uint<32>(0);
+  // the order is built unconditionally and the record's msg is a select (no per-branch copy of a 256-bit value)
+  ap_uint<32> tok = next_token;
+  msg_t o = 0;
+  setf<0, 1>(o, 'O'); setf<1, 1>(o, side_c); setf<2, 1>(o, 1); setf<4, 2>(o, s); setf<6, 2>(o, g.user);
+  setf<8, 4>(o, tok); setf<12, 4>(o, buy ? ask_px : bid_px); setf<16, 4>(o, q(31, 0));
+  msg_t rec_msg = code == D_FIRED ? o : code == D_UNKNOWN ? msg_t(0) : t;
   if (code == D_FIRED) {
     in_window = inw + 1;
-    msg_t o = 0;
-    ap_uint<32> tok = next_token;
     next_token = next_token + 1 == 0 ? ap_uint<32>(1) : ap_uint<32>(next_token + 1);
-    setf<0, 1>(o, 'O'); setf<1, 1>(o, side_c); setf<2, 1>(o, 1); setf<4, 2>(o, s); setf<6, 2>(o, g.user);
-    setf<8, 4>(o, tok); setf<12, 4>(o, buy ? ask_px : bid_px); setf<16, 4>(o, q(31, 0));
     o_act[s] = true; o_tok[s] = tok; o_filled[s] = 0; o_sell[s] = !buy; o_sent[s] = now; o_fv[s] = fv;
     ord_word ow = 0;
     ow(255, 0) = o; ow(287, 256) = aux; ow[288] = auxv;
     orders.write(ow);  // the order first: the log record does not hold it up
-    rec_msg = o;
   }
   if (code == D_FIRED || code != last_dec[s]) {
     last_dec[s] = code;
@@ -147,58 +146,43 @@ static void evaluate(const Glob& g, int s, ap_uint<64> now, ap_uint<64> now_ms, 
   }
 }
 
-// every 'E' moves position and realised edge (fv: the order's, or the current one for an unmatched 'E').
-// The sums are 64-bit two's complement and wrap (architecture.md "Position and edge"): d * q is 34 x 34 bits,
-// truncated to 64, as the model's explicitly wrapping arithmetic. Only a stray 'E' with a huge qty gets there.
-static void fill(int s, bool sell, ap_uint<32> fv, msg_t m, hls::stream<log_word>& lg, Status& o) {
+// OE response for symbol k = sym (< NSYM). It only decides: which records to write and whether (and how) the
+// position moves. The caller writes the records and does the one fill (see the OE path in strategy()).
+struct OeAct {
+  bool pre_v; ap_uint<8> pre_kind; ap_uint<16> pre_code; ap_uint<32> pre_aux;  // record before the fill
+  bool fill; bool sell; ap_uint<32> fv;                                        // the fill ('E')
+  bool post_v;                                                                 // S_DONE after the fill
+};
+static OeAct oe_resp(int k, msg_t m, ap_uint<8> type, ap_uint<32> token) {
 #pragma HLS INLINE
-  ap_uint<32> q = fld<16, 4>(m), px = fld<12, 4>(m);
-  ap_int<34> d = sell ? ap_int<34>(ap_int<34>(px) - ap_int<34>(fv)) : ap_int<34>(ap_int<34>(fv) - ap_int<34>(px));
-  ap_int<64> e = ap_int<64>(d * ap_int<34>(q));
-  // new values in locals first; arrays and packed output registers are written from them
-  // position and edges: read-modify-write of one 64-bit slice of the packed registers, at a variable offset
-  // (a per-k unrolled loop here made HLS keep 256-bit branch copies with a high-fanout enable)
-  int lo64 = 64 * s, lo32 = 32 * s;
-  ap_int<64> op = pos64_pk.range(lo64 + 63, lo64);
-  ap_int<64> np = sell ? ap_int<64>(op - q) : ap_int<64>(op + q);
-  pos64_pk.range(lo64 + 63, lo64) = np;
-  room_b[s] = sell ? ap_int<64>(room_b[s] + q) : ap_int<64>(room_b[s] - q);
-  room_s[s] = sell ? ap_int<64>(room_s[s] - q) : ap_int<64>(room_s[s] + q);
-  pos_pk.range(lo32 + 31, lo32) = np(31, 0);
-  if (sell) es_pk.range(lo64 + 63, lo64) = ap_int<64>(es_pk.range(lo64 + 63, lo64)) + e;
-  else eb_pk.range(lo64 + 63, lo64) = ap_int<64>(eb_pk.range(lo64 + 63, lo64)) + e;
-  log_put(lg, K_STATE, S_POSITION, np(31, 0), s, q, m);
-}
-
-// OE response for symbol k (< NSYM), called with a constant k
-static void oe_resp(int k, msg_t m, ap_uint<8> type, ap_uint<32> token, ap_uint<16> sym, hls::stream<log_word>& log,
-                    Status& st_o) {
-#pragma HLS INLINE
-      bool exec = type == 'E';
-      bool live = o_act[k] && o_tok[k] == token;
-      bool late = !live && l_act[k] && l_tok[k] == token;
-      bool known_t = type == 'A' || exec || type == 'C' || type == 'J';
-      if (exec && !live && !late) {
-        // a fill that belongs to no known order still moves the position (its own side, the current fv)
-        ap_uint<8> es_c = fld<1, 1>(m);
-        log_put(log, K_ERR, E_UNMATCHED_FILL, token, sym, fld<16, 4>(m), m);
-        if (es_c == 'B' || es_c == 'S') fill(k, es_c == 'S', p_fv[k], m, log, st_o);
-      } else if (late && known_t) {
-        cnt_late++;
-        log_put(log, K_ERR, E_LATE, token, sym, exec ? ap_uint<32>(fld<16, 4>(m)) : ap_uint<32>(0), m);
-        if (exec) fill(k, l_sell[k], l_fv[k], m, log, st_o);
-        if (type == 'C' || type == 'J' || (exec && fld<28, 4>(m) == 0)) l_act[k] = false;
-      } else if (!live || !known_t) {
-        cnt_unmatched++;
-        log_put(log, K_ERR, E_UNMATCHED, token, sym, 0, m);
-      } else if (exec) {
-        o_filled[k] += fld<16, 4>(m);
-        fill(k, o_sell[k], o_fv[k], m, log, st_o);
-        if (fld<28, 4>(m) == 0) { log_put(log, K_STATE, S_DONE, token, sym, o_filled[k], m); o_act[k] = false; }
-      } else if (type == 'C' || type == 'J') {
-        log_put(log, K_STATE, S_DONE, token, sym, o_filled[k], m);
-        o_act[k] = false;
-      }
+  OeAct a = {false, 0, 0, 0, false, false, 0, false};
+  bool exec = type == 'E';
+  bool live = o_act[k] && o_tok[k] == token;
+  bool late = !live && l_act[k] && l_tok[k] == token;
+  bool known_t = type == 'A' || exec || type == 'C' || type == 'J';
+  ap_uint<32> q = fld<16, 4>(m);
+  if (exec && !live && !late) {
+    // a fill that belongs to no known order still moves the position (its own side, the current fv)
+    ap_uint<8> es_c = fld<1, 1>(m);
+    a.pre_v = true; a.pre_kind = K_ERR; a.pre_code = E_UNMATCHED_FILL; a.pre_aux = q;
+    a.fill = es_c == 'B' || es_c == 'S'; a.sell = es_c == 'S'; a.fv = p_fv[k];
+  } else if (late && known_t) {
+    cnt_late++;
+    a.pre_v = true; a.pre_kind = K_ERR; a.pre_code = E_LATE; a.pre_aux = exec ? q : ap_uint<32>(0);
+    a.fill = exec; a.sell = l_sell[k]; a.fv = l_fv[k];
+    if (type == 'C' || type == 'J' || (exec && fld<28, 4>(m) == 0)) l_act[k] = false;
+  } else if (!live || !known_t) {
+    cnt_unmatched++;
+    a.pre_v = true; a.pre_kind = K_ERR; a.pre_code = E_UNMATCHED; a.pre_aux = 0;
+  } else if (exec) {
+    o_filled[k] += q;
+    a.fill = true; a.sell = o_sell[k]; a.fv = o_fv[k];
+    if (fld<28, 4>(m) == 0) { a.post_v = true; o_act[k] = false; }
+  } else if (type == 'C' || type == 'J') {
+    a.pre_v = true; a.pre_kind = K_STATE; a.pre_code = S_DONE; a.pre_aux = o_filled[k];
+    o_act[k] = false;
+  }
+  return a;
 }
 
 void strategy(hls::stream<in_word>& in, hls::stream<prm_word>& prm, hls::stream<ord_word>& orders,
@@ -242,6 +226,9 @@ void strategy(hls::stream<in_word>& in, hls::stream<prm_word>& prm, hls::stream<
 #pragma HLS ARRAY_PARTITION variable=known type=complete
 #pragma HLS ARRAY_PARTITION variable=room_b type=complete
 #pragma HLS ARRAY_PARTITION variable=room_s type=complete
+#pragma HLS ARRAY_PARTITION variable=pos64 type=complete
+#pragma HLS ARRAY_PARTITION variable=eb type=complete
+#pragma HLS ARRAY_PARTITION variable=es type=complete
 #pragma HLS ARRAY_PARTITION variable=last_dec type=complete
 #pragma HLS ARRAY_PARTITION variable=o_act type=complete
 #pragma HLS ARRAY_PARTITION variable=o_tok type=complete
@@ -269,7 +256,6 @@ void strategy(hls::stream<in_word>& in, hls::stream<prm_word>& prm, hls::stream<
 #endif
   ap_uint<64> now = now_ns, ms = now_ms;  // latched once per event
   Glob g = {kill_sw, user_id, rate, ack_ns};  // the globals, read once; a param write updates g and the statics
-  Status st_o = {pos_o, eb_o, es_o, n_timeouts, n_late, n_unmatched};
   // Evaluations requested by this event, done once at the end: one call site, a constant symbol index per
   // unrolled instance. Calling evaluate() from three branches with a variable symbol index made HLS keep
   // branch-local copies of the per-symbol state, which in the ap_ctrl_none RTL were stale or never loaded
@@ -277,12 +263,20 @@ void strategy(hls::stream<in_word>& in, hls::stream<prm_word>& prm, hls::stream<
   ap_uint<NSYM> evmask = 0;
   ap_uint<32> eaux = 0;
   bool eauxv = false;
+  // An OE response is handled after the evaluations (it never requests one), so its records and fill are not on
+  // the 'Q' path: HLS pads every arm of a branch to the length of the longest before the join.
+  bool is_oe = false;
+  msg_t m = 0;
+  ap_uint<8> type = 0;
+  ap_uint<16> sym = 0;
+  ap_uint<2> s = 0;
+  ap_uint<200> tq = 0;
   if (take_prm) {
     // ---- parameter write ----
     prm_word pw = prm.read();
     ap_uint<8> id = pw(7, 0), sym = pw(15, 8);
     ap_uint<32> v = pw(47, 16);
-    check_timeouts(g, log, now, st_o);
+    check_timeouts(g, log, now);
     bool per_sym = id >= P_FV && id <= P_ENABLE;
     bool global = id == P_KILL || id == P_USER || id == P_RATE || id == P_ACK;
     if ((!per_sym && !global) || (per_sym && sym >= NSYM)) {
@@ -306,9 +300,8 @@ void strategy(hls::stream<in_word>& in, hls::stream<prm_word>& prm, hls::stream<
             if (id == P_CLIP) p_clip[k] = v;
             if (id == P_MAXPOS) {
               p_maxpos[k] = v;
-              ap_int<64> pk = pos64_pk(64 * k + 63, 64 * k);
-              room_b[k] = ap_int<64>(v) - pk;
-              room_s[k] = ap_int<64>(v) + pk;
+              room_b[k] = ap_int<64>(v) - pos64[k];
+              room_s[k] = ap_int<64>(v) + pos64[k];
             }
             if (id == P_ENABLE) { p_enable[k] = v != 0; tdis[k] = false; }
           }
@@ -323,50 +316,81 @@ void strategy(hls::stream<in_word>& in, hls::stream<prm_word>& prm, hls::stream<
     }
   } else {
     in_word iw = in.read();
-    msg_t m = iw(255, 0);
+    m = iw(255, 0);
     ap_uint<64> rx_ts = iw(383, 320);  // tag = {rx_ts[63:0], peer_ip, peer_port, dgram_id}, MSB first
     ap_uint<16> flags = iw(399, 384);
-    ap_uint<8> type = fld<0, 1>(m);
-    ap_uint<16> sym = fld<4, 2>(m);
-    ap_uint<2> s = sym(1, 0);
-    check_timeouts(g, log, now, st_o);
+    type = fld<0, 1>(m);
+    sym = fld<4, 2>(m);
+    s = sym(1, 0);
+    check_timeouts(g, log, now);
     if (flags & IN_MD) {
       // ---- market data ----
       bool gap = flags & IN_GAP, ep = flags & IN_EPOCH;
-      if (gap || ep) {
-        for (int k = 0; k < NSYM; k++) {
+      if (gap || ep) log_put(log, K_STATE, S_TOPS_UNKNOWN, 0, 0, (gap ? 1 : 0) | (ep ? 2 : 0), 0);
+      // straight-line (no per-symbol branches: HLS gave each branch its own FSM state, all on the 'Q' path)
+      // the new top itself is stored by the evaluation (evaluate(), auxv)
+      bool isq = type == 'Q' && sym < NSYM;
+      tq(7, 0) = fld<1, 1>(m); tq(135, 8) = m(191, 64); tq(199, 136) = fld<24, 8>(m);
+      for (int k = 0; k < NSYM; k++) {
 #pragma HLS UNROLL
-          known[k] = false;
-        }
-        log_put(log, K_STATE, S_TOPS_UNKNOWN, 0, 0, (gap ? 1 : 0) | (ep ? 2 : 0), 0);
+        known[k] = (isq && k == s) || (known[k] && !gap && !ep);
       }
-      if (type == 'Q' && sym < NSYM) {
-        ap_uint<200> tq;
-        tq(7, 0) = fld<1, 1>(m); tq(135, 8) = m(191, 64); tq(199, 136) = fld<24, 8>(m);
-        for (int k = 0; k < NSYM; k++) {
-#pragma HLS UNROLL
-          if (k == s) { top[k] = tq; known[k] = true; }
-        }
-        evmask[s] = 1;
-        eaux = rx_ts(31, 0);
-        eauxv = true;
-      }
+      evmask = isq ? ap_uint<NSYM>(ap_uint<NSYM>(1) << s) : ap_uint<NSYM>(0);
+      eaux = rx_ts(31, 0);
+      eauxv = isq;
     } else {
-      // ---- OE response ----
-      ap_uint<32> token = fld<8, 4>(m);
-      if (sym >= NSYM) {
-        cnt_unmatched++;
-        log_put(log, K_ERR, E_UNMATCHED, token, sym, 0, m);
-      } else {
-        oe_resp(s, m, type, token, sym, log, st_o);
-      }
-      // 'A': nothing to record
+      is_oe = true;
     }
   }
+  if (evmask != 0) {  // one check for an event without evaluations (an OE response), not one per symbol
+    for (int k = 0; k < NSYM; k++) {
+#pragma HLS UNROLL
+      if (evmask[k]) evaluate(g, k, now, ms, eaux, eauxv, tq, orders, log, ev);
+    }
+  }
+  if (is_oe) {
+    // ---- OE response ----
+    // The branches only decide (oe_resp); the records and the fill are written once here, in a fixed order:
+    // [error / late / done record] [fill: position record] [S_DONE when the fill ends the order]. One fill site,
+    // so the position / edge registers have a single update and no per-branch copies.
+    ap_uint<32> token = fld<8, 4>(m), q = fld<16, 4>(m), px = fld<12, 4>(m);
+    OeAct a;
+    if (sym >= NSYM) {
+      cnt_unmatched++;
+      a = {true, K_ERR, E_UNMATCHED, 0, false, false, 0, false};
+    } else {
+      a = oe_resp(s, m, type, token);
+    }
+    if (a.pre_v) log_put(log, a.pre_kind, a.pre_code, token, sym, a.pre_aux, m);
+    // every 'E' moves position and realised edge (fv: the order's, or the current one for an unmatched 'E').
+    // The sums are 64-bit two's complement and wrap (architecture.md "Position and edge"): d * q is 34 x 34
+    // bits, truncated to 64, as the model's explicitly wrapping arithmetic. Straight-line selects, no per-symbol
+    // branches (each branch would be an FSM state).
+    ap_int<34> d = a.sell ? ap_int<34>(ap_int<34>(px) - ap_int<34>(a.fv))
+                          : ap_int<34>(ap_int<34>(a.fv) - ap_int<34>(px));
+    ap_int<64> e = ap_int<64>(d * ap_int<34>(q));
+    ap_int<64> op = pos64[s];
+    ap_int<64> np = a.sell ? ap_int<64>(op - q) : ap_int<64>(op + q);
+    for (int k = 0; k < NSYM; k++) {
+#pragma HLS UNROLL
+      bool hit = a.fill && k == s;
+      pos64[k] = hit ? np : pos64[k];
+      room_b[k] = hit ? (a.sell ? ap_int<64>(room_b[k] + q) : ap_int<64>(room_b[k] - q)) : room_b[k];
+      room_s[k] = hit ? (a.sell ? ap_int<64>(room_s[k] - q) : ap_int<64>(room_s[k] + q)) : room_s[k];
+      es[k] = hit && a.sell ? ap_int<64>(es[k] + e) : es[k];
+      eb[k] = hit && !a.sell ? ap_int<64>(eb[k] + e) : eb[k];
+    }
+    if (a.fill) log_put(log, K_STATE, S_POSITION, np(31, 0), sym, q, m);
+    if (a.post_v) log_put(log, K_STATE, S_DONE, token, sym, o_filled[s], m);
+    // 'A': nothing to record
+  }
+  ap_uint<128> po; ap_uint<256> bo, so;
   for (int k = 0; k < NSYM; k++) {
 #pragma HLS UNROLL
-    if (evmask[k]) evaluate(g, k, now, ms, eaux, eauxv, orders, log, ev);
+    po(32 * k + 31, 32 * k) = pos64[k](31, 0);
+    bo(64 * k + 63, 64 * k) = eb[k];
+    so(64 * k + 63, 64 * k) = es[k];
   }
-  *pos_o = pos_pk; *eb_o = eb_pk; *es_o = es_pk;
+  *pos_o = po; *eb_o = bo; *es_o = so;
   *n_timeouts = cnt_timeouts; *n_late = cnt_late; *n_unmatched = cnt_unmatched;
 }
