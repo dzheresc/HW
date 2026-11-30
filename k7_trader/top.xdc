@@ -86,8 +86,9 @@ set_property BITSTREAM.CONFIG.SPI_BUSWIDTH 4 [current_design]
 set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]
 
 ## k7_trader: the KILL engage sequence crosses user_clk -> TX PCS clock Gray-coded (tr_shell.v);
-## the async clock groups leave it unconstrained, so bound its skew to one TX PCS clock period.
-set_bus_skew -from [get_cells trader/u_eseq_g_reg[*]] -to [get_cells trader/eg_s1_reg[*]] 6.000
+## the async clock groups leave it unconstrained, so bound its skew to min(source, destination period):
+## a Gray count steps once per source clock (user_clk, 4.0 ns), so 4.000 (as eth_cdc.tcl, xpm_cdc_gray).
+set_bus_skew -from [get_cells trader/u_eseq_g_reg[*]] -to [get_cells trader/eg_s1_reg[*]] 4.000
 ## The lost-write capture (offset / value / count for the 0x30/0x0120 record) is read in the TX PCS
 ## clock after a toggle sync; bound its skew the same way.
 set_bus_skew -from [get_cells {trader/u_lost_reg[*] trader/u_lost_a_reg[*] trader/u_lost_v_reg[*]}] -to [get_cells trader/m_rec_reg[*]] 6.000
