@@ -4,3 +4,4 @@ xsim.dir/
 *.log
 *.jou
 *.pb
+vectors_stress.txt

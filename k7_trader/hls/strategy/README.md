@@ -299,3 +299,47 @@ R3's integration found two bugs that only the deployed `ap_ctrl_none` RTL had. C
 - csynth: 20.2k LUT, slack +0.09 ns (est.).
 - OOC with the tightened setup: **WNS +0.208 ns** (+0.233 on 37f45ac). It is met, but below the
   +0.3 target. The worst paths are fanout from FSM state and offset registers into wide muxes.
+
+### v0.3 interface for the shell (R3)
+
+| port | HLS | shell wiring |
+|---|---|---|
+| `in` | ap_fifo 400 | `in_r_dout` = TDATA, `in_r_empty_n` = TVALID, `in_r_read` = TREADY |
+| `prm` | **ap_fifo** 48 (was axis) | `prm_dout` = `{value, sym, id}`, `prm_empty_n` = valid, `prm_read` = ready |
+| `orders`, `log` | axis 296 / 512 | as before, backpressure allowed |
+| `ev` | axis 8 | `ev_TVALID` = ev_v, `ev_TDATA[3:0]` = ev_code, `ev_TREADY` tied high |
+| `now_ns`, `now_ms` | ap_none 64 | from the shell's flops; the core latches them when it starts an event |
+| `pos_o`, `eb_o`, `es_o`, `n_timeouts`, `n_late`, `n_unmatched` | ap_none | into the shell's snapshot flops |
+
+`prm` moved to ap_fifo for the arbitration. As axis, its register slice made a parameter beat visible
+one cycle after its handshake. A parameter and an input word offered in the same cycle were then
+taken input first, against the intended "parameter first". The RTL stress mode found this. With
+both ports as ap_fifo, the core sees both in the same cycle and takes the parameter first.
+
+**Combinational boundary paths (not timed by the OOC run):**
+- `in_r_empty_n` → `in_r_read` and `prm_empty_n` → `prm_read` are combinational inside the core.
+  The read is the FSM state ANDed with the empty flag and the log stall.
+- The AXIS ready inputs (`orders_TREADY`, `log_TREADY`) also reach logic in the same cycle.
+- In R3's `tr_shell.v`, `c_valid` (→ `empty_n`) is combinational from the FIFO state and
+  `lp_room`, and `c_acc` (← read) drives `e_pop` and `lp_push`. That is a shell → core → shell path
+  in one cycle.
+- `ooc_wrap.v` flops every port, so the OOC number does not include these paths. The full shell
+  build times them. If they fail there, the fix is a register slice on the shell side of the two
+  FIFO interfaces.
+
+### v0.3 RTL check: two modes, both in regress
+
+- **Isolated:** 20000 events. Each event is fed alone, then WIN idle cycles, and the outputs are
+  compared per event.
+- **Stress:** 20000 events from `ST_BURST=1` vectors, where runs of events share one now.
+  - Events are fed back to back, with random backpressure on `orders` and `log` (about 30 % low).
+  - A parameter beat and the next input word are offered in the same cycle.
+  - Output streams are compared as a whole.
+  - now_* change only while the core is idle, because the model gives each event the now it was
+    offered with.
+- **Directed blocks** in every vector set (#46 review):
+  - MAXPOS small → D_POS, then the write's own evaluate fires clipped, and a large MAXPOS fires
+    again;
+  - an FV write and an EDGE write that make a resting top cross;
+  - RATE 3, then KILL 0 with 4 crossing symbols: 3 orders with consecutive tokens, plus one D_RATE;
+  - fill → MAXPOS → `'Q'` (room after a fill).

@@ -24,7 +24,8 @@ step() { case $1 in
   ooc)     # Vivado out-of-context synth + P&R of work/hls/syn/verilog (run csynth first): post-route WNS
            (cd work && $N /opt/Xilinx/Vivado/2024.2/bin/vivado -mode batch -nojournal -log ooc.log -source ../ooc_impl.tcl) ;;
   rtl)     # deployed ap_ctrl_none RTL (run csynth first) vs the model: vectors from C-sim, xsim in Docker
-           ST_N=${ST_N:-4000} ST_VEC=$PWD/rtl/vectors.txt step csim
+           ST_N=${ST_N:-20000} ST_VEC=$PWD/rtl/vectors.txt step csim
+           ST_N=${ST_N:-20000} ST_SEED=5 ST_BURST=1 ST_VEC=$PWD/rtl/vectors_stress.txt step csim
            docker run --rm --cpuset-cpus=${CPUS:-14-27} --cpuset-mems=${NODE:-1} -u $(id -u):$(id -g) -e HOME=/tmp \
              -v /usr/lib/locale/locale-archive:/usr/lib/locale/locale-archive:ro -v /opt/Xilinx:/opt/Xilinx:ro \
              -v $PWD:/w -w /w/rtl node:22-bookworm sh -c \

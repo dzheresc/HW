@@ -216,14 +216,12 @@ void strategy(hls::stream<in_word>& in, hls::stream<prm_word>& prm, hls::stream<
 #pragma HLS INTERFACE mode=ap_ctrl_none port=return
 #endif
 #pragma HLS INTERFACE mode=ap_fifo port=in
-#pragma HLS INTERFACE mode=axis port=prm
+#pragma HLS INTERFACE mode=ap_fifo port=prm  // like in: both visible to the arbitration in the same cycle (prm first)
 #pragma HLS INTERFACE mode=axis port=orders
 #pragma HLS INTERFACE mode=axis port=log
 #pragma HLS INTERFACE mode=axis port=ev  // registered (regslice); the shell ties ev_TREADY high
-// The ap_none levels are registered at the core boundary (register): now_ns / now_ms reach the core's logic one
-// cycle after the port (harmless for the 1 ms window and the timeout; C-sim and the model see the same value),
-// and the status outputs come straight from flops.
-#ifdef ST_CTRL_HS  // co-sim build: plain ap_none (co-sim hangs at transaction 0 with registered levels)
+// The ap_none levels: plain (no INTERFACE register; that produced stale "_load_load" copies of state, see the
+// state comment). now_ns / now_ms come from the shell's flops; the status outputs go to its snapshot flops.
 #pragma HLS INTERFACE mode=ap_none port=now_ns
 #pragma HLS INTERFACE mode=ap_none port=now_ms
 #pragma HLS INTERFACE mode=ap_none port=pos_o
@@ -232,16 +230,6 @@ void strategy(hls::stream<in_word>& in, hls::stream<prm_word>& prm, hls::stream<
 #pragma HLS INTERFACE mode=ap_none port=n_timeouts
 #pragma HLS INTERFACE mode=ap_none port=n_late
 #pragma HLS INTERFACE mode=ap_none port=n_unmatched
-#else
-#pragma HLS INTERFACE mode=ap_none port=now_ns
-#pragma HLS INTERFACE mode=ap_none port=now_ms
-#pragma HLS INTERFACE mode=ap_none port=pos_o
-#pragma HLS INTERFACE mode=ap_none port=eb_o
-#pragma HLS INTERFACE mode=ap_none port=es_o
-#pragma HLS INTERFACE mode=ap_none port=n_timeouts
-#pragma HLS INTERFACE mode=ap_none port=n_late
-#pragma HLS INTERFACE mode=ap_none port=n_unmatched
-#endif
 #pragma HLS ARRAY_PARTITION variable=p_fv type=complete
 #pragma HLS ARRAY_PARTITION variable=p_edge type=complete
 #pragma HLS ARRAY_PARTITION variable=p_lo type=complete

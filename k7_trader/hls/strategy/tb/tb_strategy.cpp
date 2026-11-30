@@ -177,6 +177,7 @@ int main() {
   uint64_t seed = getenv("ST_SEED") ? strtoull(getenv("ST_SEED"), 0, 0) : 1;
   uint64_t now0 = getenv("ST_NOW0") ? strtoull(getenv("ST_NOW0"), 0, 0) : 0;
   bool qlat = getenv("ST_QLAT") && atoi(getenv("ST_QLAT"));
+  bool burst = getenv("ST_BURST") && atoi(getenv("ST_BURST"));
   Tb tb(seed, now0, qlat);
   static Golden gold;
   hls::stream<in_word> in;
@@ -199,11 +200,19 @@ int main() {
   setup.push_back(tb.prm(P_RATE, 0, qlat ? 0xFFFFFFFFu : 3));
   if (qlat) setup.push_back(tb.prm(P_ACK, 0, 0));
 
-  const size_t ndir = 11;
+  const size_t ndir = 11 + 31;  // R3's gap/param block, then review's per-symbol-after-param-write block (#46)
+  uint32_t last_tok[NSYM] = {}, last_qty[NSYM] = {};  // the last order the model sent per symbol (directed responses)
   FILE* vec = getenv("ST_VEC") ? fopen(getenv("ST_VEC"), "w") : nullptr;
   for (long n = 0; n < N; n++) {
     tb.ev = n;
     uint64_t step = qlat ? 640 : (tb.p(0.01) ? tb.r(30000000) : 50 + tb.r(40000));
+    // ST_BURST=1 (vectors for the RTL stress mode): the time moves only every 6th event, so runs of events share one
+    // now and the RTL TB can feed them back to back (it changes now_ns only when the core is idle)
+    if (burst && n >= (long)setup.size() && n % 6) step = 0;
+    {  // review block: a fresh 1 ms rate window before the writes that must fire (FV, KILL 0, MAXPOS 15)
+      long rd = n - (long)setup.size() - 11;
+      if (!qlat && (rd == 9 || rd == 20 || rd == 27)) step = 2000000;
+    }
     for (size_t i = 0; i < tb.probes.size(); i++)  // land exactly on a timeout boundary when one is crossed
       if (tb.probes[i] > tb.now && tb.probes[i] <= tb.now + step) { step = tb.probes[i] - tb.now; break; }
     tb.now += step;
@@ -237,7 +246,59 @@ int main() {
         case 7: is_prm = true; pw = tb.prm(P_FV, 0, tb.fv[0]); break;          // sym 0 unknown again
         case 8: is_prm = true; pw = tb.prm(P_KILL, 0, 0); break;               // global write
         case 9: iw = tb.word(quiet_q(3), one | IN_GAP | IN_EPOCH); break;       // both, 'Q' for symbol 3
-        default: is_prm = true; pw = tb.prm(P_ENABLE, 1, 1); break;            // sym 1 unknown now too
+        case 10: is_prm = true; pw = tb.prm(P_ENABLE, 1, 1); break;           // sym 1 unknown now too
+        default: {
+          // review's sequences (#46): per-symbol state written by a param write and read in the same or the next
+          // event. cross(s, q): a 'Q' whose ask crosses fv - edge; resp(s, t): a final response for s's last order.
+          auto cross = [&](unsigned sym, uint32_t q) {
+            msg_t m = 0; unsigned k = sym % NSYM;
+            setf<0, 1>(m, 'Q'); setf<1, 1>(m, 2); setf<4, 2>(m, sym);
+            setf<16, 4>(m, tb.fv[k] - tb.edge[k] - 1); setf<20, 4>(m, q); setf<24, 8>(m, tb.now);
+            return m;
+          };
+          auto resp = [&](unsigned sym, unsigned type, uint32_t fillq, uint32_t leaves) {
+            msg_t m = 0;
+            setf<0, 1>(m, type); setf<1, 1>(m, type == 'C' ? 'I' : 'B'); setf<4, 2>(m, sym); setf<6, 2>(m, 100);
+            setf<8, 4>(m, last_tok[sym]);
+            if (type == 'E') { setf<2, 1>(m, 'R'); setf<12, 4>(m, tb.fv[sym] - tb.edge[sym] - 1); setf<16, 4>(m, fillq); setf<28, 4>(m, leaves); }
+            else setf<16, 4>(m, leaves);
+            return tb.word(m, IN_FIRST | IN_LAST);
+          };
+          switch (dn - 11) {
+            // 1) MAXPOS small -> D_POS; the write's own evaluate fires clipped; large -> the next 'Q' fires
+            case 0: is_prm = true; pw = tb.prm(P_MAXPOS, 2, 0); break;
+            case 1: iw = tb.word(cross(2, 50), one); break;                       // D_POS (room 0)
+            case 2: is_prm = true; pw = tb.prm(P_MAXPOS, 2, 5); break;            // fires qty 5 in its own evaluate
+            case 3: iw = resp(2, 'C', 0, 5); break;
+            case 4: is_prm = true; pw = tb.prm(P_MAXPOS, 2, 400); break;          // fires again (top still crossing)
+            case 5: iw = resp(2, 'C', 0, last_qty[2]); break;
+            case 6: iw = tb.word(cross(2, 50), one); break;                       // fires
+            case 7: iw = resp(2, 'C', 0, last_qty[2]); break;
+            // 2) FV / EDGE write that makes a resting top cross: fires in the write's own evaluate
+            case 8: iw = tb.word(quiet_q(3), one); break;
+            case 9: is_prm = true; pw = tb.prm(P_FV, 3, tb.fv[3] + 200); break;    // ask fv+100 now crosses: fires
+            case 10: iw = resp(3, 'C', 0, last_qty[3]); break;
+            case 11: is_prm = true; pw = tb.prm(P_EDGE, 3, 500); break;            // edge not met
+            case 12: is_prm = true; pw = tb.prm(P_EDGE, 3, 2); break;              // fires
+            case 13: iw = resp(3, 'C', 0, last_qty[3]); break;
+            // 3) RATE 3, all 4 symbols crossing under KILL, then KILL 0 (new 1 ms window): 3 orders + one D_RATE
+            case 14: is_prm = true; pw = tb.prm(P_KILL, 0, 1); break;
+            case 15: case 16: case 17: case 18: iw = tb.word(cross(dn - 11 - 15, 50), one); break;
+            case 19: is_prm = true; pw = tb.prm(P_RATE, 0, 3); break;
+            case 20: is_prm = true; pw = tb.prm(P_KILL, 0, 0); break;             // the 4 unrolled evaluations
+            case 21: iw = resp(1, 'C', 0, last_qty[1]); break;
+            case 22: iw = resp(2, 'C', 0, last_qty[2]); break;
+            // 4) fill, then MAXPOS, then 'Q': room after a fill
+            case 23: iw = resp(0, 'E', 10, last_qty[0] - 10); break;              // pos0 = +10
+            case 24: iw = resp(0, 'C', 0, last_qty[0] - 10); break;
+            case 25: is_prm = true; pw = tb.prm(P_MAXPOS, 0, 10); break;          // room_b 0: D_POS
+            case 26: iw = tb.word(cross(0, 50), one); break;                      // D_POS
+            case 27: is_prm = true; pw = tb.prm(P_MAXPOS, 0, 15); break;          // room 5: fires qty 5
+            case 28: iw = resp(0, 'C', 0, 5); break;
+            case 29: is_prm = true; pw = tb.prm(P_MAXPOS, 0, 500); break;         // fires
+            default: iw = resp(0, 'C', 0, last_qty[0]); break;
+          }
+        }
       }
     } else {
       // due exchange responses first, then queued MD, then a new event
@@ -333,7 +394,18 @@ int main() {
              is_prm ? hex(ap_uint<512>(pw), 6).c_str() : hex(ap_uint<512>(iw), 50).c_str());
       return 1;
     }
-    for (auto& o : ro.orders) { tb.answer(o); st["orders"]++; }
+    if (getenv("ST_DIRDBG") && n - (long)setup.size() < (long)ndir) {  // directed block: what each event did
+      printf("dir %ld:%s", n - (long)setup.size(), is_prm ? " P" : " I");
+      for (auto& x : ro.log) if ((unsigned)x(79, 72) == 0x10) printf(" dec%u/s%u", (unsigned)x(111, 96), (unsigned)x(199, 192));
+      for (int c = 1; c < 9; c++) if (ro.ev_count[c]) printf(" ev%dx%u", c, ro.ev_count[c]);
+      printf(" orders %zu\n", ro.orders.size());
+    }
+    for (auto& o : ro.orders) {
+      unsigned osym = (unsigned)o(47, 32);
+      if (osym < (unsigned)NSYM) { last_tok[osym] = (uint32_t)o(95, 64); last_qty[osym] = (uint32_t)o(159, 128); }
+      if (n - (long)setup.size() >= 11 && n - (long)setup.size() < (long)ndir) { st["directed orders"]++; continue; }
+      tb.answer(o); st["orders"]++;
+    }
     for (auto& x : ro.log) st["log " + std::to_string((unsigned)x(79, 72)) + "/" + std::to_string((unsigned)x(111, 96))]++;
     for (int c = 1; c < 9; c++) st["ev " + std::to_string(c)] += ro.ev_count[c];
   }

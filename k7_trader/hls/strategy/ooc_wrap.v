@@ -28,7 +28,7 @@ module ooc_wrap (
   strategy core (
     .ap_clk(clk), .ap_rst_n(rst_q),
     .in_r_dout(in_d), .in_r_empty_n(in_v), .in_r_read(in_r),
-    .prm_TDATA(prm_d), .prm_TVALID(prm_v), .prm_TREADY(prm_r),
+    .prm_dout(prm_d), .prm_empty_n(prm_v), .prm_read(prm_r),
     .orders_TDATA(ord_d), .orders_TVALID(ord_v), .orders_TREADY(ord_r),
     .log_TDATA(log_d), .log_TVALID(log_v), .log_TREADY(log_r),
     .ev_TDATA(ev_d), .ev_TVALID(ev_v), .ev_TREADY(ev_r),
