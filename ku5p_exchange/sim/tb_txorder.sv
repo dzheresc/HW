@@ -5,6 +5,8 @@
 //   MD, per destination lane: sequenced datagrams in MD seq order without gaps (seq = previous seq +
 //   count), snapshots carrying the next number;
 //   OE, per session: seq = previous seq + count (datagrams of a session never reordered).
+// A directed phase first pins R3's e8c3925 pattern (right after a snapshot, a count-1 X overtaking a
+// count-2 E + Q while an OE frame keeps the emitter busy), sweeping the X arrival over 0..80 cycles.
 `timescale 1ns/1ps
 module tb_txorder;
     `include "ex_defs.vh"
@@ -30,13 +32,17 @@ module tb_txorder;
 
     integer seed = 1, rs = 1, err = 0, nmd = 0, nsnap = 0, noe = 0, cycles = 0;
     function integer rnd(input integer n); begin rnd = $unsigned($random(rs)) % n; end endfunction
-    always @(posedge clk) tx_ready <= {rnd(100) < 70, rnd(100) < 70, rnd(100) < 70, rnd(100) < 70};
+    reg        directed = 1;                     // directed phase first (see `dir`)
+    always @(posedge clk) tx_ready <= directed ? 4'hF : {rnd(100) < 70, rnd(100) < 70, rnd(100) < 70, rnd(100) < 70};
 
     // ---------------- stimulus with the tap's boundary rules ----------------
     reg        oe_open = 0;  reg [3:0] oe_sess = 0;  reg [5:0] oe_n = 0;
     reg        md_open = 0;  reg md_snap = 0;  reg [5:0] md_n = 0;
     reg [15:0] id = 0;
     integer    k;
+    // directed phase (runs first): see `dir` below
+    localparam integer DMAX = 80;
+    integer    d_mi = 0, d_wait = 0, d_dly = 0, d_idle = 0, d_iter = 0, d_err0 = 0;  reg d_go = 0;
     always @(posedge clk) if (!rst) begin
         cycles = cycles + 1;
         if (bo_valid && bo_ready) begin
@@ -49,7 +55,41 @@ module tb_txorder;
             md_n = bm_dg[16] ? 1 : md_n + 1;  md_snap = bm_data[257];
             bm_valid <= 0;
         end
-        if ((!bo_valid || bo_ready) && rnd(100) < 35) begin : oe
+        if (directed) begin : dir
+            // R3's e8c3925 shape, pinned: right after a snapshot datagram (buffer A, two copies) an
+            // E + Q datagram (count 2, buffer B) waits. In the cycle the emitter releases A (the
+            // decision after A's last copy, with no OE pending) one OE frame arrives and takes the
+            // emitter; d_dly cycles later a count-1 X refills A. Swept over d_dly, one of them makes
+            // A full exactly when the OE frame is done: the pre-fix m_old still named A then, so X
+            // went out before E + Q (no lane backpressure here, so every d_dly is one exact timing).
+            reg nw;  reg sn;  reg lst;
+            if ((!bm_valid || bm_ready) && (d_mi < 10 || (d_mi == 10 && d_go && d_wait == d_dly))) begin
+                sn = d_mi < 8;  lst = (d_mi == 7) || (d_mi == 9) || (d_mi == 10);
+                nw = !md_open || sn != md_snap;
+                bm_valid <= 1;  bm_data <= {1'b0, sn, lst, 248'd0, (d_mi == 10) ? 8'h58 : (d_mi == 9) ? 8'h51 : 8'h45};
+                if (nw) id = id + 1;
+                bm_dg <= {nw, id};
+                d_mi = d_mi + 1;
+            end else if (d_mi == 10 && d_go) d_wait = d_wait + 1;
+            // the release decision of A: emitter idle, no OE, A locked with no destination left
+            if (!d_go && d_mi == 10 && dut.st == 2'd0 && !dut.busy_out && !dut.jo_v && !dut.o_ep && dut.m_lock &&
+                dut.f_dst == 3'd3 && (!bo_valid || bo_ready)) begin
+                nw = !oe_open || oe_sess != 4'd0;
+                bo_valid <= 1;  bo_data <= {16'd1, 1'b0, 1'b1, 4'd0, 224'd0, 32'h0000_0041};
+                if (nw) id = id + 1;
+                bo_dg <= {nw, id};
+                d_go = 1;
+            end
+            // next iteration once everything is sent and the emitter is idle
+            if (d_mi == 11 && !bm_valid && !bo_valid && dut.m_full == 2'b00 && dut.o_full == 2'b00 &&
+                dut.st == 2'd0 && tx_valid == 4'd0) begin
+                d_idle = d_idle + 1;
+                if (d_idle == 20) begin
+                    d_idle = 0;  d_mi = 0;  d_wait = 0;  d_go = 0;  d_iter = d_iter + 1;
+                    if (d_dly == DMAX) directed = 0; else d_dly = d_dly + 1;
+                end
+            end else d_idle = 0;
+        end else if ((!bo_valid || bo_ready) && rnd(100) < 35) begin : oe
             reg [3:0] s;  reg nw;
             s = (rnd(100) < 70 && oe_open) ? oe_sess : rnd(4);
             nw = !oe_open || s != oe_sess;
@@ -57,7 +97,7 @@ module tb_txorder;
             if (nw) id = id + 1;
             bo_dg <= {nw, id};
         end
-        if ((!bm_valid || bm_ready) && rnd(100) < 45) begin : md
+        if (!directed && (!bm_valid || bm_ready) && rnd(100) < 45) begin : md
             reg sn;  reg nw;
             sn = rnd(100) < 6;
             nw = !md_open || sn != md_snap;
@@ -93,6 +133,9 @@ module tb_txorder;
         if ($value$plusargs("seed=%d", seed)) ;
         rs = seed;
         repeat (20) @(posedge clk); rst = 0;
+        wait (!directed);
+        $display("directed: %0d iterations (X 0..%0d cycles after the OE frame), %0d order errors", d_iter, DMAX, err);
+        d_err0 = err;
         #2ms;
         $display("%0d MD frames (%0d snapshot), %0d OE frames, %0d order errors", nmd, nsnap, noe, err);
         if (nmd < 1000 || noe < 1000) begin $display("FAIL too little traffic"); err = err + 1; end
