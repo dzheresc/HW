@@ -95,7 +95,22 @@ module tb_rtl;
           else if (tok == "S") r = $fscanf(fd, " %h %h %h %h %h %h", s_pos[ne], s_eb[ne], s_es[ne], s_nto[ne], s_nlate[ne], s_nunm[ne]);
         end
         ne = ne + 1;
+        if (ne >= MAXE) break;
       end
+      // the arrays are fixed-size: entries past a cap would be dropped and then compare as X !== X (equal), so a
+      // run that outgrows them must fail rather than pass unchecked (raise MAXE / MAXO / MAXL with ST_N)
+      if (ne >= MAXE || nxo > MAXO || nxl > MAXL) begin
+        $display("FAIL: vectors exceed the TB arrays (events %0d/%0d, orders %0d/%0d, logs %0d/%0d)", ne, MAXE, nxo, MAXO,
+                 nxl, MAXL);
+        $finish;
+      end
+    end
+  endtask
+
+  task check_caps;  // the DUT side: more beats than the arrays hold cannot be checked either
+    if (ngo > MAXO || ngl > MAXL) begin
+      $display("FAIL: DUT output exceeds the TB arrays (orders %0d/%0d, logs %0d/%0d)", ngo, MAXO, ngl, MAXL);
+      $finish;
     end
   endtask
 
@@ -142,6 +157,7 @@ module tb_rtl;
           $display("MISMATCH event %0d: ev code %0d x%0d, model x%0d", e, k, ev_got[k] - ev_exp[k], e_ev[e][k]);
           errors = errors + 1; end
         check_status(e);
+        check_caps;
         if (errors) begin $display("input: %s %h", e_isp[e] ? "P" : "I", e_w[e]); $display("FAIL (%0d errors)", errors); $finish; end
       end
       $display("PASS: %0d events, ap_ctrl_none RTL == model (isolated)", ne);
@@ -180,6 +196,7 @@ module tb_rtl;
       // drain
       ord_r = 1; log_r = 1; stress = 0;
       repeat (400) @(posedge clk);
+      check_caps;
       if (ngo != nxo || ngl != nxl) begin
         $display("MISMATCH stream: orders %0d/%0d logs %0d/%0d (dut/model)", ngo, nxo, ngl, nxl); errors = errors + 1;
       end

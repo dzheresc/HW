@@ -9,9 +9,10 @@ file mkdir $d/work/ooc
 create_project -in_memory -part $part
 read_verilog [glob $d/work/hls/syn/verilog/*.v]
 read_verilog $d/ooc_wrap.v
-# ooc_wrap.v puts a flop on every core port, as R3's shell does (AXIS FIFOs / skid buffers and the ap_none level
-# registers right at the boundary, tx-k7-shell). The wrapper's own ports are false paths, so the report covers
-# the core's internal paths plus the boundary flop <-> core paths.
+# ooc_wrap.v puts a flop on every core port. That models the shell's ap_none level registers and its FIFO/AXIS
+# data flops, but NOT the combinational handshake paths of R3's shell (empty_n -> read, the TREADYs; see README
+# "v0.3 interface"): those are timed only by the full shell build. The wrapper's own ports are false paths, so the
+# report covers the core's internal paths plus the boundary flop <-> core paths.
 synth_design -top ooc_wrap -part $part -mode out_of_context -flatten_hierarchy rebuilt
 create_clock -name ap_clk -period $period [get_ports clk]
 set_clock_uncertainty 0.15 [get_clocks ap_clk]

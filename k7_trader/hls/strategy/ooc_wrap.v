@@ -1,6 +1,7 @@
-// ooc_wrap.v - OOC timing stand-in for R3's shell around the strategy core: a flop on every core port, as the
-// shell has (its AXIS FIFOs / skid buffers and the ap_none level registers sit right at the boundary). The wrapper
-// is only for timing (the handshakes are not functionally correct); its own ports are false paths in ooc_impl.tcl.
+// ooc_wrap.v - OOC timing stand-in around the strategy core: a flop on every core port. It models the shell's
+// ap_none level registers and data flops, not its combinational handshakes (empty_n -> read, TREADY; README
+// "v0.3 interface"), which only the full shell build times. Only for timing (the handshakes are not functionally
+// correct); its own ports are false paths in ooc_impl.tcl.
 module ooc_wrap (
   input  wire          clk, rst_n,
   input  wire [399:0]  i_in_d,  input wire i_in_v,  output reg o_in_r,

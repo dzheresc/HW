@@ -4,14 +4,20 @@ Status (2026-11-30): v0.3 on tx-hls-ooc. This header is the current state; the s
 are history, and their numbers are those of their own version.
 - Bit-exact against `tr::Strategy` in C-sim, co-sim (`ap_ctrl_hs` variant) and the deployed
   `ap_ctrl_none` RTL (`./run.sh rtl`: isolated and stress, 20000 events each).
-- A firing `'Q'` event takes **16 cycles** (co-sim). The order write is issued 6 FSM states after
-  the input read, about 7-8 cycles to order TVALID. In R3's shell, at c684da2, t2t was 43/56/45.3
-  cycles min/max/mean.
+- A firing `'Q'` event takes **16 cycles** (co-sim).
+- Input read → order TVALID: **11-15 cycles, mean 12.3**. Measured by review over the 295 orders of
+  the 20k isolated RTL run. The order write is issued 6 FSM states after the read, but the states
+  are not single cycles.
+- R3's in-shell t2t: **29/41/31.5 cycles** min/max/mean on 37f45ac, and the same on R3's 241e503
+  integration. c684da2's whole-state snapshot gave 43/56/45.3.
 - Resources (csynth at 6f64db1): 20.2k LUT, about 19.9k FF, 4 DSP, 0 BRAM. Estimated slack
   +0.09 ns at 6.2 ns with 22 % uncertainty.
-- OOC post-route WNS +0.208 ns (6f64db1, boundary-flop wrapper, 0.15 ns uncertainty). It does not
-  include the combinational paths at the shell boundary (see v0.3 below); R3's full build is the
-  timing gate.
+- OOC post-route **WNS +0.253 ns, WHS +0.024 ns** (241e503, prm as ap_fifo; boundary-flop wrapper,
+  0.15 ns uncertainty). 6f64db1 gave +0.208. With the wrapper flops: 20.7k LUT, 22.0k FF.
+  - The worst path is the replicated symbol-index register into the offset register of the packed
+    position/edge slice, with 0 logic levels, i.e. routing.
+  - This does not include the combinational paths at the shell boundary (see v0.3 below); R3's full
+    build is the timing gate.
 
 The design note below predates the interface decisions; the "v0 as built" and later sections are
 authoritative for their versions, this header for the current one.
@@ -243,7 +249,7 @@ OOC (`./run.sh ooc`, `ooc_impl.tcl`, `ooc_wrap.v`):
 | post-route WNS / WHS | **+0.337 ns / +0.005 ns**, all constraints met |
 | worst path | the buy-room register update `max_pos − pos` (64-bit, 12 CARRY4, at a fill / max_pos write), not the `'Q'` path |
 | utilization (with the wrapper's ~2.7k boundary flops) | 21.0k LUT, 24.2k FF, 4 DSP, 0 BRAM; csynth for the core alone: 16.1k LUT, 21.4k FF |
-| latency (co-sim) | firing `'Q'` event 12 cycles; order write issued 6 FSM states after the input read (about 7-8 cycles to TVALID through the output regslice); `'C'` response 5 |
+| latency (co-sim) | firing `'Q'` event 12 cycles; order write issued 6 FSM states after the input read; `'C'` response 5. (The cycle count to order TVALID was not measured at this version; see the status header for the measured numbers) |
 
 The run-to-run spread of OOC WNS is about ±0.1 ns. Earlier variants of these changes reached
 +0.12 to +0.28 ns. They were limited by the input AXIS regslice's load enable (about 300 loads)
@@ -300,7 +306,8 @@ R3's integration found two bugs that only the deployed `ap_ctrl_none` RTL had. C
 - `syn.rtl.reset=state`, and no busy-wait loop.
 
 **Results:**
-- `./run.sh regress` PASS: 3 × 300k, now at 2^60, co-sim, latency co-sim, RTL check 4000 events.
+- `./run.sh regress` PASS: 3 × 300k, now at 2^60, co-sim, latency co-sim, RTL check 4000 events at
+  37f45ac/6f64db1 (now 20000 isolated + 20000 stress, see below).
 - Firing `'Q'` event: 16 cycles (12 before). The order write is still 6 FSM states after the input
   read.
 - csynth: 20.2k LUT, slack +0.09 ns (est.).
