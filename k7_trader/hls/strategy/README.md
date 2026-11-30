@@ -265,3 +265,37 @@ the RTL still has a `regslice_both`.
   - Run-to-run spread is about ±0.1 ns; the same netlist before the last two changes gave
     +0.117 to +0.26.
 - `./run.sh regress` PASS. A firing `'Q'` event takes 12 cycles.
+
+## v0.3 (tx-hls-ooc): stale state in the ap_ctrl_none RTL
+
+R3's integration found two bugs that only the deployed `ap_ctrl_none` RTL had. Co-sim builds the
+`ap_ctrl_hs` variant, so it never saw them:
+- FIRED on a pre-gap top after a parameter write;
+- FIRED past `max_pos` after a MAX_POS write.
+
+**New check: `./run.sh rtl`, part of regress.**
+- The C TB writes every event's input and the model's expected outputs (`ST_VEC`).
+- `rtl/tb_rtl.sv` drives the csynth `ap_ctrl_none` RTL (`work/hls/syn/verilog`) event by event,
+  in xsim under Docker. It compares orders, log words, evaluation counts per code and status
+  outputs.
+
+**Causes it showed:**
+- `INTERFACE ... register` on `now_ns`/`now_ms` made HLS 2024.2 emit registered `*_load_load`
+  copies of state (position, o_sell, kill, rate, ...). Each event then read values one event stale.
+- Loads of the global parameters were hoisted above the same event's parameter store.
+
+**Fix:**
+- No `register` on the level ports, so `now_*` reach the logic straight from the shell's flops.
+- The globals (kill, user, rate, ack) are read once into a local per event. A parameter write
+  updates that local, and the timeout check and `evaluate()` use it.
+- A single `evaluate()` call site with constant symbol indices, plus constant-index parameter stores.
+- The position and edges are read-modify-written as one 64-bit slice of the packed registers.
+- `syn.rtl.reset=state`, and no busy-wait loop.
+
+**Results:**
+- `./run.sh regress` PASS: 3 × 300k, now at 2^60, co-sim, latency co-sim, RTL check 4000 events.
+- Firing `'Q'` event: 16 cycles (12 before). The order write is still 6 FSM states after the input
+  read.
+- csynth: 20.2k LUT, slack +0.09 ns (est.).
+- OOC with the tightened setup: **WNS +0.208 ns** (+0.233 on 37f45ac). It is met, but below the
+  +0.3 target. The worst paths are fanout from FSM state and offset registers into wide muxes.

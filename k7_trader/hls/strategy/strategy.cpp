@@ -156,29 +156,17 @@ static void fill(int s, bool sell, ap_uint<32> fv, msg_t m, hls::stream<log_word
   ap_int<34> d = sell ? ap_int<34>(ap_int<34>(px) - ap_int<34>(fv)) : ap_int<34>(ap_int<34>(fv) - ap_int<34>(px));
   ap_int<64> e = ap_int<64>(d * ap_int<34>(q));
   // new values in locals first; arrays and packed output registers are written from them
-  ap_int<64> np = 0;
-  for (int k = 0; k < NSYM; k++) {
-#pragma HLS UNROLL
-    if (k == s) {
-      ap_int<64> op = pos64_pk(64 * k + 63, 64 * k);
-      np = sell ? ap_int<64>(op - q) : ap_int<64>(op + q);
-      pos64_pk(64 * k + 63, 64 * k) = np;
-    }
-  }
-  // rooms move by q from their own registers (max_pos - pos / max_pos + pos), not via the new pos: one add each
+  // position and edges: read-modify-write of one 64-bit slice of the packed registers, at a variable offset
+  // (a per-k unrolled loop here made HLS keep 256-bit branch copies with a high-fanout enable)
+  int lo64 = 64 * s, lo32 = 32 * s;
+  ap_int<64> op = pos64_pk.range(lo64 + 63, lo64);
+  ap_int<64> np = sell ? ap_int<64>(op - q) : ap_int<64>(op + q);
+  pos64_pk.range(lo64 + 63, lo64) = np;
   room_b[s] = sell ? ap_int<64>(room_b[s] + q) : ap_int<64>(room_b[s] - q);
   room_s[s] = sell ? ap_int<64>(room_s[s] - q) : ap_int<64>(room_s[s] + q);
-  // position and realised edges live only in packed registers, read-modify-written per constant symbol index:
-  // separate per-symbol arrays next to them lost their accumulated values in the RTL (co-sim and the ap_ctrl_none
-  // check; HLS kept stale branch-local copies), this form is verified
-  for (int k = 0; k < NSYM; k++) {
-#pragma HLS UNROLL
-    if (k == s) {
-      pos_pk(32 * k + 31, 32 * k) = np(31, 0);
-      if (sell) es_pk(64 * k + 63, 64 * k) = ap_int<64>(es_pk(64 * k + 63, 64 * k)) + e;
-      else eb_pk(64 * k + 63, 64 * k) = ap_int<64>(eb_pk(64 * k + 63, 64 * k)) + e;
-    }
-  }
+  pos_pk.range(lo32 + 31, lo32) = np(31, 0);
+  if (sell) es_pk.range(lo64 + 63, lo64) = ap_int<64>(es_pk.range(lo64 + 63, lo64)) + e;
+  else eb_pk.range(lo64 + 63, lo64) = ap_int<64>(eb_pk.range(lo64 + 63, lo64)) + e;
   log_put(lg, K_STATE, S_POSITION, np(31, 0), s, q, m);
 }
 
