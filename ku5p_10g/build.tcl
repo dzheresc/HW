@@ -49,6 +49,9 @@ set sargs [list -top top -generic LANES=8 -generic DATA_W=256 -include_dirs $d/r
 foreach v $defs { lappend sargs -verilog_define $v }
 synth_design {*}$sargs
 source $d/clock_groups.tcl
+# verilog-ethernet CDC constraints: the shared eth_cdc.tcl (byte-identical copy of ku5p_exchange's / k7_trader's,
+# sha256 c249a81f...), after synth_design, before opt_design
+source $d/eth_cdc.tcl
 opt_design
 place_design
 phys_opt_design
@@ -57,6 +60,17 @@ report_timing_summary -file $b/timing.rpt
 report_utilization -file $b/util.rpt
 report_clocks -file $b/clocks.rpt
 report_drc -file $b/drc.rpt
+report_bus_skew -file $b/bus_skew.rpt
+report_cdc -details -file $b/cdc.rpt
+report_exceptions -ignored -file $b/exceptions_ignored.rpt
+set bs [report_bus_skew -return_string]
+set nviol [regexp -all {VIOLATED} $bs]
+set cdcs [report_cdc -return_string]
+set ncrit [regexp -all -line {^\S.*\s+Critical\s} $cdcs]
+puts "CDC CHECK: bus skew violations $nviol, report_cdc Critical lines $ncrit ($b/bus_skew.rpt, $b/cdc.rpt)"
+if {$nviol > 0} { error "CDC CHECK: $nviol bus skew violations ($b/bus_skew.rpt)" }
+if {[regexp {No bus skew paths found} $bs]} { error "CDC CHECK: a set_bus_skew constraint has no paths ($b/bus_skew.rpt)" }
+if {[regexp -all {Slack \(MET\)} $bs] == 0} { error "CDC CHECK: no met bus skew constraint at all ($b/bus_skew.rpt)" }
 set fp [open $b/pins.txt w]
 foreach p [lsort [get_ports]] { puts $fp "$p [get_property PACKAGE_PIN $p]" }
 close $fp
