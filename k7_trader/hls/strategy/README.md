@@ -9,9 +9,12 @@ are history, and their numbers are those of their own version.
   cycles min/max/mean.
 - Resources (csynth at 6f64db1): 20.2k LUT, about 19.9k FF, 4 DSP, 0 BRAM. Estimated slack
   +0.09 ns at 6.2 ns with 22 % uncertainty.
-- OOC post-route WNS +0.208 ns (6f64db1, boundary-flop wrapper, 0.15 ns uncertainty). It does not
-  include the combinational paths at the shell boundary (see v0.3 below); R3's full build is the
-  timing gate.
+- OOC post-route **WNS +0.253 ns, WHS +0.024 ns** (241e503, prm as ap_fifo; boundary-flop wrapper,
+  0.15 ns uncertainty). 6f64db1 gave +0.208. With the wrapper flops: 20.7k LUT, 22.0k FF.
+  - The worst path is the replicated symbol-index register into the offset register of the packed
+    position/edge slice, with 0 logic levels, i.e. routing.
+  - This does not include the combinational paths at the shell boundary (see v0.3 below); R3's full
+    build is the timing gate.
 
 The design note below predates the interface decisions; the "v0 as built" and later sections are
 authoritative for their versions, this header for the current one.
