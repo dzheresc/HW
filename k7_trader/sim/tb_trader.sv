@@ -174,6 +174,21 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
     function automatic int unsigned le32(input bq_t f, input int i); return (le16(f, i + 2) << 16) | le16(f, i); endfunction
 
     // final OE response ('C' IOC remainder) for an order, OE seq continuing after the step-4 tests
+    // KILL parameter beats into the core (id 16) and, with the HLS core, its S_PARAM records for id 16
+    int n_kbeat = 0, n_kparam = 0;
+    always @(posedge shell.clk) if (shell.pf_valid & shell.pf_ready & (shell.pf_q[47:40] == 8'd16)) n_kbeat++;
+    generate if (HLS) begin : g_kp
+        always @(posedge shell.clk)
+            if (shell.g_core.u_core.l_valid & shell.g_core.u_core.l_ready & (shell.g_core.u_core.l_rec[79:72] == 8'h20)
+                & (shell.g_core.u_core.l_rec[111:96] == 16'd1) & (shell.g_core.u_core.l_rec[191:160] == 32'd16)) n_kparam++;
+    end endgenerate
+    // one beat (and with the core one S_PARAM record) per KILL write since the counts b0 / p0
+    task automatic kill_beats(input int b0, input int p0, input int writes, input string what);
+        #3000;
+        if (n_kbeat - b0 != writes) fail($sformatf("%s: %0d KILL beats for %0d writes", what, n_kbeat - b0, writes));
+        if (HLS && n_kparam - p0 != writes) fail($sformatf("%s: %0d KILL S_PARAM records for %0d writes", what, n_kparam - p0, writes));
+    endtask
+
     int oe_next = 2;
     task automatic ack(input int tok, input [15:0] sym);
         automatic bq_t pl = hdr(16'h454F, 1, oe_next, 1, 0, 2, 48'h5000 + tok);
@@ -187,6 +202,7 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
 
     // ---------------- order frame check ----------------
     int n_orders = 0;
+    int kb0, kp0;
     task automatic expect_order(input [7:0] side, input [15:0] sym, input [31:0] px, input [31:0] qty,
                                 input string what);
         bq_t f;
@@ -364,6 +380,7 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
         begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(1, 2, m)); end
         expect_order("B", 0, 10094, 10, "epoch 2 seq 1");
         // 13. kill switch: no order
+        kb0 = n_kbeat;  kp0 = n_kparam;
         wr(12'hE10, 1);
         begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(2, 2, m)); end
         expect_none("kill");
@@ -374,12 +391,35 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
         wr(12'hE10, 0);
         #1000;
         if (shell.p_kill !== 1'b0) fail("KILL not released (empty write queue)");
+        kill_beats(kb0, kp0, 2, "KILL 1, 0");
+        kb0 = n_kbeat;  kp0 = n_kparam;
         // fast engage / release pairs: must always end released
         for (int i = 0; i < 8; i++) begin
             wr(12'hE10, 1);  repeat (i) @(posedge uclk);  wr(12'hE10, 0);
         end
         #1000;
         if (shell.p_kill !== 1'b0) fail("KILL stuck after fast engage/release pairs");
+        kill_beats(kb0, kp0, 16, "fast engage / release pairs");
+        // KILL=1, KILL=1 back to back (the second one while killed), then the release
+        kb0 = n_kbeat;  kp0 = n_kparam;
+        wr(12'hE10, 1);  wr(12'hE10, 1);
+        kill_beats(kb0, kp0, 2, "KILL 1, 1");
+        if (shell.p_kill !== 1'b1) fail("KILL 1, 1: not engaged");
+        kb0 = n_kbeat;  kp0 = n_kparam;
+        wr(12'hE10, 0);
+        kill_beats(kb0, kp0, 1, "KILL 0 after 1, 1");
+        if (shell.p_kill !== 1'b0) fail("KILL 1, 1, 0: not released");
+        // KILL=1 then KILL=0 queued before the first pops: one engage beat (fast), one release beat
+        kb0 = n_kbeat;  kp0 = n_kparam;
+        // (stalls the clk side like a busy LOG_CLEAR: forcing w_pop alone would re-apply the head write)
+        force shell.clr_busy = 1'b1;
+        wr(12'hE10, 1);  wr(12'hE10, 0);
+        #2000;
+        if (shell.p_kill !== 1'b1) fail("KILL 1, 0 queued: not engaged at once");
+        if (n_kbeat - kb0 != 1) fail($sformatf("KILL 1, 0 queued: %0d beats before the pops", n_kbeat - kb0));
+        release shell.clr_busy;
+        kill_beats(kb0, kp0, 2, "KILL 1, 0 queued");
+        if (shell.p_kill !== 1'b0) fail("KILL 1, 0 queued: not released");
         // 14. position limit: pos = 10 (one fill); max_pos 10 -> no buy
         wr(par(0, 3), 10);
         expect_none("pos limit (param write)");

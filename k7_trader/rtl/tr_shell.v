@@ -250,6 +250,7 @@ module tr_shell #(
     // 0x30 code 0x0120 (peer_ip = offset, aux = value of the last one lost, msg word 0 = total).
     reg  [31:0] u_kill = 32'd0;
     reg         kill_pend = 1'b0, kill_fifo = 1'b0;
+    reg         fast_sent = 1'b0;   // an engage beat went out on the fast path, its KILL=1 write not yet popped
     reg  [7:0]  u_eseq = 8'd0, u_eseq_g = 8'd0;
     wire        u_eng = u_wr && addr[8:2] == 7'h04 && wdata[0] && !u_kill[0];
     wire [7:0]  u_eseq_nx = u_eseq + u_eng;
@@ -315,7 +316,14 @@ module tr_shell #(
                 7'h04: begin               // in order: release only here, and its beat here
                     kill_fifo <= wv[0];
                     p_seq <= w_d[46:39];
-                    pf_push <= 1'b1;  pf_d <= {8'd16, 8'd0, 31'd0, wv[0] | (e_seq != w_d[46:39]) | kl_s[1]};
+                    // one id-16 beat per KILL write: an engaging KILL=1 write whose engage already
+                    // went out on the fast path sends none; a KILL=0 write always beats (and settles
+                    // any fast beat left by a lost KILL=1 write)
+                    if (wv[0] & fast_sent & (w_d[46:39] != p_seq)) fast_sent <= 1'b0;
+                    else begin
+                        pf_push <= 1'b1;  pf_d <= {8'd16, 8'd0, 31'd0, wv[0] | (e_seq != w_d[46:39]) | kl_s[1]};
+                    end
+                    if (!wv[0]) fast_sent <= 1'b0;
                 end
                 7'h05: begin p_user <= wv[15:0];  pf_push <= 1'b1;  pf_d <= {8'd17, 8'd0, wv}; end
                 7'h06: begin p_rate <= wv;  pf_push <= 1'b1;  pf_d <= {8'd18, 8'd0, wv}; end
@@ -365,12 +373,14 @@ module tr_shell #(
         p_kill <= kill_fifo | eng_pend;
         if (eng_pend & ~p_kill) kill_pend <= 1'b1;                             // engage now: beat
         if (kill_pend && !pf_push_w && pf_room) begin
-            kill_pend <= 1'b0;  pf_push <= 1'b1;  pf_d <= {8'd16, 8'd0, 31'd0, p_kill};
+            kill_pend <= 1'b0;  pf_push <= 1'b1;  pf_d <= {8'd16, 8'd0, 31'd0, p_kill};  fast_sent <= 1'b1;
         end
+        // a KILL=1 write that pops before its fast beat went out carries the beat itself
+        if (w_pop && wa == 7'h04 && wv[0]) kill_pend <= 1'b0;
         lost_s <= {lost_s[1:0], u_lost_t};
         if (lost_s[2] != lost_s[1]) lost_pend <= 1'b1;
         if (rst) begin
-            p_en <= 4'd0;  p_kill <= 1'b0;  kill_pend <= 1'b0;  kill_fifo <= 1'b0;  p_seq <= e_seq;  p_kind_en <= 9'h1FF;  st_pend <= 1'b0;  st_cnt <= 32'd0;
+            p_en <= 4'd0;  p_kill <= 1'b0;  kill_pend <= 1'b0;  kill_fifo <= 1'b0;  fast_sent <= 1'b0;  p_seq <= e_seq;  p_kind_en <= 9'h1FF;  st_pend <= 1'b0;  st_cnt <= 32'd0;
         end
     end
 
