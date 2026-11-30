@@ -25,12 +25,12 @@ module tr_logdma (
   input  wire          clk,
   input  wire          rst,            // power-on / link reset
 
-  // register bus (0x100..0x17F); rdata is valid the cycle after req (combinational from the
-  // registered request, see below)
+  // register bus (0x100..0x17F, already registered once in tr_regbus); rdata is valid the cycle
+  // after req
   input  wire          req, we,
   input  wire [11:2]   addr,
   input  wire [31:0]   wdata,
-  output reg  [31:0]   rdata,
+  output reg  [31:0]   rdata = 32'd0,
 
   input  wire [15:0]   requester_id,
   input  wire          bus_master_en,  // PCI command bit 2
@@ -88,47 +88,42 @@ module tr_logdma (
   wire        busy;
   assign dma_mode = r_en | busy;
 
-  // The shared register bus is registered once on the way in (one flop per bit of load on it: the
-  // bus mux into the trader's write queue is the design's tightest userclk path). Writes take
-  // effect one cycle later than the bus strobe; reads stay one-cycle: rdata is combinational from
-  // the registered request, valid in the cycle after req, as every block on this bus answers.
-  reg         q_req = 1'b0, q_we = 1'b0;
-  reg  [6:2]  q_a = 5'd0;
-  reg  [31:0] q_wd = 32'd0;
-  always @(posedge clk) begin
-    q_req <= req & (addr[11:7] == 5'b00010);      // 0x100..0x17F
-    q_we  <= we;
-    q_a   <= addr[6:2];
-    q_wd  <= wdata;
-  end
+  // the bus as it arrives (tr_regbus registers it once for every block)
+  wire        q_req = req & (addr[11:7] == 5'b00010);   // 0x100..0x17F
+  wire        q_we  = we;
+  wire [6:2]  q_a   = addr[6:2];
+  wire [31:0] q_wd  = wdata;
   wire wr = q_req & q_we;
   wire rd = q_req & ~q_we;
+  reg [31:0] rd_c;
   always @* begin
-    rdata = 32'd0;
+    rd_c = 32'd0;
     if (rd) case (q_a)
-      5'h00: rdata = {31'd0, r_en};
-      5'h01: rdata = {26'd0, st_ka, st_aborted, stalled, bus_master_en, busy, r_en};
-      5'h02: rdata = {16'd0, r_ka_ms};
-      5'h03: rdata = {5'd0, 4'd0, r_nblocks, 11'd0, r_blk_shift};
-      5'h04: rdata = {26'd0, r_tbl_idx};
-      5'h05: rdata = r_tbl_lo;
-      5'h06: rdata = r_tbl_hi;
-      5'h07: rdata = {16'd0, r_timeout};
-      5'h08: rdata = r_stat_addr[31:0];
-      5'h09: rdata = r_stat_addr[63:32];
-      5'h0A: rdata = r_stat_thr;
-      5'h0B: rdata = r_tail;
-      5'h0C: rdata = head[31:0];
-      5'h0D: rdata = hi_hold;
-      5'h0E: rdata = c_records[31:0];
-      5'h0F: rdata = c_tlps[31:0];
-      5'h10: rdata = c_stall[31:0];
-      5'h11: rdata = c_abort_recs;
-      5'h1F: rdata = 32'h4C444D41;       // "LDMA"
-      default: rdata = 32'd0;
+      5'h00: rd_c = {31'd0, r_en};
+      5'h01: rd_c = {26'd0, st_ka, st_aborted, stalled, bus_master_en, busy, r_en};
+      5'h02: rd_c = {16'd0, r_ka_ms};
+      5'h03: rd_c = {5'd0, 4'd0, r_nblocks, 11'd0, r_blk_shift};
+      5'h04: rd_c = {26'd0, r_tbl_idx};
+      5'h05: rd_c = r_tbl_lo;
+      5'h06: rd_c = r_tbl_hi;
+      5'h07: rd_c = {16'd0, r_timeout};
+      5'h08: rd_c = r_stat_addr[31:0];
+      5'h09: rd_c = r_stat_addr[63:32];
+      5'h0A: rd_c = r_stat_thr;
+      5'h0B: rd_c = r_tail;
+      5'h0C: rd_c = head[31:0];
+      5'h0D: rd_c = hi_hold;
+      5'h0E: rd_c = c_records[31:0];
+      5'h0F: rd_c = c_tlps[31:0];
+      5'h10: rd_c = c_stall[31:0];
+      5'h11: rd_c = c_abort_recs;
+      5'h1F: rd_c = 32'h4C444D41;       // "LDMA"
+      default: rd_c = 32'd0;
     endcase
   end
-  always @(posedge clk) if (rd && q_a == 5'h0C) hi_hold <= head[63:32];   // HEAD_LO latches HI
+  // rdata registered: valid the cycle after req; HEAD_LO latches HEAD_HI at the same edge
+  always @(posedge clk) if (req) rdata <= rd_c;
+  always @(posedge clk) if (rd && q_a == 5'h0C) hi_hold <= head[63:32];
   always @(posedge clk) begin
     r_rst  <= 1'b0;
     tbl_we <= 1'b0;
