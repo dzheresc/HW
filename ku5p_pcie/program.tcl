@@ -16,7 +16,7 @@ set_property FULL_PROBES.FILE $d/$ltx $dev
 if {!$noprog} {
   set_property PROGRAM.FILE $d/$bit $dev
   program_hw_devices $dev
-  puts "DONE pin: [get_property REGISTER.CONFIG_STATUS.BIT14_DONE_PIN $dev]"
+  ku5p_done $dev
   after 1000
 }
 refresh_hw_device $dev
