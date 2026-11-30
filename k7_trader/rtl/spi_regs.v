@@ -24,9 +24,9 @@
 //                      [7:0] A, [15:8] B by the lock watchdog (PHY RX reset request, or 100 ms
 //                      without a block-lock heartbeat); [23:16] A, [31:24] B all full RX restarts by
 //                      the GT wizard's RX FSM (bring-up, its own 100 us no-lock retries, the watchdog's)
-//   0x048 ETH_RXESC RO [7:0] A, [15:8] B: watchdog escalations to the wizard's soft_reset_rx (8 firings
-//                      without a stable lock; restarts both cages' RX, clears the DFE holds; at most one
-//                      per 10 s), counted for the cage(s) that asked, saturating at 255
+//   0x048 ETH_RXESC RO [7:0] A, [15:8] B: watchdog escalations to the wizard's soft_reset_rx (0.75 s
+//                      without a qualified lock; restarts both cages' RX, clears the DFE holds; at most
+//                      one per 10 s), counted for the cage(s) that asked, saturating at 255
 //   0x400..0x7FC TXBUF RW  bytes to send, byte i at word i/4 bits [8*(i%4)+:8]
 //   0x800..0xBFC RXBUF RO  bytes received, same layout
 // SPI mode 0, MSB first, MOSI on D0, MISO on D1, D2/D3 (WP#/HOLD#) held high.

@@ -78,13 +78,16 @@ SFP A TX <- MAC <- TX mux (orders first, whole frames) <- tr_tx <- kill gate <- 
   - The wizard holds the DFE AGC and LF adaptation (RXDFEAGCHOLD, RXDFELFHOLD) 3.6 ms after each lock. It
     releases them only on `soft_reset_rx_in`, not on per-cage restarts, so a far end that changes can
     leave a cage with a frozen AGC.
-  - After 8 watchdog firings with no stable lock in between (block lock with heartbeats for 10 ms), the
-    cage asks for an escalation. That is about 0.8 s when there is no lock (backstop firings), or about
-    20 ms when the lock is wedged (PHY requests).
+  - After 0.75 s without a qualified lock (block lock with heartbeats for 10 ms), the cage asks for an
+    escalation, however many watchdog firings came in between.
+  - The first version counted 8 firings instead. On the card that escalated on a 0.2 s bounce of zlab
+    ens6d1: an admin-down CX3 still gives block lock but sends no control blocks, so eth_phy_10g asks
+    for a reset every ~2.1 ms, and 8 firings took 16 ms.
   - It asks only while its hold may be set. That means `data_valid` was high 3 ms or more after its last
     RX restart or soft reset; the wizard sets the hold at 3.6 ms, and the margin covers its earlier timer
     start. A cage that has not locked since its last escalation (empty, or the far end down) does not
-    escalate again.
+    escalate again. Neither does one whose restarts come less than 3 ms apart (the 2.1 ms PHY
+    requests), so it is once per outage.
   - `rx_wd_esc` pulses `soft_reset_rx_in` for 1 us. Both RX FSMs restart from INIT and clear their holds.
     TX and the QPLL stay on POR / VIO only (`soft_reset_tx_in`).
   - The other cage's RX drops for about 40 us (simulated) and comes back on its own.
@@ -102,15 +105,18 @@ SFP A TX <- MAC <- TX mux (orders first, whole frames) <- tr_tx <- kill gate <- 
   - That plain FSM never recovers from a wedged RX (lock toggling every 20 us with bad blocks) or from a
     frozen PCS clock. With the watchdog, each recovers with exactly one restart and no escalation.
   - Signal loss recovers in both. No RX FSM ever asserts a PLL reset.
-  - A second watched cage shares the escalation, with the time constants scaled down: 1 ms backstop, 1 ms
-    stable lock and a 20 ms holdoff. The 3 ms and 3.6 ms hold timings stay real. When A's far end goes
-    away:
-    - the per-cage restarts leave A's AGC hold set;
-    - the 8th firing escalates and clears it;
-    - A then locks for 5 ms (the hold is set again) and loses lock again; its next escalation waits for
-      the holdoff;
-    - 22 ms more without lock bring no third escalation, and none come after the signal returns;
-    - B gets one RX restart per escalation and is down for at most 40 us each time.
+  - A second watched cage shares the escalation, with the time constants scaled down: 1 ms backstop,
+    escalation after 40 ms instead of 750, and a 20 ms holdoff. These stay real time: the PHY watchdog's
+    2 ms, the 10 ms qualified lock (it must stay above the 2.1 ms PHY cadence) and the 3 ms / 3.6 ms hold
+    timings.
+  - A's far end then behaves like the CX3 above: block lock, but no control blocks.
+    - 25 ms of it (about 11 PHY-request firings; the 0.2 s bounce, scaled) do not escalate, and A's AGC
+      hold stays set.
+    - 60 ms of it (the 3 s outage) escalate exactly once, 40-45 ms after it started. That clears the
+      hold, which stays clear (the restarts come every 2.1 ms).
+    - There are no further escalations.
+    - B gets one RX restart, is down for at most 40 us, and its watchdog does not fire.
+  - `tb_rxwd` covers the holdoff and the hold gate in detail.
 - **Not covered.** A moderate error rate with lock held (fewer than 1023 bad blocks per 125 us) triggers
   nothing, as on the KU5P.
 
