@@ -223,6 +223,11 @@ LOG_DATA takes 32-bit reads only.
     ./timed_build.sh k7_trader 2024.2 1 upgrade_ip build           # from the HW root: build/top.bit, top.bin
     TRADER_PORT=B ./timed_build.sh k7_trader 2024.2 1 build        # the trader on SFP B (zlab ens6d1)
 
+The build stops before `write_bitstream` (and has already deleted the previous build's top.bit/bin/ltx)
+when bus skew or any timing constraint fails: setup, hold, recovery/removal or pulse width. `ALLOW_TIMING_FAIL=1`
+(exactly `1`, bring-up only) writes the bitstream anyway; the log says so on a WARNING line and on
+`BUILD DONE ... TIMING FAILED (overridden)`.
+
 `sim/tb_trader.sv` runs trader_port + tr_shell against a peer MAC. It covers an ARP reply; `'Q'`
 -> order with every byte and the IP checksum checked; position from a fill; buy and sell;
 no-edge; an OE duplicate dropped; gap -> unknown top (a parameter write must not fire); snapshot refresh; bad FCS, bad
