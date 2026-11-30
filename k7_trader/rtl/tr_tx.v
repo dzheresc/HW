@@ -49,11 +49,6 @@ module tr_tx #(
 
     reg  [15:0] ip_id = 16'd0;
     reg  [31:0] seq = 32'd1;
-    reg  [15:0] csum = 16'd0;            // IPv4 header checksum for ip_id (kept up to date)
-    wire [19:0] csum_raw = 20'h4500 + 20'h004C + ip_id + 20'h4000 + 20'h4011 +
-                           LOCAL_IP[31:16] + LOCAL_IP[15:0] + ex_ip[31:16] + ex_ip[15:0];
-    wire [16:0] csum_f1 = csum_raw[15:0] + csum_raw[19:16];
-    always @(posedge clk) csum <= ~(csum_f1[15:0] + csum_f1[16]);
 
     reg [767:0] fr = 768'd0;
     reg         busy = 1'b0;
@@ -72,6 +67,18 @@ module tr_tx #(
     assign m_last  = (w == 4'd11);
     wire   go      = busy & m_ready;
     assign id_req  = go & (w == 4'd0);
+    // IPv4 header checksum, registered, for the ip_id the next frame will carry: ip_id steps on a
+    // frame's last beat and the next order can be taken the very next cycle, so the checksum is
+    // computed from the stepped value in that cycle already (a back-to-back frame got the previous
+    // frame's checksum before).
+    reg  [15:0] csum = 16'd0;
+    reg  [31:0] ex_ip_q = 32'd0;         // the EX_IP that csum was computed from (a write lands in both together)
+    wire        id_step = go & (w == 4'd11);
+    wire [15:0] id_nx = id_step ? ip_id + 1'b1 : ip_id;
+    wire [19:0] csum_raw = 20'h4500 + 20'h004C + id_nx + 20'h4000 + 20'h4011 +
+                           LOCAL_IP[31:16] + LOCAL_IP[15:0] + ex_ip[31:16] + ex_ip[15:0];
+    wire [16:0] csum_f1 = csum_raw[15:0] + csum_raw[19:16];
+    always @(posedge clk) begin csum <= ~(csum_f1[15:0] + csum_f1[16]);  ex_ip_q <= ex_ip; end
 
     wire [127:0] hdr = {now_ns[47:0], 8'd0, 8'd0, seq, 8'd2, 8'd1, 16'h454F};
     wire [31:0]  lat = now_cyc[31:0] - aux;
@@ -82,7 +89,7 @@ module tr_tx #(
             busy <= 1'b1;  w <= 4'd0;
             aux <= o_aux;  auxv <= o_auxv;  msg_q <= o_msg;  hdr_q <= hdr;
             fr <= {48'd0, o_msg, hdr, 16'h0000, sw16(16'd56), sw16(DST_PORT), sw16(SRC_PORT),
-                   sw32(ex_ip), sw32(LOCAL_IP), sw16(csum), 8'h11, 8'h40, sw16(16'h4000), sw16(ip_id),
+                   sw32(ex_ip_q), sw32(LOCAL_IP), sw16(csum), 8'h11, 8'h40, sw16(16'h4000), sw16(ip_id),
                    sw16(16'd76), 8'h00, 8'h45, sw16(16'h0800), sw48(LOCAL_MAC), sw48(ex_mac)};
         end
         if (go) begin

@@ -174,6 +174,49 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
     function automatic int unsigned le32(input bq_t f, input int i); return (le16(f, i + 2) << 16) | le16(f, i); endfunction
 
     // final OE response ('C' IOC remainder) for an order, OE seq continuing after the step-4 tests
+    // KILL parameter beats into the core (id 16) and, with the HLS core, its S_PARAM records for id 16
+    int n_kbeat = 0, n_kparam = 0;
+    always @(posedge shell.clk) if (shell.pf_valid & shell.pf_ready & (shell.pf_q[47:40] == 8'd16)) n_kbeat++;
+    generate if (HLS) begin : g_kp
+        always @(posedge shell.clk)
+            if (shell.g_core.u_core.l_valid & shell.g_core.u_core.l_ready & (shell.g_core.u_core.l_rec[79:72] == 8'h20)
+                & (shell.g_core.u_core.l_rec[111:96] == 16'd1) & (shell.g_core.u_core.l_rec[191:160] == 32'd16)) n_kparam++;
+    end endgenerate
+    // one beat (and with the core one S_PARAM record) per KILL write since the counts b0 / p0
+    task automatic kill_beats(input int b0, input int p0, input int writes, input string what);
+        #3000;
+        if (n_kbeat - b0 != writes) fail($sformatf("%s: %0d KILL beats for %0d writes", what, n_kbeat - b0, writes));
+        if (HLS && n_kparam - p0 != writes) fail($sformatf("%s: %0d KILL S_PARAM records for %0d writes", what, n_kparam - p0, writes));
+    endtask
+
+    // a parameter beat pushed into a full FIFO is lost (the core's copy would differ from the shell's)
+    always @(posedge shell.clk) if (shell.pf_push & ~shell.u_pf.room) fail("parameter beat pushed into a full FIFO");
+
+    // tr_lfifo room / room2 against a fill count at the pointers' own width, every cycle, for the
+    // parameter FIFO (8 deep) and the six log source FIFOs (16 deep); coverage: each filled after a
+    // pointer wrap, and the log sources' pushes into a full FIFO (they count in LOG_DROPS)
+    bit pf_wrapped = 0, pf_hi = 0;  int lf_full_push = 0;  bit [5:0] lf_wrapped = 0, lf_full = 0;
+    always @(posedge shell.clk) begin
+        automatic bit [3:0] c = shell.u_pf.wp - shell.u_pf.rp;
+        if (shell.u_pf.room !== (c != 4'd8) || shell.u_pf.room2 !== (c < 4'd7))
+            fail($sformatf("param FIFO count %0d: room %b room2 %b", c, shell.u_pf.room, shell.u_pf.room2));
+        if (shell.u_pf.wp[3]) pf_wrapped = 1;
+        if (pf_wrapped && c >= 4'd7) pf_hi = 1;
+    end
+    genvar lg;
+    generate for (lg = 0; lg < 6; lg++) begin : g_lf
+        always @(posedge shell.clk) begin
+            automatic bit [4:0] c = shell.u_log.src[lg].f.wp - shell.u_log.src[lg].f.rp;
+            if (shell.u_log.src[lg].f.room !== (c != 5'd16))
+                fail($sformatf("log source %0d count %0d: room %b", lg, c, shell.u_log.src[lg].f.room));
+            if (shell.u_log.src[lg].f.wp[4]) lf_wrapped[lg] = 1;
+            if (lf_wrapped[lg] && c == 5'd16) lf_full[lg] = 1;
+            if (shell.u_log.push[lg] && c == 5'd16) lf_full_push++;
+        end
+    end endgenerate
+    int n_pbeat = 0;
+    always @(posedge shell.clk) if (shell.pf_valid & shell.pf_ready) n_pbeat++;
+
     int oe_next = 2;
     task automatic ack(input int tok, input [15:0] sym);
         automatic bq_t pl = hdr(16'h454F, 1, oe_next, 1, 0, 2, 48'h5000 + tok);
@@ -187,6 +230,7 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
 
     // ---------------- order frame check ----------------
     int n_orders = 0;
+    int kb0, kp0;
     task automatic expect_order(input [7:0] side, input [15:0] sym, input [31:0] px, input [31:0] qty,
                                 input string what);
         bq_t f;
@@ -211,10 +255,12 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
             if (le32(f, 46) != n_orders + 1) fail($sformatf("%s: header seq %0d", what, le32(f, 46)));
             if (f[50] != 0 || f[51] != 0) fail({what, ": epoch/flags"});
             if (f[58] != "O" || f[59] != side || f[60] != 1 || le16(f, 62) != sym || le16(f, 64) != 16'd100)
-                fail({what, ": order type/side/tif/symbol/user"});
+                fail($sformatf("%s: order type %s side %s tif %0d symbol %0d user %0d", what, f[58], f[59], f[60],
+                               le16(f, 62), le16(f, 64)));
             if (le32(f, 70) != px || le32(f, 74) != qty)
                 fail($sformatf("%s: price %0d qty %0d", what, le32(f, 70), le32(f, 74)));
             if (le32(f, 66) != n_orders + 1) fail({what, ": token"});
+            if (be16(f, 18) != n_orders[15:0]) fail($sformatf("%s: ip_id %0d", what, be16(f, 18)));
         end
         n_orders++;
         $display("order %0d ok: %s", n_orders, what);
@@ -364,6 +410,7 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
         begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(1, 2, m)); end
         expect_order("B", 0, 10094, 10, "epoch 2 seq 1");
         // 13. kill switch: no order
+        kb0 = n_kbeat;  kp0 = n_kparam;
         wr(12'hE10, 1);
         begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(2, 2, m)); end
         expect_none("kill");
@@ -374,12 +421,35 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
         wr(12'hE10, 0);
         #1000;
         if (shell.p_kill !== 1'b0) fail("KILL not released (empty write queue)");
+        kill_beats(kb0, kp0, 2, "KILL 1, 0");
+        kb0 = n_kbeat;  kp0 = n_kparam;
         // fast engage / release pairs: must always end released
         for (int i = 0; i < 8; i++) begin
             wr(12'hE10, 1);  repeat (i) @(posedge uclk);  wr(12'hE10, 0);
         end
         #1000;
         if (shell.p_kill !== 1'b0) fail("KILL stuck after fast engage/release pairs");
+        kill_beats(kb0, kp0, 16, "fast engage / release pairs");
+        // KILL=1, KILL=1 back to back (the second one while killed), then the release
+        kb0 = n_kbeat;  kp0 = n_kparam;
+        wr(12'hE10, 1);  wr(12'hE10, 1);
+        kill_beats(kb0, kp0, 2, "KILL 1, 1");
+        if (shell.p_kill !== 1'b1) fail("KILL 1, 1: not engaged");
+        kb0 = n_kbeat;  kp0 = n_kparam;
+        wr(12'hE10, 0);
+        kill_beats(kb0, kp0, 1, "KILL 0 after 1, 1");
+        if (shell.p_kill !== 1'b0) fail("KILL 1, 1, 0: not released");
+        // KILL=1 then KILL=0 queued before the first pops: one engage beat (fast), one release beat
+        kb0 = n_kbeat;  kp0 = n_kparam;
+        // (stalls the clk side like a busy LOG_CLEAR: forcing w_pop alone would re-apply the head write)
+        force shell.clr_busy = 1'b1;
+        wr(12'hE10, 1);  wr(12'hE10, 0);
+        #2000;
+        if (shell.p_kill !== 1'b1) fail("KILL 1, 0 queued: not engaged at once");
+        if (n_kbeat - kb0 != 1) fail($sformatf("KILL 1, 0 queued: %0d beats before the pops", n_kbeat - kb0));
+        release shell.clr_busy;
+        kill_beats(kb0, kp0, 2, "KILL 1, 0 queued");
+        if (shell.p_kill !== 1'b0) fail("KILL 1, 0 queued: not released");
         // 14. position limit: pos = 10 (one fill); max_pos 10 -> no buy
         wr(par(0, 3), 10);
         expect_none("pos limit (param write)");
@@ -471,8 +541,10 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
                                    logq[0][255:224], logq[0][159:128], s0 + 4 + 2 * HLS));
             end
             rd(12'hE08, v);  if (v != 0) fail("LOG_DROPS after LOG_CLEAR");
+            // (the clk side is jammed by forcing clr_busy, which stops both the pop and the apply branch;
+            // forcing w_pop alone would re-apply the head write every cycle)
             // write FIFO overflow: jam the clk side, write 80 times, KILL last; KILL must still apply
-            force shell.w_pop = 1'b0;
+            force shell.clr_busy = 1'b1;
             for (int i = 0; i < 80; i++) wr(12'hE14, 200 + i);
             wr(12'hE10, 1);
             #1000;
@@ -480,7 +552,7 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
             rd(12'hE2C, v);  if (!v[1]) fail("STATUS write-lost bit not set");
             rd(12'hFD0, v);  if (v == 0) fail("WR_LOST is 0");
             $display("write FIFO overflow: %0d writes lost, KILL applied", v);
-            release shell.w_pop;
+            release shell.clr_busy;
             #20000;
             rd(12'hE14, v);  if (v < 200) fail($sformatf("USER read-back %0d", v));
             rd(12'hE10, v);  if (v != 1) fail("KILL read-back");
@@ -497,27 +569,101 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
             wr(par(0, 3), 50);  #5000;          // room to buy again (pos 10)
             rxq = {};
             wr(12'hE10, 1);  #2000;
-            force shell.w_pop = 1'b0;
+            force shell.clr_busy = 1'b1;
             wr(par(0, 0), 10092);               // new fv: no edge on ask 10094 / bid 10090
             wr(12'hE10, 0);
             #2000;
             if (shell.p_kill !== 1'b1) fail("KILL released ahead of a queued write");
             begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(5, 2, m)); end
             expect_none("KILL release overtaking a queued fv write");
-            release shell.w_pop;
+            release shell.clr_busy;
             #5000;
             if (shell.p_kill !== 1'b0) fail("KILL not released after the queue drained");
             begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(6, 2, m)); end
             expect_none("new fv applied before the release");
             // 20 engage / release pairs inside one backlog (more than a 4-bit sequence holds):
             // engaged throughout, released only when the last KILL=0 is applied
-            force shell.w_pop = 1'b0;
+            force shell.clr_busy = 1'b1;
             for (int i = 0; i < 20; i++) begin wr(12'hE10, 1); wr(12'hE10, 0); end
             #1000;
             if (shell.p_kill !== 1'b1) fail("KILL released inside a backlog of 20 engage/release pairs");
-            release shell.w_pop;
-            #5000;
+            release shell.clr_busy;
+            #20000;                             // 40 KILL beats, each re-evaluating every symbol in the core
             if (shell.p_kill !== 1'b0) fail("KILL not released after 20 pairs");
+        end
+
+        // back-to-back orders: a KILL release re-evaluates every symbol, so tops that crossed while
+        // killed fire one after another; each frame needs its own ip_id and header checksum
+        // (orders above were dropped from rxq without expect_order: count from ORDERS again)
+        wait_snap();  rd(12'hED0, v);  n_orders = v;
+        ack(n_orders, 0);       // the last of them (sym 0, after the max_pos write) is still outstanding
+        wr(12'hE14, 100);                                      // USER back to 100
+        wr(12'hE10, 1);  #2000;
+        wr(par(0, 0), 10092);  wr(par(0, 1), 4);               // sym 0: no edge on 10090 / 10094
+        wr(par(1, 4), 0);                                      // sym 1 off
+        for (int s = 2; s < 4; s++) begin
+            wr(par(s, 0), 10100);  wr(par(s, 1), 4);  wr(par(s, 2), 10);  wr(par(s, 3), 1000);  wr(par(s, 4), 1);
+        end
+        begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); m.push_back(msg_q(2, 10090, 20, 10094, 5));
+              m.push_back(msg_q(3, 10090, 20, 10094, 5)); send(md(7, 2, m)); end
+        expect_none("back-to-back: killed");
+        rxq = {};
+        wr(12'hE10, 0);
+        expect_order("B", 2, 10094, 5, "back-to-back 1 of 2");
+        expect_order("B", 3, 10094, 5, "back-to-back 2 of 2");
+        expect_none("back-to-back: only two");
+        // a burst of four: every symbol crosses at the release
+        wr(12'hE10, 1);  #2000;
+        for (int s = 0; s < 4; s++) begin
+            wr(par(s, 0), 10100);  wr(par(s, 1), 4);  wr(par(s, 2), 10);  wr(par(s, 3), 1000);  wr(par(s, 4), 1);
+        end
+        begin bq_t m[$]; for (int s = 0; s < 4; s++) m.push_back(msg_q(s, 10090, 20, 10094, 5));
+              send(md(8, 2, m)); end
+        expect_none("burst: killed");
+        rxq = {};
+        wr(12'hE10, 0);
+        for (int s = 0; s < 4; s++) expect_order("B", s, 10094, 5, $sformatf("burst %0d of 4", s + 1));
+        expect_none("burst: only four");
+
+        // fill the parameter FIFO: the core sees it empty while 12 parameter writes arrive; the FIFO
+        // stops at 7 (room2), the rest wait in the write queue; then all 12 beats arrive, in order
+        begin
+            automatic int b0 = n_pbeat;
+            force shell.pf_valid = 1'b0;
+            for (int i = 0; i < 12; i++) wr(par(2, 1), 4 + (i % 2));     // edge 4, 5, 4, ...: no fills
+            #3000;
+            if (n_pbeat != b0) fail("parameter beats taken while the core saw an empty FIFO");
+            release shell.pf_valid;
+            #10000;
+            if (n_pbeat - b0 != 12) fail($sformatf("parameter FIFO fill: %0d beats for 12 writes", n_pbeat - b0));
+            if (!pf_hi) fail("parameter FIFO never filled after a pointer wrap");
+        end
+        // fill the log source FIFOs: tr_log stops popping while MD comes in (the RX path waits for room in
+        // sources 0/1) and bad datagrams are dropped (tr_rx's records, source 4, are pushed regardless);
+        // records that find their source FIFO full are dropped and counted in LOG_DROPS, nothing is overwritten
+        begin
+            automatic int d0, fp0 = lf_full_push;
+            rd(12'hE08, v);  d0 = v;
+            force shell.u_log.pop = '0;
+            for (int i = 0; i < 8; i++) begin
+                bq_t m[$];
+                for (int s = 0; s < 4; s++) m.push_back(msg_q(s, 10090, 20, 10110, 30));   // no edge
+                send(md(9 + i, 2, m));
+            end
+            // tr_rx logs a record per dropped datagram without backpressure (source 4): overflow it
+            for (int i = 0; i < 24; i++) begin
+                bq_t m[$];  m.push_back(msg_q(0, 10090, 20, 10110, 30));
+                send(md(17, 2, m, 0, 3));                                        // bad version
+            end
+            #2000;
+            release shell.u_log.pop;
+            #5000;
+            rd(12'hE08, v);
+            if (lf_full == 0) fail("no log source FIFO filled after a pointer wrap");
+            if (lf_full_push - fp0 == 0) fail("log stall: no record found its source FIFO full");
+            if (v - d0 != lf_full_push - fp0)
+                fail($sformatf("log stall: LOG_DROPS +%0d, pushes into a full source FIFO %0d", v - d0, lf_full_push - fp0));
+            $display("log source FIFOs full after a wrap: %b, %0d records dropped and counted", lf_full, lf_full_push - fp0);
         end
 
         if (errors == 0) $display("TEST PASSED");
