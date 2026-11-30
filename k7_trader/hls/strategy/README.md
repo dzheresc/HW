@@ -4,9 +4,12 @@ Status (2026-11-30): v0.3 on tx-hls-ooc. This header is the current state; the s
 are history, and their numbers are those of their own version.
 - Bit-exact against `tr::Strategy` in C-sim, co-sim (`ap_ctrl_hs` variant) and the deployed
   `ap_ctrl_none` RTL (`./run.sh rtl`: isolated and stress, 20000 events each).
-- A firing `'Q'` event takes **16 cycles** (co-sim). The order write is issued 6 FSM states after
-  the input read, about 7-8 cycles to order TVALID. In R3's shell, at c684da2, t2t was 43/56/45.3
-  cycles min/max/mean.
+- A firing `'Q'` event takes **16 cycles** (co-sim).
+- Input read → order TVALID: **11-15 cycles, mean 12.3**. Measured by review over the 295 orders of
+  the 20k isolated RTL run. The order write is issued 6 FSM states after the read, but the states
+  are not single cycles.
+- R3's in-shell t2t: **29/41/31.5 cycles** min/max/mean on 37f45ac, and the same on R3's 241e503
+  integration. c684da2's whole-state snapshot gave 43/56/45.3.
 - Resources (csynth at 6f64db1): 20.2k LUT, about 19.9k FF, 4 DSP, 0 BRAM. Estimated slack
   +0.09 ns at 6.2 ns with 22 % uncertainty.
 - OOC post-route **WNS +0.253 ns, WHS +0.024 ns** (241e503, prm as ap_fifo; boundary-flop wrapper,
@@ -246,7 +249,7 @@ OOC (`./run.sh ooc`, `ooc_impl.tcl`, `ooc_wrap.v`):
 | post-route WNS / WHS | **+0.337 ns / +0.005 ns**, all constraints met |
 | worst path | the buy-room register update `max_pos − pos` (64-bit, 12 CARRY4, at a fill / max_pos write), not the `'Q'` path |
 | utilization (with the wrapper's ~2.7k boundary flops) | 21.0k LUT, 24.2k FF, 4 DSP, 0 BRAM; csynth for the core alone: 16.1k LUT, 21.4k FF |
-| latency (co-sim) | firing `'Q'` event 12 cycles; order write issued 6 FSM states after the input read (about 7-8 cycles to TVALID through the output regslice); `'C'` response 5 |
+| latency (co-sim) | firing `'Q'` event 12 cycles; order write issued 6 FSM states after the input read; `'C'` response 5. (The cycle count to order TVALID was not measured at this version; see the status header for the measured numbers) |
 
 The run-to-run spread of OOC WNS is about ±0.1 ns. Earlier variants of these changes reached
 +0.12 to +0.28 ns. They were limited by the input AXIS regslice's load enable (about 300 loads)
