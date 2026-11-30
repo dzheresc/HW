@@ -124,6 +124,7 @@ Run everything from the session directory, each process with its **own** `--log`
 
    - **Expect:** a status line every second; at the end "cleanup: done, nothing open", 0 timeouts and exit 0. In window 1, the top of symbol 0 should follow the mid.
    - **Next steps** only if this is clean: `--syms 0,1,2,3 --rate 200`, then 1000. The software exchange did 1000 msg/s with 0 gaps; the FPGA's input FIFO holds 512 messages.
+   - **High rates (5k msg/s and up):** see "High-rate runs" below.
 
 7. **Stop:** quit `md` (Ctrl-C; it prints a summary: gaps, mismatches, socket drops). Then stop exlog on oldgamer (section 3).
 
@@ -296,3 +297,15 @@ Everything is in one session dir `$R` ("Session name" at the top), and every pro
      `--t2t-scale` is not 1.
    - **`--t2t-scale 6.4`:** converts the K7's counted cycles to ns: 6.4 ns per counted edge (32/5, protocol.md), the same scale as the exchange's 156.25 MHz count, although the K7 clock is gated.
    - **Offsets:** `OFF_EX` and `OFF_TR` come from one token or order each, as in section 5; the trader's ts is its card's own clock.
+
+## 9. High-rate runs (zlab, 5k msg/s and up)
+
+oec flow keeps 20k msg/s and md reads 13k datagrams/s only with its own cores and without per-message text output (order_client/README.md "Performance"). zlab has 6 cores; CPU n and n+6 are the two threads of core n.
+
+    $OEC --cpu 3 --log md.log md --check --quiet          # or --top; never per-message text at these rates
+    $OEC --cpu 2 --spin --log flow.log flow --syms 0,1 --rate 20000 --duration 60 --seed 7
+
+- **Cores:** md's receiver on CPU 3 and flow on CPU 2; keep 8 and 9 (their siblings) free of other work. Their other threads (log writers, md's processing) run on the remaining CPUs. `--spin` keeps CPU 2 at 100% for the run.
+- **Receive buffer:** oec asks for 8 MB on the MD socket. If stderr says `receive buffer 208 KB ... capped by net.core.rmem_max`, the socket holds ~100 datagrams (~8 ms of MD at 13k datagrams/s), and any longer stall of md's receiver loses MD. ⚠ Raising the cap changes host settings and needs root on zlab: ask the lead first. Then `sudo sysctl -w net.core.rmem_max=16777216` (lost at reboot) and restart md; the warning must be gone.
+- **Check afterwards:** the md summary has `gaps 0` and `socket drops 0`; flow's per-second status lines show about the asked rate (19.7-19.8k msg/s at `--rate 20000` on the VM; the `final` line is ~2% lower because its time includes the cleanup). `simcheck` reports md socket drops as a "socket drops" violation.
+
