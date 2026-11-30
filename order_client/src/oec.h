@@ -1,8 +1,10 @@
 // oec.h - shared declarations for the order_client tool (oec).
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 #include <map>
 #include <netinet/in.h>
@@ -29,6 +31,8 @@ struct Common {
   int wait_ms = 200;             // linger after the last expected response
   int timeout_ms = 1000;         // no first response within this -> timeout
   bool quiet = false;
+  int cpu = -1;                  // --cpu N: pin the socket thread to CPU N (README "Performance")
+  bool spin = false;             // --spin: busy-poll the socket instead of sleeping in poll
 };
 
 // ---- log file (protocol.md "Logging", component 3) -------------------------------------------
@@ -44,27 +48,46 @@ enum : uint16_t {
   kStatFlow = 1, kStatMd = 2,                       // kind 0x40
 };
 
+// Records are built and numbered by the one thread that logs. Async (flow, md, batch): they are
+// queued in a ring that a writer thread copies to the file, so a write() that blocks (page cache,
+// journal commit) never stalls the socket loop; the ring never drops: when it is full, the logging
+// thread waits for the writer. Sync (the one-shot commands): written directly, no thread, no ring.
 class Log {
  public:
-  bool open(const std::string& path);
-  void close();
-  bool enabled() const { return f_ != nullptr; }
+  bool open(const std::string& path, bool async);
+  bool close();                  // drains the ring, closes the file (also at exit); false: records lost
+  void avoid_cpu(int cpu);       // keep the writer thread off the socket thread's CPU
+  bool enabled() const { return fd_ >= 0; }
   // message copy (kinds 0x01..0x04)
   // A header record starts a datagram: it takes a new datagram id that the following msg()
   // records of the same datagram carry (protocol.md "Log record", offset 14).
   void hdr(bool out, uint64_t ts, uint32_t ip, uint16_t port, const tp::Header& h);
   void msg(uint8_t kind, uint64_t ts, uint32_t ip, uint16_t port, const tp::Msg& m, uint32_t aux = 0);
-  // event record: up to 8 words in msg[], plus the three event words
+  // event record: up to 8 words in msg[], plus the three event words; ts = now_ns()
   void event(uint8_t kind, uint16_t code, uint32_t w20 = 0, uint16_t w24 = 0, uint32_t aux = 0,
              const uint32_t* words = nullptr, int nwords = 0);
+  // the same with a given ts: an event about a datagram carries that datagram's receive time
+  void event_at(uint64_t ts, uint8_t kind, uint16_t code, uint32_t w20 = 0, uint16_t w24 = 0, uint32_t aux = 0,
+                const uint32_t* words = nullptr, int nwords = 0);
   const std::string& path() const { return path_; }
   uint32_t records() const { return seq_; }
  private:
-  FILE* f_ = nullptr;
+  int fd_ = -1;                                // the log file (write(2): no stdio buffer, exact loss count)
   std::string path_;
   uint32_t seq_ = 0;
   uint16_t dgram_ = 0;
+  uint64_t lost_ = 0;                          // records write(2) failed to write (writer thread, or the
+                                               // logging thread when sync)
+  int lost_errno_ = 0;
+  std::vector<tp::LogRecord> ring_;            // power-of-2 size; empty = sync
+  alignas(64) std::atomic<uint64_t> head_{0};  // written by the logging thread
+  alignas(64) std::atomic<uint64_t> tail_{0};  // written by the writer thread
+  alignas(64) uint64_t tail_seen_ = 0;         // logging thread's copy of tail_
+  std::atomic<bool> stop_{false};
+  std::thread writer_;
   void put(tp::LogRecord& r);
+  void write(const tp::LogRecord* r, size_t n);
+  void write_loop();
 };
 extern Log g_log;
 std::string default_log_path();
@@ -79,10 +102,17 @@ class OeSession {
   bool open(const Common& c);
   // Sends msgs (1..40) in one datagram. Logs header + every message. Returns false on error.
   bool send(const tp::Msg* msgs, int n);
-  // Waits up to timeout_ns for one datagram; appends its messages to out. Logs everything.
-  // Returns number of messages appended (0 on timeout), -1 on socket error.
+  // Reads every datagram already queued (up to kBatch per call, one recvmmsg); if there is none,
+  // waits up to timeout_ns for the first (poll, or a busy loop with --spin). Appends their messages
+  // to out and logs everything. Returns number of messages appended (0 on timeout), -1 on socket
+  // error. last_batch(): datagrams read by the last call (0 = the socket was empty).
   int recv(std::vector<tp::Msg>& out, int64_t timeout_ns);
+  int last_batch() const { return batch_n_; }
+  // Drops after the last datagram read reach SO_RXQ_OVFL only with a later datagram: at the end
+  // of a run, take the socket's total (SO_MEMINFO) and log / print the rest.
+  void sync_drops();
   int fd() const { return fd_; }
+  static constexpr int kBatch = 32;
   uint32_t tx_seq() const { return tx_seq_; }
   uint64_t tx_dgrams = 0, tx_heartbeats = 0, rx_dgrams = 0, rx_bad = 0;  // tx_dgrams: count > 0 only
  private:
@@ -95,16 +125,32 @@ class OeSession {
   bool have_seq1_ = false;  // ts48 of this session's last datagram that started at seq 1 (this epoch)
   uint64_t seq1_ts48_ = 0;
   uint8_t rx_epoch_ = 0;
+  bool spin_ = false;
+  int batch_n_ = 0;
+  std::vector<uint8_t> rx_buf_;  // kBatch x kRxBytes
+  static constexpr size_t kRxBytes = 2048;
+  int read_batch(uint32_t* lens, uint32_t* drops);  // non-blocking recvmmsg: datagrams read, -1 + errno
+  int process(const uint8_t* buf, ssize_t r, uint64_t t, std::vector<tp::Msg>& out);
  public:
   uint64_t rx_gaps = 0, rx_lost = 0, rx_dups = 0, rx_restarts = 0;
   uint32_t sock_drops = 0;  // kernel drops on our receive socket (responses lost before oec saw them)
 };
 
 int open_md_socket(const Common& c);  // bound to bind_ip:md_port (no SO_REUSEADDR)
-// Socket receive with the kernel's drop counter (SO_RXQ_OVFL): *drops = datagrams the kernel dropped
-// on this socket so far because its receive buffer was full (unchanged if not reported).
+// The kernel's drop counter (SO_RXQ_OVFL) on received datagrams: datagrams it dropped on this
+// socket so far because the receive buffer was full.
 void enable_drop_count(int fd);
-ssize_t recv_counted(int fd, void* buf, size_t n, sockaddr_in* src, uint32_t* drops);
+uint32_t socket_drops_total(int fd, uint32_t known);  // max(known, the socket's SO_MEMINFO drop count)
+// Sets SO_RCVBUF (and SO_SNDBUF if snd) to bytes. Unprivileged, Linux caps the request at
+// net.core.rmem_max / wmem_max without an error: a receive buffer smaller than asked is reported
+// on stderr (README "Performance").
+int set_sock_buf(int fd, int bytes, bool snd, const char* who);  // returns SO_RCVBUF as getsockopt reports it
+
+// ---- CPU placement ---------------------------------------------------------------------------
+bool pin_this_thread(int cpu);           // false + message if the CPU is not usable
+// Thread t (nullptr = the calling thread) gets the calling thread's CPU mask without cpu (if that
+// leaves any CPU). Call it before the calling thread pins itself.
+void avoid_cpu(std::thread* t, int cpu);
 
 // ---- message building / formatting -----------------------------------------------------------
 tp::Msg make_enter(uint8_t side, uint8_t tif, uint16_t sym, uint16_t user, uint32_t token,

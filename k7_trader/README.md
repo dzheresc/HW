@@ -282,6 +282,9 @@ trading_sim's default.conf (rate 2/ms, ack 1 ms, sym 0 fv 12060, sym 1 fv 12035,
   (90 ns apart) were both acked and filled; zlab IpInHdrErrors unchanged. 36,539 MD messages while killed, 0
   orders; one core S_PARAM record per KILL write (2 writes, 2 records). trlog 192,971 records, 0 seq gaps,
   LOG_DROPS 0, WR_LOST 0. t2t 41 / 61 / 48.0 cycles (262 / 390 / 307 ns).
+- Check card logs with `simcheck --t2t-scale k7 --stall-ms 0` (`--stall-ms 0` whenever any log is from a card,
+  trading_sim/README.md "FPGA logs"); the trader-rate check bins orders by decision time (its trigger `'Q'`
+  record to its 0x10 record), not by TX time.
 - simcheck needs one session per card load: positions, MD / OE sequence state and the parameter timeline
   (from the log) carry over between exsim runs otherwise.
 

@@ -10,8 +10,9 @@
 // violations (a listed check may have the count in its range). Metric names: see `simcheck --list-metrics`.
 //
 // --stall-ms N (default 10; 0 = off; default off when --t2t-scale is not 1, i.e. FPGA logs, where each card has its
-// own clock): a stretch of more than N ms in which NO log has a record (within the time range all logs cover) is a
-// host stall (VM / container freeze): in a sim exsim alone logs a snapshot every 1 ms. A trader timeout (0x30/3)
+// own clock; pass 0 yourself whenever ANY log is from a card, e.g. exlog + trsim): a stretch of more than N ms in
+// which NO log has a record (within the time range all logs cover) is a host stall (VM / container freeze): in a
+// sim exsim alone logs a snapshot every 1 ms. A trader timeout (0x30/3)
 // counts as trader.timeouts_stall only if (a) its order's response did arrive, late (0x30/4, same token), and (b)
 // that response latency minus the stall time inside it is <= the ack timeout in force (without the freeze it
 // would not have timed out). Every other timeout, a lost order or response included, is trader.timeouts_real.
@@ -193,15 +194,20 @@ int main(int argc, char** argv) {
     bool md_sync = false;
     uint8_t md_epoch = 0;
     int last_md_dgram = -1;
-    std::map<uint64_t, uint64_t> pending_in;  // peer (ip << 16 | port) -> ts of the last OE input header
+    std::map<uint64_t, std::pair<uint64_t, uint16_t>> pending_in;  // peer (ip << 16 | port) -> (ts, dgram id) of its last OE input header
     for (auto& r : f.recs) {
       if (r.kind == tp::kLogHdr) {
         const tp::Header h = hdr_of(r);
         const uint64_t peer = uint64_t(r.peer_ip) << 16 | r.peer_port;
-        if (h.magic == tp::kMagicOE && r.code == 1) { pending_in[peer] = r.ts; ex_oe_in++; }
+        if (h.magic == tp::kMagicOE && r.code == 1) { pending_in[peer] = {r.ts, r.dgram_id}; ex_oe_in++; }
         if (h.magic == tp::kMagicOE && r.code == 2) {
+          // the first output datagram to that peer CREATED after the input: its dgram id is later (mod 2^16). One
+          // created before it (e.g. a fill to a resting order, sent while the input came in) is no response to it.
           auto it = pending_in.find(peer);
-          if (it != pending_in.end()) { ex_lat.add(double(r.ts - it->second)); pending_in.erase(it); }
+          if (it != pending_in.end() && uint16_t(r.dgram_id - it->second.second) - 1u < 0x7FFFu) {
+            ex_lat.add(double(r.ts - it->second.first));
+            pending_in.erase(it);
+          }
         }
         if (h.magic == tp::kMagicMD && r.code == 2 && int(r.dgram_id) != last_md_dgram) {  // one check per datagram
           last_md_dgram = r.dgram_id;
@@ -298,14 +304,75 @@ int main(int argc, char** argv) {
   for (auto& f : files) {
     if (f.comp != tp::kCompTrader) continue;
     have_tr = true;
-    std::map<uint16_t, uint64_t> out_hdr_ts;              // dgram id -> send ts
+    // Pre-pass. (1) The output header record (0x05/2) of each datagram, by dgram id. The id is 16 bits and wraps
+    // after 65536 datagrams, and the order of a datagram's two records differs: trsim logs the header first, the K7
+    // (tr_tx) the OE-out copy first. So an OE-out copy is paired with the header record of its id that is NEAREST
+    // in the file, before or after; the same id's previous / next use is >= 65535 datagrams (and as many header
+    // records) away, so a candidate more than kHdrReach records away is not this datagram's (no header logged).
+    // (2) Each fired 0x10 record, by token, in file order (the k-th order of a token pairs with its k-th): its ts and
+    // the ts of its trigger, the MD-in 'Q' record of the order's symbol in the record's datagram (the K7 core
+    // wrapper and trsim put the dgram id of the input being processed into the core's records). With several such
+    // 'Q's the earliest is taken; it was popped no later than the trigger, so it stays a lower bound.
+    // (3) For an order fired by a parameter write (no t2t): the register-write record (0x20/0x0100) of the
+    // parameter whose core record (0x20/1, or 0x30/2 bad param) last precedes the 0x10 record: the shell logs the
+    // write as it queues the parameter for the core, so it is no later than the core's pop. With several writes of
+    // that parameter, the latest one at or before the 0x10 record.
+    constexpr size_t kHdrReach = 32768, kTrigReach = 512;
+    std::vector<std::vector<size_t>> hdr_out_at(65536);   // dgram id -> indices of 0x05/2 records
+    struct Fired { uint64_t ts, trig, ptrig; uint32_t pkey; };  // trig / ptrig 0: not found; pkey: last param
+    std::map<uint32_t, std::vector<Fired>> fired;         // token -> its 0x10/1 records
+    std::map<uint32_t, std::vector<uint64_t>> reg_wr;     // param key (id << 16 | sym) -> ts of its BAR0 writes
+    auto reg_key = [](uint32_t off) -> uint32_t {         // BAR0 offset -> param key; ~0: not a core parameter
+      if (off == 0xE10 || off == 0xE14 || off == 0xE18) return (16 + (off - 0xE10) / 4) << 16;  // kill, user, rate
+      if (off == 0xE3C) return 19u << 16;                                                       // ack timeout
+      if (off >= 0xE40 && off < 0xEC0 && (off & 3) == 0) return ((off - 0xE40) % 0x20 / 4 + 1) << 16 | (off - 0xE40) / 0x20;
+      return ~0u;
+    };
+    uint32_t last_param = ~0u;
+    for (size_t i = 0; i < f.recs.size(); i++) {
+      const Rec& r = f.recs[i];
+      if (r.kind == tp::kLogHdr && r.code == 2) hdr_out_at[r.dgram_id].push_back(i);
+      if (r.kind == tp::kLogState && r.code == 0x0100 && reg_key(r.peer_ip) != ~0u) reg_wr[reg_key(r.peer_ip)].push_back(r.ts);
+      if ((r.kind == tp::kLogState && r.code == 1) || (r.kind == tp::kLogError && r.code == 2))
+        last_param = r.peer_ip << 16 | (r.peer_ip < 16 ? r.peer_port : 0u);
+      if (r.kind == tp::kLogDecision && r.code == 1) {
+        const tp::Msg o = msg_of(r);
+        uint64_t trig = 0;
+        for (size_t k = i, n = 0; k-- > 0 && n < kTrigReach; n++) {
+          const Rec& q = f.recs[k];
+          if (q.kind != tp::kLogMdIn || q.dgram_id != r.dgram_id || q.ts > r.ts) continue;
+          const tp::Msg m = msg_of(q);
+          if (m.type == tp::kMdTop && m.md_top.symbol == o.enter.symbol) trig = q.ts;  // walking back: ends at the earliest
+        }
+        fired[o.enter.token].push_back({r.ts, trig, 0, last_param});
+      }
+    }
+    for (auto& kv : reg_wr) std::sort(kv.second.begin(), kv.second.end());
+    for (auto& kv : fired)
+      for (auto& d : kv.second) {
+        auto w = reg_wr.find(d.pkey);
+        if (w == reg_wr.end()) continue;
+        auto it = std::upper_bound(w->second.begin(), w->second.end(), d.ts);
+        if (it != w->second.begin()) d.ptrig = *(it - 1);
+      }
+    std::map<uint32_t, size_t> fired_used;
+    auto send_ts = [&](size_t i) -> uint64_t {  // the datagram's send ts (its header record), else the copy's own
+      const auto& v = hdr_out_at[f.recs[i].dgram_id];
+      auto it = std::lower_bound(v.begin(), v.end(), i);
+      size_t best = 0, dist = ~size_t(0);
+      if (it != v.end()) { best = *it; dist = *it - i; }
+      if (it != v.begin() && i - *(it - 1) < dist) { best = *(it - 1); dist = i - best; }
+      return dist <= kHdrReach ? f.recs[best].ts : f.recs[i].ts;
+    };
     std::map<uint32_t, std::pair<uint32_t, uint8_t>> tok;  // token -> (fv at order, side)
     std::map<uint32_t, uint64_t> tok_sent;
     uint32_t rate = 1;                      // trader rate param timeline (id 18), reset value 1
     tr_ack_ns = 1000000;                    // ack_timeout_us timeline (id 19), reset 1000 us
-    std::map<uint64_t, uint32_t> per_window;  // orders per 1 ms window of the trader clock
-    for (auto& r : f.recs) {
-      if (r.kind == tp::kLogHdr && r.code == 2) { out_hdr_ts[r.dgram_id] = r.ts; continue; }
+    struct Ord { uint64_t lo, hi; uint32_t rate, token; };  // decision time is in [lo, hi]; rate in force
+    std::vector<Ord> ords;
+    for (size_t ri = 0; ri < f.recs.size(); ri++) {
+      const Rec& r = f.recs[ri];
+      if (r.kind == tp::kLogHdr) continue;
       if (r.kind == tp::kLogDecision) {
         tr_dec_records++;
         if (r.code == 1) {
@@ -319,11 +386,37 @@ int main(int argc, char** argv) {
         if (o.type != tp::kEnter) continue;
         tr_orders++;
         if (o.enter.tif != tp::kIoc) V.add("trader order", "token %u is not IOC", o.enter.token);
-        if (++per_window[r.ts / 1000000] > rate)
-          V.add("trader rate", "%u orders in the 1 ms window at %" PRIu64 " ns, rate %u", per_window[r.ts / 1000000], r.ts, rate);
+        // decision time bounds (see "trader rate" below): hi = its fired 0x10 record (written after the decision),
+        // else this copy. lo = its trigger 'Q' record (stamped when the core was handed that message), else the
+        // rx of the trigger's datagram = this ts - t2t (on the K7 the copy is stamped one cycle after its t2t is
+        // taken and both ns values are floors, hence + 1 cycle + 1 ns). With no t2t (fired by a parameter
+        // write): its register-write record and its trigger record if found, else the previous order's lo
+        // (decisions come in order).
+        uint64_t hi = r.ts, trig = 0, ptrig = 0;
+        auto fr = fired.find(o.enter.token);
+        if (fr != fired.end() && fired_used[o.enter.token] < fr->second.size()) {
+          const Fired& d = fr->second[fired_used[o.enter.token]++];
+          hi = std::min(hi, d.ts);
+          trig = d.trig;
+          ptrig = d.ptrig;
+        }
+        // The K7 core samples now_ms (an ap_none port) at least one cycle before it pops the message whose pop
+        // stamps the trigger record (R3's soak: a trigger at ms + 0 decided in the previous ms), so a trigger or
+        // register-write bound is moved one cycle (7 ns) earlier.
+        constexpr uint64_t kLatchSlack = 7;
+        uint64_t lo;
+        if (r.aux) {
+          const uint64_t back = uint64_t(std::ceil(double(r.aux + 1) * t2t_scale)) + 1;
+          lo = std::min(hi, r.ts > back ? r.ts - back : 0);
+          if (trig >= lo && trig <= hi) lo = std::max(lo, trig - std::min(trig, kLatchSlack));
+        } else {
+          lo = std::min(hi, ords.empty() ? 0 : ords.back().lo);
+          if (ptrig >= lo && ptrig <= hi) lo = std::max(lo, ptrig - std::min(ptrig, kLatchSlack));
+          if (trig >= lo && trig <= hi) lo = std::max(lo, trig - std::min(trig, kLatchSlack));  // whatever fired it
+        }
+        ords.push_back({lo, hi, rate, o.enter.token});
         if (r.aux) t2t.add(double(r.aux) * t2t_scale);
-        auto h = out_hdr_ts.find(r.dgram_id);
-        tok_sent[o.enter.token] = h != out_hdr_ts.end() ? h->second : r.ts;
+        tok_sent[o.enter.token] = send_ts(ri);
         continue;
       }
       if (r.kind == tp::kLogOeIn) {
@@ -382,6 +475,24 @@ int main(int argc, char** argv) {
       }
       if (r.kind == tp::kLogStats && r.code == 1) std::memcpy(tr_stats, r.msg, sizeof tr_stats);
       if (r.kind == tp::kLogStats && r.code == 2) { std::memcpy(tr_dec, r.msg, sizeof tr_dec); have_tr_dec = true; }
+    }
+    // trader rate: the core counts orders per 1 ms window of its decision time, now_ms = floor(now_ns / 1e6) of the
+    // same counter that stamps the log ts (k7_trader tr_shell.v; trsim: the strategy's clock), latched once per
+    // event. No record holds that latch: the decision lies in [lo, hi] (above), at most one t2t. Orders are
+    // decided in order, so their windows are non-decreasing: place each in the earliest window its span and the
+    // previous order allow that still has room. That greedy placement is the most favourable one, so an order that
+    // finds no room in its span means rate+1 orders whose decisions all fell in one window: a real violation.
+    uint64_t cw = 0;  // current window (ms) and orders placed in it
+    uint32_t cn = 0;
+    bool any = false;
+    for (auto& o : ords) {
+      const uint64_t lo_ms = o.lo / 1000000, hi_ms = o.hi / 1000000;
+      uint64_t w = any ? std::max(lo_ms, cw) : lo_ms;
+      if (any && w == cw && cn >= o.rate && w < hi_ms) w++;  // full: the next window, if its span reaches it
+      if (!any || w != cw) { cw = w; cn = 0; any = true; }
+      if (++cn > o.rate)
+        V.add("trader rate", "%u orders in the 1 ms window at %" PRIu64 " ms, rate %u (token %u decided in [%" PRIu64 ", %" PRIu64 "] ns)",
+              cn, cw, o.rate, o.token, o.lo, o.hi);
     }
   }
   // cross-check: the trader's fills are exactly the exchange's fills to the trader's session

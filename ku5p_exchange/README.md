@@ -135,6 +135,23 @@ ex_tap / ex_rx / ex_merge / ex_tx / ex_regs records -> ex_log (URAM) -> BAR0 (ex
 | `rtl/ex_defs.vh` | log record builder, event codes |
 | `rtl/verilog-ethernet/ptp_clock_cdc.v` | local replacement (core cycle counter Gray-crossed into the lane RX clock) |
 
+**GT RX lock recovery (`rtl/rx_lock_wd.v`).** Each lane's GT RX datapath reset (gtwiz_reset_rx_datapath_in,
+i.e. GTRXRESET: PMA, CDR, DFE, PCS) is pulsed by eth_phy_10g's own RX watchdog (`serdes_rx_reset_req`: no
+block lock or saturated bad blocks for 16 x 125 us, so a retry about every 2 ms), as in Corundum, and by a
+backstop in the free-running clock when no block-lock heartbeat (an rxclk toggle every 256 cycles while
+locked, so a stopped rxclk counts as no lock) has arrived for 100 ms; QCTRL[7:4] still
+resets a lane by hand. No PLL reset: QPLL0 is shared by all four lanes. The lane status register
+(0xC20 + 0x20 n) counts, saturating at 255: [15:8] lock-loss episodes (a watchdog reset after the lane had
+held a qualified lock, block lock with uninterrupted heartbeats for 10 ms; bring-up before the first lock
+counts 0, and one outage counts 1 however many retries and short lock blips it has: with a 256-cycle
+qualification one 2 s zlab ens6 bounce counted 27, as the CX3's laser came up) and [23:16] all watchdog resets (bring-up included: a ConnectX-3 partner that needs 0.5 s to
+restart its TX after a load saturates it, as R3 saw on lanes 2 and 3). Before this a lane that came out
+of its one reset unlocked stayed down until the next load (lane 2 after one JTAG load of b226b23: hiBER,
+RX clock +1870 ppm). `tb_rxwd` covers it (requests during PCS reset ignored, one 16-cycle pulse per
+request, backstop every 100 ms without lock, also with rxclk stopped while locked, manual bit,
+episodes once per outage after a qualified lock, not during bring-up nor for 2..100 us lock blips in
+an outage, both counts saturating); mutants FAIL.
+
 **Clocks.** core_clk = 156.25 MHz from an MMCM on the QSFP 100 MHz oscillator (100 x 12.5 / 8), the same
 oscillator as the GTs, so no drift; not a lane's TXUSRCLK2, because the four TX user clocks come from
 separate TXOUTCLK dividers with no fixed phase and a lane reset would stop the core. The engine, the front
@@ -175,8 +192,17 @@ RX frame FIFO, its internal clock crossing, the lane->core FIFO, the merge's 2 c
 engine (cosim average 21) and the back end's datagram close + header add up; not yet optimised (v2:
 cut-through RX, a 1-cycle merge). Outputs caused by a CTRL input (CLEAR's 'C' 'K') have aux 0.
 
-**Simulation** (`sim/run_sim.sh [tb_front|tb_pcie|tb_reboot|tb_ex]`, Docker, see its header; needs the
-packaged HLS IP for tb_ex):
+**Simulation** (`sim/run_sim.sh [tb_name]`, one TB per call or all without an argument, Docker, see its
+header; needs the packaged HLS IP for tb_ex and tb_model):
+- `tb_txorder`: ex_tx alone with random OE / MD word streams under the tap's boundary rules (snapshot
+  flips included), random lane TX backpressure and two MD destinations; checks from the output header
+  records that every lane's MD datagrams go out in MD seq order (snapshots carrying the next number)
+  and every session's OE datagrams in session seq order. A directed phase first pins R3's pattern:
+  after a snapshot, a count-2 E + Q waits; one OE frame arrives in the cycle the snapshot buffer is
+  released and a count-1 X refills it 0..80 cycles later (the pre-fix ex_tx sends X first for some
+  delays: 8 errors, e.g. seq 45 count 1 before seq 43 count 2 on both lanes). PASS (5 seeds, ~1600 MD and ~10700 OE frames
+  each). The pre-fix ex_tx (o_old / m_old a cycle late) FAILs every seed with MD reorders like R3's
+  e8c3925 capture (seq 257 sent before 253 on both lanes).
 - `tb_front`: ex_rx x2 + ex_merge with frames at the MAC tap: every drop code (0x0110..0x0116) and its
   record, sessions (heartbeat creation, reuse, the 17th key), the whole-datagram FIFO-full drop, CTRL, the
   CLEAR hold and the renumbering at the epoch beat, the RX timestamp. PASS.
@@ -206,7 +232,10 @@ image size against the v2 update slot in case it comes back.
 HLS core (`cd hls/match_engine && NODE=0 ./run.sh csynth && NODE=0 ./run.sh package`). build.tcl reads the
 packaged IP (ip_repo_paths, `match_engine_0`) and reports build/top.bin's size against the MultiBoot
 update slot (v2 layout, golden = ku5p_pcie: 0x500000-0xFFFFFF, 11534336 bytes): `SIZE WARNING` if it is
-larger, but the build does not fail (a warning only since #59). The first full build
+larger, but the build does not fail (a warning only since #59). The build does fail, with no bitstream (the previous
+build's top.bit/ltx/bin are deleted at its start), when bus skew or any timing constraint fails: setup, hold,
+recovery/removal or pulse width. `ALLOW_TIMING_FAIL=1` (exactly `1`, bring-up only) writes it anyway and says so
+on a WARNING line and on `BUILD DONE ... TIMING FAILED (overridden)`. The first full build
 (pre-fix, 2026-11-30) was 10094904 B: 66.2k LUT (30.5 %), 106k FF (24.5 %), 110 BRAM, 24 URAM, WNS +0.168 ns;
 it did not fit the v1 slot (9961472 B), which is why the golden moved to ku5p_pcie.
 
