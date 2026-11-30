@@ -22,9 +22,9 @@
 // Registers (BAR0 0x100..0x17F, user clock, 1-cycle reads, 0 elsewhere; writes are not logged):
 //   0x100 CTRL      RW [0] EN; [1] RESET (self-clearing, ignored while BUSY)
 //   0x104 STATUS    R  [0] EN applied (EN and bus master) [1] BUSY [2] bus master [3] waiting for ring space
-//   0x10C BLKCFG    RW [4:0] blk_shift 12..30 [26:16] nblocks 1..64 (out-of-range values are clamped)
+//   0x10C BLKCFG    RW [4:0] blk_shift 12..30 [26:16] nblocks 1..64 (clamped; reads back the clamped values)
 //   0x110 TBL_IDX   RW [5:0];  0x114 TBL_LO RW (staged);  0x118 TBL_HI RW (stores {HI, LO} at IDX)
-//   0x11C TIMEOUT   RW [15:0] 4 ns units (reset 2500 = 10 us)
+//   0x11C TIMEOUT   RW [15:0] 4 ns units (reset 2500 = 10 us; 0 is stored as 1)
 //   0x120/0x124 STAT_LO/HI RW;  0x128 STAT_THR RW (reset 4096);  0x12C TAIL RW
 //   0x130/0x134 HEAD_LO/HI R (reading LO latches HI);  0x138 RECORDS;  0x13C TLPS;  0x140 STALLS
 //   0x17C LDMA_ID   R  0x4C444D41 "LDMA"
@@ -116,7 +116,7 @@ module ex_logdma #(
             5'h04: tbl_idx <= wdata[5:0];
             5'h05: tbl_lo <= wdata;
             5'h06: begin tbl_hi <= wdata; tbl[tbl_idx] <= {wdata, tbl_lo}; end
-            5'h07: timeout <= wdata[15:0];
+            5'h07: timeout <= (wdata[15:0] == 16'd0) ? 16'd1 : wdata[15:0];
             5'h08: stat_addr[31:0] <= wdata;
             5'h09: stat_addr[63:32] <= wdata;
             5'h0A: stat_thr <= wdata;
@@ -126,7 +126,7 @@ module ex_logdma #(
         if (req && !we && sel) case (off[6:2])
             5'h00: rdata <= {31'd0, en};
             5'h01: rdata <= {28'd0, waiting, bme, busy, run};
-            5'h03: rdata <= {5'd0, r_nblk, 11'd0, r_shift};
+            5'h03: rdata <= {5'd0, 4'd0, nbl, 11'd0, shift};
             5'h04: rdata <= {26'd0, tbl_idx};
             5'h05: rdata <= tbl_lo;
             5'h06: rdata <= tbl_hi;
