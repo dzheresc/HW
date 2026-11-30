@@ -16,7 +16,7 @@ if {!$noprog} {
   puts "bitstream: $d/$bdir/top.bit"
   set_property PROGRAM.FILE $d/$bdir/top.bit $dev
   program_hw_devices $dev
-  puts "DONE pin: [get_property REGISTER.CONFIG_STATUS.BIT14_DONE_PIN $dev]"
+  ku5p_done $dev
 }
 refresh_hw_device $dev
 close_hw_target
