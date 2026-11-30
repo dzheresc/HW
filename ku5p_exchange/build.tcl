@@ -60,9 +60,9 @@ if {$dual} {
   write_cfgmem -force -format bin -size 16 -interface SPIx4 -loadbit "up 0x0 build/top.bit" build/top.bin
 }
 # size gate: the exchange goes into the MultiBoot update slot (ku5p_10g README, MultiBoot, v2 layout with
-# the ku5p_pcie golden: 0x520000-0xFFFFFF, 11403264 bytes)
+# the ku5p_pcie golden: 0x500000-0xFFFFFF, 11534336 bytes)
 set sz [file size build/top.bin]
-if {$sz > 11403264} { error "SIZE GATE: build/top.bin is $sz bytes > update slot 11403264" }
-puts "SIZE GATE OK: $sz bytes (update slot 11403264, [expr {11403264 - $sz}] spare)"
+if {$sz > 11534336} { error "SIZE GATE: build/top.bin is $sz bytes > update slot 11534336" }
+puts "SIZE GATE OK: $sz bytes (update slot 11534336, [expr {11534336 - $sz}] spare)"
 set wns [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]
 puts "BUILD DONE  part $part  dual $dual  WNS $wns"

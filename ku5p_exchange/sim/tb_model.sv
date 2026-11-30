@@ -4,6 +4,8 @@
 // time and compares, message by message with the ts fields masked:
 //   - the OE responses per destination port, in order (and their datagram seqs: contiguous from 1)
 //   - the sequenced MD messages on lane 1, in order (datagram seqs contiguous from 1; snapshots skipped)
+//   - the IPv4 header checksum of EVERY frame on every lane (OE, both MD copies, snapshots; frames go
+//     out back to back), so a checksum computed for a stale IP id would fail
 // Files: model_run/in.txt, exp_oe.txt, exp_md.txt (run_sim.sh tb_model generates them).
 `timescale 1ns/1ps
 module tb_model;
@@ -65,9 +67,18 @@ module tb_model;
     initial for (q = 0; q < 65536; q = q + 1) oe_next[q] = 1;
     reg [7:0] fb_rx [0:3][0:1599];  integer pos [0:3];
     initial for (q = 0; q < 4; q = q + 1) pos[q] = 0;
+    integer nck = 0;
     task frame_done(input integer l);
-        integer m, j, cnt;  reg [15:0] sp, dp;  reg [31:0] seq;  reg [255:0] w;
+        integer m, j, cnt;  reg [15:0] sp, dp;  reg [31:0] seq;  reg [255:0] w;  reg [19:0] a;
         begin
+            if ({fb_rx[l][12], fb_rx[l][13]} == 16'h0800) begin
+                a = 0;
+                for (j = 14; j < 34; j = j + 2) a = a + {fb_rx[l][j], fb_rx[l][j+1]};
+                a = a[15:0] + a[19:16];  a = a[15:0] + a[19:16];
+                if (a[15:0] !== 16'hFFFF) begin
+                    $display("FAIL IP checksum on lane %0d (id %02x%02x)", l, fb_rx[l][18], fb_rx[l][19]); err = err + 1; end
+                nck = nck + 1;
+            end
             if ({fb_rx[l][12], fb_rx[l][13]} == 16'h0800 && fb_rx[l][23] == 17) begin
                 sp = {fb_rx[l][34], fb_rx[l][35]};  dp = {fb_rx[l][36], fb_rx[l][37]};
                 cnt = fb_rx[l][44];  seq = {fb_rx[l][49], fb_rx[l][48], fb_rx[l][47], fb_rx[l][46]};
@@ -184,7 +195,7 @@ module tb_model;
         for (i = 0; i < nem && i < ngm && err < 20; i = i + 1)
             if (got_md[i][191:0] !== exp_md[i][191:0]) begin        // bytes 24..31 = ts
                 $display("FAIL MD #%0d:\n  got  %h\n  want %h", i, got_md[i], exp_md[i]); err = err + 1; end
-        if (err == 0) $display("PASS model: %0d inputs, %0d OE responses and %0d MD messages equal to the model", ni, neo, nem);
+        if (err == 0) $display("PASS model: %0d inputs, %0d OE responses and %0d MD messages equal to the model, %0d IP checksums OK", ni, neo, nem, nck);
         else $display("FAIL model: %0d errors", err);
         $finish;
     end

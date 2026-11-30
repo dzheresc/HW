@@ -1,5 +1,6 @@
 #!/bin/sh
 # ku5p_exchange simulations with Vivado 2024.2 xsim. Each prints PASS or FAIL.
+#   tb_lfifo  ex_lfifo filled to full past a pointer wrap
 #   tb_front  ex_rx x2 + ex_merge: OE validation, sessions, whole-datagram drops, CTRL, CLEAR hold
 #   tb_ex     ex_core + the HLS match_engine RTL + real MACs per lane (see the TB header)
 #   tb_model  ex_core against the C++ golden model (model_gen.cpp scenario, SEED / N env, default 1 / 300)
@@ -23,9 +24,10 @@ judge() {  # judge <xsim log> <xsim exit code> <pass regex> <fail regex> <name>
 }
 R=../rtl; E=../rtl/verilog-ethernet; H=../hls/match_engine/work/hls/impl/ip/hdl/verilog
 f=0
-for tb in ${1:-tb_front tb_pcie tb_reboot tb_ex}; do
+for tb in ${1:-tb_lfifo tb_front tb_pcie tb_reboot tb_ex tb_model}; do
   echo "== $tb"
   case $tb in
+    tb_lfifo) SRC="tb_lfifo.sv $R/ex_lfifo.v" ;;
     tb_front) SRC="tb_front.sv $R/ex_rx.v $R/ex_merge.v" ;;
     tb_ex)
       [ -d "$H" ] || { echo "run_sim: FAIL tb_ex (no HLS IP in $H)"; f=1; continue; }

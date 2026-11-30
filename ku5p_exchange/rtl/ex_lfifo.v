@@ -17,8 +17,12 @@ module ex_lfifo #(
 );
     (* ram_style = "distributed" *) reg [W-1:0] mem [0:(1<<AW)-1];
     reg [AW:0] wp = 0, rp = 0;
-    assign room  = (wp - rp) != (1 << AW);
-    assign room2 = (wp - rp) <= (1 << AW) - 2;
+    // the fill count at the pointers' width: unsized, (wp - rp) is evaluated at 32 bits against
+    // (1 << AW) and goes negative once wp has wrapped below rp (review of #54: a full FIFO then
+    // reported room and a push overwrote the oldest entry)
+    wire [AW:0] cnt = wp - rp;
+    assign room  = cnt != (1 << AW);
+    assign room2 = cnt <= (1 << AW) - 2;
     assign valid = wp != rp;
     assign q     = mem[rp[AW-1:0]];
     always @(posedge clk) begin
