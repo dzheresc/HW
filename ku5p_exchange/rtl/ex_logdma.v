@@ -29,13 +29,14 @@
 // Registers (BAR0 0x100..0x17F, user clock, 1-cycle reads, 0 elsewhere; writes are not logged):
 //   0x100 CTRL      RW [0] EN; [1] RESET (self-clearing, ignored while BUSY); [2] ABORT (self-clearing,
 //                      wins over bit 0 in the same write)
-//   0x104 STATUS    R  [0] EN applied (EN and bus master) [1] BUSY [2] bus master [3] waiting for ring space
+//   0x104 STATUS    R  [0] EN (CTRL[0] as applied: 0 after ABORT) [1] BUSY [2] bus master [3] waiting for ring
+//                      space with data to send (also while a stop drains)
 //                      [4] ABORTED [5] KA_EXPIRED (both sticky until RESET)
 //   0x108 KA_MS     RW [15:0] keep-alive in ms (reset 200; 0 = off)
 //   0x10C BLKCFG    RW [4:0] blk_shift 12..30 [26:16] nblocks 1..64 (clamped; reads back the clamped values)
 //   0x110 TBL_IDX   RW [5:0];  0x114 TBL_LO RW (staged);  0x118 TBL_HI RW (stores {HI, LO} at IDX)
 //   0x11C TIMEOUT   RW [15:0] 4 ns units (reset 2500 = 10 us; 0 is stored as 1)
-//   0x120/0x124 STAT_LO/HI RW;  0x128 STAT_THR RW (reset 4096);  0x12C TAIL RW
+//   0x120/0x124 STAT_LO/HI RW (LO bits [2:0] read 0);  0x128 STAT_THR RW (reset 4096);  0x12C TAIL RW (0 after RESET)
 //   0x130/0x134 HEAD_LO/HI R (reading LO latches HI);  0x138 RECORDS;  0x13C TLPS;  0x140 STALLS
 //   0x144 ABORT_RECS R records discarded by aborts (counters 0x138..0x144 and the sticky bits clear on RESET)
 //   0x17C LDMA_ID   R  0x4C444D41 "LDMA"
@@ -122,6 +123,8 @@ module ex_logdma #(
         mps_rec  <= (max_payload == 2'd0) ? 3'd2 : 3'd4;
     end
 
+    // RESET (CTRL[1], ignored while BUSY) or the engine reset
+    wire do_reset = (wr && off[6:2] == 5'h00 && wdata[1] && !busy) || rst;
     // ---------------- register access ----------------
     always @(posedge clk) begin
         rdata <= 32'd0;
@@ -133,7 +136,7 @@ module ex_logdma #(
             5'h05: tbl_lo <= wdata;
             5'h06: begin tbl_hi <= wdata; tbl[tbl_idx] <= {wdata, tbl_lo}; end
             5'h07: timeout <= (wdata[15:0] == 16'd0) ? 16'd1 : wdata[15:0];
-            5'h08: stat_addr[31:0] <= wdata;
+            5'h08: stat_addr[31:0] <= {wdata[31:3], 3'b000};   // 8-byte aligned, as tr_logdma
             5'h09: stat_addr[63:32] <= wdata;
             5'h0A: stat_thr <= wdata;
             5'h0B: tail <= wdata;
@@ -141,7 +144,7 @@ module ex_logdma #(
         endcase
         if (req && !we && sel) case (off[6:2])
             5'h00: rdata <= {31'd0, en};
-            5'h01: rdata <= {26'd0, ka_exp, aborted, waiting, bme, busy, run};
+            5'h01: rdata <= {26'd0, ka_exp, aborted, waiting, bme, busy, en};   // [0] EN (CTRL after ABORT), as tr_logdma
             5'h02: rdata <= {16'd0, ka_ms};
             5'h03: rdata <= {5'd0, 4'd0, nbl, 11'd0, shift};
             5'h04: rdata <= {26'd0, tbl_idx};
@@ -166,8 +169,8 @@ module ex_logdma #(
             stat_addr <= 64'd0;  stat_thr <= 32'd4096;  tail <= 32'd0;  ka_ms <= 16'd200;
         end
         if (abort_req) en <= 1'b0;
+        if (do_reset) tail <= 32'd0;                       // TAIL counts from 0 after RESET (logdma.md, tr_logdma)
     end
-    wire do_reset = (wr && off[6:2] == 5'h00 && wdata[1] && !busy) || rst;
 
     // ---------------- keep-alive ----------------
     reg  [17:0] ka_pre = 18'd0;                            // 250000 cycles = 1 ms
@@ -213,6 +216,7 @@ module ex_logdma #(
     wire        go_data    = (q_n != 3'd0) & q_space & (q_full | q_timed | q_drain);
     wire        go_stat    = q_unrep & (q_thr | q_timed | (q_drain & q_empty) | (q_drain & ~q_space));
     wire        sel_stat   = go_stat_th | ~go_data;
+    wire        wrun       = bme & ~aborted & ~abort_pend;   // the writer can send (EN or a stop's drain)
     wire        adv        = ~rq_tvalid | rq_tready;
 
     reg         t_stat = 1'b0;
@@ -250,8 +254,9 @@ module ex_logdma #(
                 st <= S_DEC;
             end
             S_DEC: if (adv) begin
-                waiting <= run & (q_n != 3'd0) & ~q_space;
-                if (run & (q_n != 3'd0) & ~q_space & ~waiting) c_stalls <= c_stalls + 1'b1;
+                // waiting for ring space with data to send: also while a stop (EN = 0) drains, as tr_logdma
+                waiting <= wrun & (q_n != 3'd0) & ~q_space;
+                if (wrun & (q_n != 3'd0) & ~q_space & ~waiting) c_stalls <= c_stalls + 1'b1;
                 if (bme && !aborted && !abort_pend && !do_reset && (go_stat_th || go_data || go_stat)) begin
                     t_stat <= sel_stat;
                     t_n    <= q_n;
@@ -298,7 +303,7 @@ module ex_logdma #(
             default: st <= S_CALC;
         endcase
         // abort: flag it at once; discard the buffer once no TLP is on the stream
-        if (abort_req) begin abort_pend <= 1'b1; aborted <= 1'b1; if (ka_fire) ka_exp <= 1'b1; end
+        if (abort_req) begin abort_pend <= 1'b1; aborted <= 1'b1; waiting <= 1'b0; if (ka_fire) ka_exp <= 1'b1; end
         else if (abort_pend && !sending) begin
             c_abort <= c_abort + cnt;  rp <= wp;  abort_pend <= 1'b0;
         end
