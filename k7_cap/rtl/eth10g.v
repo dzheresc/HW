@@ -9,7 +9,7 @@
 //       4 SFP B block lock              5 heartbeat from the TX PCS clock (156.25 MHz avg)
 // JTAG: status_vio (read_status.tcl).
 // GT RX lock recovery: rx_lock_wd.v per cage (eth_phy_10g's RX reset request and a 100 ms no-lock
-// backstop restart that cage's RX through the wizard's RX FSM; after 8 of them without a stable lock,
+// backstop restart that cage's RX through the wizard's RX FSM; after 0.75 s without a qualified lock,
 // and if the wizard's DFE hold may be set, rx_wd_esc pulses its soft_reset_rx_in, at most every 10 s;
 // counts on `rxwd`).
 // In k7_nic this is a submodule of top.v; status also goes out (clk domain) for the

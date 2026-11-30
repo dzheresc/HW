@@ -15,7 +15,8 @@ its README).
   GTRXRESET and RX MMCM reset, never the shared QPLL.
 - This covers what the wizard's own 100 us no-lock retry misses: a block lock toggling faster than 100 us,
   lock held with saturated bad blocks, and an RX PCS clock that stopped with lock frozen at 1.
-- Escalation: after 8 firings without a stable lock, `rx_wd_esc` pulses the wizard's `soft_reset_rx_in`.
+- Escalation: after 0.75 s without a qualified lock (10 ms of block lock with heartbeats), however many
+  firings came in between, `rx_wd_esc` pulses the wizard's `soft_reset_rx_in`.
   That restarts both cages' RX and clears the DFE AGC / LF hold, which per-cage restarts keep. It never
   touches TX or the QPLL. At most one per 10 s; the other cage's RX blips for about 40 us. A cage asks only
   while its hold may be set (`data_valid` 3 ms after its last RX restart), so an empty or dead cage

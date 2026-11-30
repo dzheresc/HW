@@ -26,20 +26,24 @@
 // bring-up (saturating at 255). Both Gray coded for a 2-flop crossing into the register clock.
 // Escalation: a per-cage restart leaves the wizard's DFE AGC / LF hold (RXDFEAGCHOLD, RXDFELFHOLD, set
 // 3.6 ms after each lock) in place; only its soft_reset_rx_in clears it, and that restarts both cages'
-// RX. esc_req goes high after CONSEC firings with no stable lock in between (block lock with heartbeats
-// for STABLE_MS) and stays high until esc_ack, but only while the hold may be set: the wizard sets it in
+// RX. esc_req goes high once the cage has gone ESC_MS without a qualified lock (block lock with
+// heartbeats for STABLE_MS) and stays high until esc_ack, but only while the hold may be set. It is
+// time-based, not a count of firings: a far end that is down but still gives block lock (the zlab CX3
+// with ens6d1 admin down) makes eth_phy_10g request a reset every ~2.1 ms, so 8 firings came after
+// 16 ms on the card (cddce6a) and a 0.2 s bounce escalated. The hold gate: the wizard sets the hold in
 // FSM_DONE once 3.6 ms have passed since its last restart, so `held` is set when data_valid is high
 // ADAPT_US (3 ms, the margin covers the wizard's earlier timer start) after the last gt_restart, and
 // cleared by soft_rx (the wizard's soft_reset_rx_in: POR / VIO reset or an escalation). A cage that has
-// not locked since (empty, far end down) never escalates again. rx_wd_esc (below, one for both cages)
+// not locked since (empty, far end down) never escalates again; nor does one whose restarts come
+// faster than 3 ms (the 2.1 ms PHY-request cadence above), so that is once per outage too. rx_wd_esc (below, one for both cages)
 // turns esc_req into a soft_reset_rx_in pulse, at most once per HOLDOFF_MS.
 `default_nettype none
 module rx_lock_wd #(
     parameter integer FR_HZ       = 100_000_000,   // freerun (eth10g clk, the wizard's sysclk_in)
     parameter integer BACKSTOP_MS = 100,
     parameter integer PULSE       = 15_000,        // 150 us at 100 MHz (the wizard waits 100 us)
-    parameter integer CONSEC      = 8,             // firings without a stable lock before esc_req
-    parameter integer STABLE_MS   = 10,            // lock with heartbeats this long clears the firing count
+    parameter integer ESC_MS      = 750,           // time without a qualified lock before esc_req
+    parameter integer STABLE_MS   = 10,            // lock with heartbeats this long is a qualified lock
     parameter integer ADAPT_US    = 3000           // < the wizard's 3.6 ms DFE adaptation time
 ) (
     input  wire       freerun,
@@ -60,7 +64,8 @@ module rx_lock_wd #(
     localparam integer PW  = $clog2(PULSE + 1);
     localparam integer SLIM = FR_HZ / 1000 * STABLE_MS;
     localparam integer SW  = $clog2(SLIM + 1);
-    localparam integer NW  = $clog2(CONSEC + 1);
+    localparam integer ELIM = FR_HZ / 1000 * ESC_MS;
+    localparam integer EW  = $clog2(ELIM + 1);
     localparam integer HBGAP = FR_HZ / 100_000;     // 10 us: heartbeats come every ~1.6 us while locked
     localparam integer ALIM = FR_HZ / 1000 * ADAPT_US / 1000;
     localparam integer AW  = $clog2(ALIM + 1);
@@ -85,11 +90,11 @@ module rx_lock_wd #(
     reg  [7:0]    restarts = 8'd0;
     reg           gt_restart_d = 1'b1;   // the FSM's MMCM reset starts high at configuration: not a restart
     reg  [SW-1:0] stable = 0;
-    reg  [NW-1:0] consec = 0;
+    reg  [EW-1:0] noq = 0;                 // freerun cycles without a qualified lock, saturating
     reg  [AW-1:0] since = 0;               // freerun cycles since the last RX restart, saturating
     reg           held = 1'b0;             // the wizard's DFE hold may be set
     wire          alive = lock_s[1] && nolock < HBGAP;
-    assign        esc_req = (consec == CONSEC[NW-1:0]) && held;
+    assign        esc_req = (noq == ELIM[EW-1:0]) && held;
     wire          fire = (req_s[2] ^ req_s[1]) | (nolock == LIM[CW-1:0]);
     always @(posedge freerun) begin
         req_s  <= {req_s[1:0], req_t};
@@ -106,8 +111,8 @@ module rx_lock_wd #(
         end
         if (!alive) stable <= 0;
         else if (stable != SLIM[SW-1:0]) stable <= stable + 1'b1;
-        if (esc_ack || stable == SLIM[SW-1:0]) consec <= 0;
-        else if (fire && consec != CONSEC[NW-1:0]) consec <= consec + 1'b1;
+        if (esc_ack || stable == SLIM[SW-1:0]) noq <= 0;
+        else if (noq != ELIM[EW-1:0]) noq <= noq + 1'b1;
         if (gt_restart || soft_rx) since <= 0;
         else if (since != ALIM[AW-1:0]) since <= since + 1'b1;
         if (soft_rx) held <= 1'b0;
