@@ -1,6 +1,6 @@
 #!/bin/sh
 # Behavioural sims with Vivado 2024.2 xsim: tb.v (pcie_cq_pio + spi_regs + flash model) at DATA_W 64, 128
-# and 256, then tb_reboot.v (fpga_reboot with an ICAPE3 stub). Each prints PASS or FAIL.
+# and 256, Each prints PASS or FAIL. fpga_reboot / MultiBoot: run_mb_sim.sh.
 # The build VM has no gcc: run it in Docker, from the project folder:
 # Pinned to NUMA node 1 below (node 0: --cpuset-cpus=0-13 --cpuset-mems=0).
 #   docker run --rm --cpuset-cpus=14-27 --cpuset-mems=1 -u $(id -u):$(id -g) -e HOME=/tmp -v /usr/lib/locale/locale-archive:/usr/lib/locale/locale-archive:ro \
@@ -25,9 +25,5 @@ for dw in 64 128 256; do
   rc=0; $V/xsim tb -R > xsim.out 2>&1 || rc=$?
   judge xsim.out $rc "^PASS DATA_W=$dw" "^FAIL" "tb DATA_W=$dw" || f=1
 done
-echo "== tb_reboot"
-$V/xvlog tb_reboot.v ../rtl/fpga_reboot.v > xvlog.out 2>&1 || { cat xvlog.out; exit 1; }
-$V/xelab -debug off tb_reboot -s tb_reboot > xelab.out 2>&1 || { cat xelab.out; exit 1; }
-rc=0; $V/xsim tb_reboot -R > xsim.out 2>&1 || rc=$?
-judge xsim.out $rc "^PASS reboot" "^FAIL" tb_reboot || f=1
+# tb_reboot (fpga_reboot) and the other MultiBoot sims: run_mb_sim.sh
 exit $f

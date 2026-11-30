@@ -147,21 +147,31 @@ The KU5P has no JTAG: a bad image at flash address 0 can only be recovered with 
 MultiBoot layout keeps a proven **golden** image at 0 that the card always boots, and puts new images
 (the exchange) in an **update** slot that is only started on request.
 
+**v2 (2026-11-30, the user's decision):** the golden is **ku5p_pcie** + the MultiBoot delta (its
+`build.tcl mb=golden`, VERSION 0x00020002), not this design: the exchange image (10.1-10.5 MB compressed)
+did not fit next to a 6.35 MB ku5p_10g golden. This design stays the **update-slot test image**
+(`build.tcl mb=update`, VERSION 0x000A0005). The v1 sections further down (S0 results, the PR #35
+rebuild) describe the superseded layout with the boundary at 0x680000.
+
 **Layout** (MT25QU128, 16 MB, 3-byte addresses; the boundary is set only in `rtl/mb_layout.vh`, and
 `fpgaflash`'s `kUpdate` must match: `build.tcl mb=...` checks it before synthesis):
 
 | range | slot | content |
 |---|---|---|
-| 0x000000-0x67FFFF | golden (6.5 MB) | this design (v3 RTL + MultiBoot delta), VERSION 0x000A0004 |
-| 0x680000-0xFFFFFF | update (9.5 MB, 9961472 bytes) | exchange later; for tests this RTL, VERSION 0x000A0005 |
+| 0x000000-0x4FFFFF | golden (5 MB) | ku5p_pcie + MultiBoot delta, VERSION 0x00020002 |
+| 0x500000-0xFFFFFF | update (11 MB, 11534336 bytes) | the exchange; for tests this design, VERSION 0x000A0005 |
 
-Today's flash (2026-11-29) holds v3 (0x000A0003) **compressed**: 6469612 bytes (BITSTREAM.GENERAL.COMPRESS
-in top.xdc), ending at 0x62B7EB, below the boundary (344 KB of headroom). Writing the update slot does
-not touch it.
+Boundary from the real golden size: 4946232 B + 256 KB margin = 5208376 -> next 64 KB sector 0x500000
+(golden margin 296648 B; update slot 16777216 - 5242880 = 11534336 B).
+
+Today's flash (2026-11-29) holds v3 (0x000A0003) **compressed**: 6469612 bytes, ending at 0x62B7EB, which
+is **above** the v2 boundary: writing the update slot first would overwrite the tail of the image the card
+boots from. So in v2 the golden is written first (S4 before S3, see the plan), with no reboot or power-off
+until both are written and verified.
 
 **Golden-first**: power-on and REBOOT "BOOT" always load the golden (it has no NEXT_CONFIG jump).
 The host starts the update image explicitly with `fpgaflash -b ku5p reboot -s update` (REBOOT "UPDT",
-IPROG with WBSTAR = 0x680000). Why not a golden that jumps on by itself: an update image that configures
+IPROG with WBSTAR = 0x500000). Why not a golden that jumps on by itself: an update image that configures
 fine but is functionally broken (PCIe dead) is not caught by fallback, and every power cycle would land
 in it again. With golden-first, a power cycle always returns to the golden. The cost: after a host power
 cycle the host runs `reboot -s update` once (~0.5 s, the BAR works straight after, as with today's reboot).
@@ -197,7 +207,7 @@ exactly the v3 sequence; a read with AVAIL stuck low times out; a reboot in the 
 the read command completes the read, then sends the v3 sequence; a reboot before the read command aborts it
 (DESYNC, no read command sent) and then sends the v3 sequence; RDWRB only switched with CSIB high) and
 tb_icap_unisim (on Xilinx's ICAPE3/SIM_CONFIGE3 model: an on-demand register read returns the model's
-IDCODE, and an UPDT reboot issued during a read ends with WBSTAR 00680000 and an IPROG in the model). The model leaves BOOTSTS at 0. The read sends the
+IDCODE, and an UPDT reboot issued during a read ends with WBSTAR = MB_UPDATE_ADDR (00500000 in v2) and an IPROG in the model). The model leaves BOOTSTS at 0. The read sends the
 bus width words 000000BB/11220044 before sync: the model ignores ICAP traffic without them.
 `tools/mbparse.py IMAGE --check golden|update` decodes an image and fails a golden that IPROGs (or jumps
 anywhere but the update slot) and an update image that jumps on. `fpgaflash -b ku5p --dry-run ...` prints
@@ -239,19 +249,35 @@ These are the images for the hardware steps (the S0 ones above are superseded an
 WBSTAR 0, no IPROG in either; TIMER 00000000 (golden) / 40030000 (update); `--check golden` and
 `--check update` PASS.
 
+### v2 images (2026-11-30, commit c5f192d RTL, node 0; nothing written to flash)
+
+| image | build | WNS / WHS | critical warnings | `.bin` size | ends at | sha256 (`top.bin`) |
+|---|---|---|---|---|---|---|
+| ku5p_pcie `build_golden/` (VER 0x00020002) | 11 min 45 s | +0.608 / +0.010 ns | 0 | 4946232 B | 0x4B7937 (296648 B below 0x500000) | `10d6445acd950fb88e5249a6dd7daeb3be4af995e4c997db78a08f10f07d7d79` |
+| ku5p_10g `build_update/` (VER 0x000A0005) | 28 min 53 s | +0.446 / +0.011 ns | 0 | 6501880 B | 0x500000 + 0x6335F7 (slot 11534336 B) | `864ef701ff3361baf1503afa6e1397fa5ee38dcc0802eef2b829dd097c5e5034` |
+
+`sha256.txt` next to each image also has the `.bit`. Packet decode: one sync word, IDCODE 04a62093,
+WBSTAR 0, no IPROG in either; TIMER 00000000 (golden) / 40030000 (update); `--check golden` / `--check
+update` PASS. write_cfgmem (`tools/mb_layout.tcl`) accepts the combined image: golden 0x000000-0x4B7937,
+update sync word at 0x500050. `sim/run_mb_sim.sh` 5/5 PASS in ku5p_pcie and in ku5p_10g (model WBSTAR
+00500000). The exchange (ku5p_exchange) gates its image against the 11534336-byte slot.
+
 ### Hardware plan (S1-S7: each needs review and the user's go; not done)
 - **S1 rehearsal on the RK-XCKU5P-F** (same die, USB-C JTAG): required before S4 and for the blank-slot
   tests. On 2026-11-29 the board is not connected to oldgamer or zlab (lsusb: only the Platform Cable on
   the K7), and its flash part is not recorded here (the `squeeze` repo is not on the build VM). Either it
   gets connected first, or the user accepts S4 without a rehearsal.
 - **S2**: heads-up to R3 / lab; a fresh full backup (`fpgaflash -b ku5p read`), verified against the file.
-- **Gate before S3**: the flash prefix must equal v3/top.bin (6469612 bytes from 0) and nothing bootable may
-  sit at or above 0x680000 (`fpgaflash read` of the slot, `mbparse.py --scan`: no sync word).
-- **S3**: `fpgaflash -b ku5p -s update write build_update/top.bin` (verified). No risk: nothing boots it.
-- **S4**: `fpgaflash -b ku5p -s golden --golden write build_golden/top.bin` (verified; the running image is
-  unaffected, so a failed write is redone or the backup restored **before** any reboot or power-off).
-  This is the only step that can brick the card (J4 cable). The golden is written once.
-- **S5**: `reboot` -> VER 0x000A0004 and `bootsts`; `reboot -s update` -> 0x000A0005; `reboot` -> golden.
+- **Gate before S4**: the flash prefix must equal v3/top.bin (6469612 bytes from 0) and nothing else
+  bootable may be in the flash (`fpgaflash read`, `mbparse.py --scan`: one sync word, at 0x50).
+- **v2 order: S4, then S3**, because the v3 image now in flash (to 0x62B7EB) overlaps the update slot
+  (from 0x500000). No reboot or power-off between them.
+- **S4**: `fpgaflash -b ku5p -s golden --golden write ku5p_pcie/build_golden/top.bin` (verified; the running
+  image is unaffected, so a failed write is redone or the backup restored **before** any reboot or
+  power-off). This is the only step that can brick the card (J4 cable). The golden is written once. The
+  part of v3 beyond the golden's end (0x4B7938-0x4FFFFF) is never read (the golden ends first).
+- **S3**: `fpgaflash -b ku5p -s update write ku5p_10g/build_update/top.bin` (verified).
+- **S5**: `reboot` -> VER 0x00020002 and `bootsts`; `reboot -s update` -> 0x000A0005; `reboot` -> golden.
   Pass: UPDT reaches VER 0x000A0005 and `bootsts` shows no watchdog timeout (WTO) for it. (TIMER_CFG
   0x30000: review's best reading is CFGMCLK/256 units, ~0.8-1.0 s, against a ~0.25 s load.)
 - **S6, fallback** (update slot only): a 64 KB erase mid-image (CRC error) and a K7 image (wrong IDCODE)

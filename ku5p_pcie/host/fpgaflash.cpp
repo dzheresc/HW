@@ -14,8 +14,8 @@
 //   fpgaflash ... bootsts                         (MultiBoot: BOOTSTS of the last configuration)
 //   fpgaflash list                                (supported boards present)
 //
-// KU5P MultiBoot layout (ku5p_10g README, MultiBoot): golden slot 0x000000-0x67FFFF, update slot
-// 0x680000-0xFFFFFF (kUpdate below; must equal ku5p_10g/rtl/mb_layout.vh, which ku5p_10g's build
+// KU5P MultiBoot layout (ku5p_10g README, MultiBoot): golden slot 0x000000-0x4FFFFF, update slot
+// 0x500000-0xFFFFFF (kUpdate below; must equal ku5p_10g/rtl/mb_layout.vh, which ku5p_10g's build
 // checks; at run time it is compared with the design's MBADDR register). `-s golden|update` names a
 // slot for read/verify/erase/write instead of an OFFSET. On the KU5P, any erase/write that touches the
 // golden slot (address 0 included, also for a plain single-image layout) is refused unless --golden
@@ -376,7 +376,7 @@ void eraseRange(Flash& f, uint32_t off, uint32_t len) {
 }
 
 // ---------------- KU5P MultiBoot layout and image checks ----------------
-constexpr uint32_t kUpdate = 0x680000;   // the boundary: one line to change (with mb_layout.vh)
+constexpr uint32_t kUpdate = 0x500000;   // the boundary: one line to change (with mb_layout.vh)
 constexpr uint32_t kKuFlash = 16u << 20, kGolden = 0x000000;
 constexpr uint32_t kGoldenSlot = kUpdate - kGolden, kUpdateSlot = kKuFlash - kUpdate;
 static_assert(kUpdate % 0x10000 == 0, "the slot boundary must be a multiple of the 64 KB erase sector");
