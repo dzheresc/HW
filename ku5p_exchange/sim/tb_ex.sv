@@ -195,6 +195,12 @@ module tb_ex;
     localparam [47:0] CMAC = 48'h248A076E19B0, BMAC = 48'h024B3700006E;
     localparam [31:0] CIP  = 32'h0A1E0002,     BIP  = 32'h0A140001;
     integer f, f1, f2, n1, n2, i;
+    realtime t_tx0, t_rx0;  reg arm = 0;
+    // XGMII start of the TB's first frame on lane 2 (peer TX) and of the first frame back (peer RX)
+    always @(posedge lclk[2]) begin
+        if (arm && t_tx0 == 0 && (ln[2].rxc[0] && ln[2].rxd[7:0] == 8'hFB || ln[2].rxc[4] && ln[2].rxd[39:32] == 8'hFB)) t_tx0 = $realtime;
+        if (arm && t_tx0 != 0 && t_rx0 == 0 && (ln[2].txc[0] && ln[2].txd[7:0] == 8'hFB || ln[2].txc[4] && ln[2].txd[39:32] == 8'hFB)) t_rx0 = $realtime;
+    end
     reg [31:0] v;
 
     // ---------------- log drain and checks ----------------
@@ -217,10 +223,12 @@ module tb_ex;
         repeat (50) @(posedge uclk);
 
         // ===== 1. client order on lane 2 =====
+        t_tx0 = 0; t_rx0 = 0; arm = 1;
         build(ADDR2[79:32], CMAC, ADDR2[31:0], CIP, 16'd9001, 2, 1, msg_o("B", 0, 0, 16'd1, 32'd1, 32'd10100, 32'd10), 0);
         send(2);
         #3000;
         f = next_frame(2, 0, 16'd9000);
+        $display("latency: XGMII /S/ of the order in -> XGMII /S/ of the first frame out on lane 2: %0.1f ns", t_rx0 - t_tx0);
         if (f < 0) begin $display("FAIL 1: no OE frame"); err = err + 1; end
         else begin
             chk_dgram(2, f, CMAC, CIP, 16'd9001, 16'd9000, 16'h454F, 1, 1, 1);
@@ -369,6 +377,11 @@ module tb_ex;
             chk("log 0x0100 records (CLEAR write)", nw, 1);
             chk("log bad-version record", n30, 1);
             chk("log input headers", nh1, 3);
+            // latency: aux of the OE output header records (MAC RX first beat -> TX FIFO first beat)
+            for (k = 0; k < nlg; k = k + 1)
+                if (lg[k][79:72] == 8'h05 && lg[k][111:96] == 16'd2 && lg[k][207:192] != 16'd9100)
+                    $display("latency: OE datagram %0d to port %0d: %0d core cycles (%0d ns)", lg[k][127:112],
+                             lg[k][207:192], lg[k][255:224], lg[k][255:224] * 32 / 5);
         end
 
         // ===== 8. core clock stopped =====

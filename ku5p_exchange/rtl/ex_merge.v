@@ -219,11 +219,14 @@ module ex_merge #(
                             addr[si] <= {hl_lane, eh[223:192], eh[239:224], eh[287:240]};
                         end
                         cur_sess <= si;  cur_lane <= hl_lane;
-                        dgram_id <= dgram_id + 1'b1;  cur_id <= dgram_id + 1'b1;
+                        // id 0 is CTRL's: skip it on the wrap
+                        dgram_id <= (dgram_id == 16'hFFFF) ? 16'd1 : dgram_id + 1'b1;
+                        cur_id   <= (dgram_id == 16'hFFFF) ? 16'd1 : dgram_id + 1'b1;
                         cur_ts <= eh[191:128];
                         firstm <= 1'b1;
                         hwe <= 1'b1;
-                        hwd <= {hcount == 0, 61'd0, dgram_id + 16'd1, hl_lane, eh[239:224], eh[223:192], eh[127:0]};
+                        hwd <= {hcount == 0, 61'd0, (dgram_id == 16'hFFFF) ? 16'd1 : dgram_id + 16'd1, hl_lane,
+                                eh[239:224], eh[223:192], eh[127:0]};
                         if (hcount != 0) st <= ST_FWD;
                     end
                 end

@@ -62,9 +62,9 @@ module ex_tx (
     reg [63:0] ob [0:3][0:79];
     reg [63:0] mb [0:3][0:79];
     reg        o_wb = 1'b0, o_open = 1'b0;  reg [5:0] o_n = 6'd0;
-    reg [3:0]  o_sess = 4'd0;  reg [15:0] o_id = 16'd0;  reg [7:0] o_eid = 8'd0;
+    reg [3:0]  o_sess = 4'd0;  reg [15:0] o_id = 16'd0;  reg [8:0] o_eid = 9'd0;   // [8] caused by CTRL
     reg [1:0]  o_full = 2'b00;
-    reg [5:0]  o_cnt [0:1];  reg [3:0] o_ss [0:1];  reg [15:0] o_did [0:1];  reg [7:0] o_e [0:1];
+    reg [5:0]  o_cnt [0:1];  reg [3:0] o_ss [0:1];  reg [15:0] o_did [0:1];  reg [8:0] o_e [0:1];
     reg        m_wb = 1'b0, m_open = 1'b0, m_snap = 1'b0;  reg [5:0] m_n = 6'd0;  reg [15:0] m_id = 16'd0;
     reg [1:0]  m_full = 2'b00;
     reg [5:0]  m_cnt [0:1];  reg m_sn [0:1];  reg [15:0] m_did [0:1];  reg [31:0] m_sq [0:1];  reg [7:0] m_ep [0:1];
@@ -89,14 +89,15 @@ module ex_tx (
                 end
                 o_open <= 1'b0;  o_n <= 6'd0;  o_ep <= 1'b1;
             end else begin : ow
-                reg [5:0] n;  reg [3:0] ss;  reg [15:0] id;  reg [7:0] eid;
+                reg [5:0] n;  reg [3:0] ss;  reg [15:0] id;  reg [8:0] eid;
                 n = o_n;  ss = o_sess;  id = o_id;  eid = o_eid;
                 if (bo_dg[16]) begin
                     if (o_open) begin
                         o_full[o_wb] <= 1'b1;  o_cnt[o_wb] <= o_n;  o_ss[o_wb] <= o_sess;
                         o_did[o_wb] <= o_id;   o_e[o_wb] <= o_eid;
                     end
-                    n = 6'd0;  ss = bo_data[259:256];  id = bo_dg[15:0];  eid = bo_data[269:262];
+                    n = 6'd0;  ss = bo_data[259:256];  id = bo_dg[15:0];
+                    eid = {bo_data[277:262] == 16'd0, bo_data[269:262]};   // engine dgram_id 0 = a CTRL input
                 end
                 ob[0][(o_tb ? 40 : 0) + n] <= bo_data[63:0];
                 ob[1][(o_tb ? 40 : 0) + n] <= bo_data[127:64];
@@ -185,6 +186,7 @@ module ex_tx (
     reg [127:0] f_hdr = 128'd0;
     reg [31:0] f_aux = 32'd0;
     reg [63:0] f_t0 = 64'd0;
+    reg        f_ctrl = 1'b0;             // the datagram was caused by a CTRL input: no RX time, aux 0
     reg        r_done_o = 1'b0, r_done_m = 1'b0;
     assign     f_done_o = r_done_o;  assign f_done_m = r_done_m;
     reg [31:0] sseq [0:15];
@@ -196,7 +198,7 @@ module ex_tx (
     wire       jm_v = m_full[0] | m_full[1];
     wire       jm_b = m_full[~m_wb] ? ~m_wb : m_wb;
     assign s_idx = o_ss[jo_b];
-    assign t_idx = o_e[jo_b];
+    assign t_idx = o_e[jo_b][7:0];
 
     function dst_ok(input [96:0] d); dst_ok = d[96] && d[95:48] != 48'd0; endfunction
     function [7:0] nbeats(input [5:0] n);   // ceil(max(60, 58 + 32n) / 8)
@@ -258,7 +260,7 @@ module ex_tx (
                     f_sport <= OE_PORT;
                     f_hdr <= {now_ns[47:0], 8'd0, oe_epoch, sseq[o_ss[jo_b]], 8'd2, 2'b00, o_cnt[jo_b], 16'h454F};
                     sseq[o_ss[jo_b]] <= sseq[o_ss[jo_b]] + o_cnt[jo_b];
-                    f_did <= o_did[jo_b];  f_t0 <= t_cyc;
+                    f_did <= o_did[jo_b];  f_t0 <= t_cyc;  f_ctrl <= o_e[jo_b][8];
                     f_csum <= ipsum(16'd44 + {o_cnt[jo_b], 5'd0}, ip_id, lane_addr[80*s_addr[97:96] +: 32], s_addr[95:64]);
                     f_b <= 8'd0;  f_nb <= nbeats(o_cnt[jo_b]);  f_lk <= lastkeep(o_cnt[jo_b]);
                     st <= S_BODY;
@@ -298,7 +300,7 @@ module ex_tx (
                 tx_keep <= (f_b == f_nb - 1'b1) ? f_lk : 8'hFF;
                 if (f_b == 8'd0) begin
                     ev_lane_tx[f_lane] <= 1'b1;
-                    f_aux <= f_md ? 32'd0 : now_cyc[31:0] - f_t0[31:0];
+                    f_aux <= (f_md || f_ctrl) ? 32'd0 : now_cyc[31:0] - f_t0[31:0];
                 end
                 f_b <= f_b + 1'b1;
                 if (f_b == f_nb - 1'b1) st <= S_REC;

@@ -2,7 +2,10 @@
 
 Exchange on the KU5P card: order ingestion, order books, matching engine, market data publisher, event log over PCIe. Part of the trading sim; see `ku5p_exchange/doc/architecture.md` and `ku5p_exchange/doc/protocol.md`.
 
-Status: phase 2. `model/` holds the C++ reference model (MatchEngine, unit tests, randomized invariant checker) and `exsim`, the UDP software exchange; see `model/README.md`. No FPGA design yet.
+Status: phase 4, the RTL shell. `model/` holds the C++ reference model and `exsim` (see `model/README.md`),
+`hls/match_engine` the HLS core. The FPGA design (`rtl/`, `build.tcl`) wraps the core; simulations pass
+(see "RTL shell" below). Not loaded on hardware; nothing is written to flash (the image is meant for the
+MultiBoot update slot, see ku5p_10g's README).
 
 `include/trading_proto.h` is the canonical protocol header (copies in `k7_trader/include` and `order_client/include`) (sha256 prefix `17bc4acf34d6d9b4`); change all three copies together.
 
@@ -99,3 +102,87 @@ Reset MD destinations, port 9100: lane 1 → 10.20.0.1 / 02:4B:37:00:00:6E (K7 S
 10.30.0.2 / 24:8A:07:6E:19:B0 (zlab ens6), both enabled; lanes 0 and 3 disabled. A destination with an
 all-zero MAC is never sent to, even if enabled. `exsim` accepts the same writes on stdin (`w <offset> <value>`) and logs them
 the same way.
+
+## RTL shell (`rtl/`, ku5p_exchange top)
+
+Built on ku5p_10g (`rtl/top.v`, `qsfp10g.v`, `link_port.v`): PCIe endpoint, flash SPI and REBOOT
+unchanged (pcie_cq_pio.v, spi_regs.v, fpga_reboot.v are byte-identical to ku5p_pcie's), the 4 QSFP lanes
+with their MAC + ARP/ping/UDP-7 responders, the BAR0 map below 0xE00. ku5p_10g's latency generator is
+removed; 0xE00..0xFFC is the trading map above. VERSION 0x00100000, MAGIC "EXCH".
+
+```
+lane RX (MAC, frame FIFO) -> lane->core FIFO -> ex_rx (lanes 1, 2) -> ex_merge (sessions, CTRL) -> ex_tap
+   -> match_engine (HLS) -> ex_tap -> ex_tx -> core->lane frame FIFO -> link_port aux TX -> lanes 0..3
+ex_tap / ex_rx / ex_merge / ex_tx / ex_regs records -> ex_log (URAM) -> BAR0 (ex_regs)
+```
+
+| file | |
+|---|---|
+| `rtl/ex_core.v` | the shell top: MMCM core clock, protocol clock, lane FIFOs, all blocks below |
+| `rtl/ex_rx.v` | per lane OE front end: parse, validate, realign, commit at the frame end, drop records |
+| `rtl/ex_merge.v` | session table, datagram-granularity merge of lanes 1/2 + CTRL, 512-entry engine input FIFO |
+| `rtl/ex_tap.v` | engine-boundary tap: ordered log copies, datagram ids and output boundaries, counter events |
+| `rtl/ex_tx.v` | OE and MD datagrams, MD replication, framing, epoch handling, output header records |
+| `rtl/ex_log.v`, `ex_lfifo.v` | the log: 6 sources, round robin, log seq, 4096 x 512 b URAM FIFO, PIO read side |
+| `rtl/ex_regs.v` | BAR0 0xE00..0xFFC, CTRL messages, SNAP_MS timer, stats record, counters |
+| `rtl/ex_defs.vh` | log record builder, event codes |
+| `rtl/verilog-ethernet/ptp_clock_cdc.v` | local replacement (core cycle counter Gray-crossed into the lane RX clock) |
+
+**Clocks.** core_clk = 156.25 MHz from an MMCM on the QSFP 100 MHz oscillator (100 x 12.5 / 8), the same
+oscillator as the GTs, so no drift; not a lane's TXUSRCLK2, because the four TX user clocks come from
+separate TXOUTCLK dividers with no fixed phase and a lane reset would stop the core. The engine, the front
+and back ends, the logger and the protocol clock (cycles; ns = cycles * 32 / 5) run on it. Lane TX/RX
+clocks stay per lane; every crossing is an async FIFO or a Gray counter. `clock_groups.tcl` (sourced after
+synth_design) makes core_clk and each lane TX clock its own asynchronous group. PCIe user_clk: registers
+and the log read side.
+
+**Decisions (design note + review, 2026-11-29).**
+- One 16-entry session table keyed (lane, ip, port) -> 4-bit index (the engine carries it; the back end
+  and the tap read the address by index). It is emptied at the CLEAR's epoch beat, after ex_tx has sent the
+  CLEAR's 'C' 'K' responses (clr_done); OE datagrams that arrive while a CLEAR is outstanding wait in the
+  ex_rx buffers (an overflow there is an E_FIFO_FULL drop).
+- FCS hold = store and forward behind the MAC's RX frame FIFO (bad-FCS frames never come out). It costs
+  the frame length (12 cycles for a 1-message datagram); cut-through with commit at the FCS is a v2 item.
+- RX timestamp = the frame's first beat at the MAC RX (lane RX clock): the MAC's PTP tuser path, fed with
+  the core cycle counter through xpm_cdc_gray (32 bits), travels with the frame through the frame FIFO.
+- Engine input FIFO: 512 entries x 352 b in BRAM (engine word 288: msg + {first, dgram_id, lane, session,
+  src}; + the RX cycle 64). A datagram is admitted only whole and only with 8 entries left for CTRL; CTRL
+  messages ('K', 'B', 'H', 'S') are never dropped (the register side waits).
+- Snapshots enter the engine as CTRL 'S' only (SNAP_MS timer); ex_tx just packs what the engine emits.
+- Log order: every engine-boundary record goes through ex_tap's single ordered stream (outputs before a new
+  input in the same cycle), so log_seq is processing order and an OE-out copy never overtakes its OE-in.
+  Streams stall only for that one-record-per-cycle contention; a full log FIFO drops and counts.
+- Output datagrams: OE per session, closed at the engine's `last`, at 40 messages or at a session change;
+  no coalescing across inputs in v1. MD closed at `last` or 40, one copy per enabled destination.
+- BAR0 reads never depend on the core clock or the engine: registers and shadows (26 us) in the user
+  clock, LOG_COUNT/LOG_DATA from the logger's user-clock side, LOG_SEQ via a Gray crossing. If the core
+  clock stops (no shadow for ~0.8 ms), the shadowed reads return 0xDEADBEEF.
+- Log FIFO in URAM (8), engine 16: 24 URAM of 64.
+
+**Latency.** Measured in tb_ex (the output header record's `aux`: MAC RX first beat of the input ->
+first beat of the OE frame into the lane's TX FIFO, core cycles): a 1-message 'O' that rests 78 cycles
+(499 ns) for its 'A'; the crossing IOC's 'A' to the bot 73 cycles; the fills' 'E' 107 / 122 cycles. XGMII
+/S/ of the order in -> XGMII /S/ of the 'A' out, i.e. including both MACs but not the PCS/GT: 704 ns.
+That is above the design note's estimate (45-60 cycles, 290-380 ns): the store and forward in the MAC's
+RX frame FIFO, its internal clock crossing, the lane->core FIFO, the merge's 2 cycles per entry, the
+engine (cosim average 21) and the back end's datagram close + header add up; not yet optimised (v2:
+cut-through RX, a 1-cycle merge). Outputs caused by a CTRL input (CLEAR's 'C' 'K') have aux 0.
+
+**Simulation** (`sim/run_sim.sh [tb_front|tb_pcie|tb_reboot|tb_ex]`, Docker, see its header; needs the
+packaged HLS IP for tb_ex):
+- `tb_front`: ex_rx x2 + ex_merge with frames at the MAC tap: every drop code (0x0110..0x0116) and its
+  record, sessions (heartbeat creation, reuse, the 17th key), the whole-datagram FIFO-full drop, CTRL, the
+  CLEAR hold and the renumbering at the epoch beat, the RX timestamp. PASS.
+- `tb_pcie`, `tb_reboot`: gate 2 of architecture.md: ku5p_pcie's tb.v against this BAR0 decode (spi_regs
+  ORed with ex_regs; all ku5p_pcie checks plus VERSION, FEAT, REBOOT signature, MAGIC, a reserved offset)
+  and ku5p_pcie's tb_reboot on this fpga_reboot.v. PASS.
+- `tb_ex`: ex_core with the HLS match_engine RTL, the MMCM, and a real link_port MAC per lane against a
+  verilog-ethernet peer MAC: an order and a crossing IOC (every OE response frame and both MD copies byte
+  for byte), counters, CLEAR, a bad-version drop, snapshots, the log over BAR0 (contiguous seq, order),
+  0xDEADBEEF with the core clock stopped. PASS (2.5 ms simulated). The expected values are derived from
+  protocol.md and the engine README; a comparison against the C++ model's outputs is still to do.
+
+**Build**: `./timed_build.sh ku5p_exchange 2024.2 0 gen_ip build` from the HW root, after packaging the
+HLS core (`cd hls/match_engine && NODE=0 ./run.sh csynth && NODE=0 ./run.sh package`). build.tcl reads the
+packaged IP (ip_repo_paths, `match_engine_0`) and fails if build/top.bin is larger than the MultiBoot
+update slot (9961472 bytes).

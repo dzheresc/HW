@@ -1,4 +1,5 @@
-# ku5p_10g non-project build (run gen_ip.tcl once first):
+# ku5p_exchange non-project build (run gen_ip.tcl once first, and package the HLS engine:
+#   (cd hls/match_engine && NODE=0 ./run.sh csynth && NODE=0 ./run.sh package)):
 #   vivado -mode batch -source build.tcl [-tclargs [dual] [noleds]]
 #   dual:   also drive the second flash of a dual QSPI pair (SPI_BUSWIDTH 8; not on this board)
 #   noleds: leave the six user LEDs undriven
@@ -13,15 +14,24 @@ create_project -in_memory -part xcku5p-ffvb676-1-e
 read_ip [list $d/ip/pcie_ku/pcie_ku.xci $d/ip/jtag_axi_m/jtag_axi_m.xci $d/ip/gty10g_full/gty10g_full.xci $d/ip/gty10g_ch/gty10g_ch.xci]
 set part [get_property PART [lindex [get_ips pcie_ku] 0]]
 if {$part ne "" && $part ne [get_property PART [current_project]]} { set_property PART $part [current_project] }
+# the HLS matching engine from its IP catalog package
+set hls_ip $d/hls/match_engine/work/hls/impl/ip
+if {![file exists $hls_ip/component.xml]} { error "HLS IP not packaged: $hls_ip" }
+set_property ip_repo_paths $hls_ip [current_project]
+update_ip_catalog
+file mkdir $d/ip
+create_ip -vlnv xilinx.com:hls:match_engine:1.0 -module_name match_engine_0 -dir $d/ip -force
 set_property generate_synth_checkpoint false [get_files *.xci]
 generate_target all [get_ips]
 read_verilog [concat [glob $d/rtl/*.v] [glob $d/rtl/verilog-ethernet/*.v]]
+read_verilog -sv [glob $d/rtl/*.vh]
+set_property file_type {Verilog Header} [get_files *.vh]
 read_xdc $d/top.xdc
 if {$dual} { read_xdc $d/dual_qspi.xdc }
-set defs {}
+set defs {EX_HLS_IP}
 if {$dual} { lappend defs DUAL_QSPI }
 if {$leds} { lappend defs BOARD_LEDS }
-set sargs [list -top top -generic LANES=8 -generic DATA_W=256]
+set sargs [list -top top -generic LANES=8 -generic DATA_W=256 -include_dirs $d/rtl]
 foreach v $defs { lappend sargs -verilog_define $v }
 synth_design {*}$sargs
 source $d/clock_groups.tcl
@@ -49,5 +59,10 @@ if {$dual} {
 } else {
   write_cfgmem -force -format bin -size 16 -interface SPIx4 -loadbit "up 0x0 build/top.bit" build/top.bin
 }
+# size gate: the exchange goes into the MultiBoot update slot (ku5p_10g README, MultiBoot:
+# 0x680000-0xFFFFFF, 9961472 bytes)
+set sz [file size build/top.bin]
+if {$sz > 9961472} { error "SIZE GATE: build/top.bin is $sz bytes > update slot 9961472" }
+puts "SIZE GATE OK: $sz bytes (update slot 9961472)"
 set wns [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]
 puts "BUILD DONE  part $part  dual $dual  WNS $wns"

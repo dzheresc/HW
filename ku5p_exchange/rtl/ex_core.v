@@ -148,7 +148,12 @@ module ex_core (
         .c_oe_in(c_oe_in), .c_acc(c_acc), .c_rej(c_rej), .c_fill(c_fill), .c_canc(c_canc), .c_md(c_md),
         .c_rest_inc(c_ri), .c_rest_dec(c_rd), .c_epoch(c_ep), .c_rej_i(c_rej_i), .dgram_id());
 
+    // build: the packaged IP (match_engine_0, build.tcl defines EX_HLS_IP); sim: the HLS RTL
+`ifdef EX_HLS_IP
+    match_engine_0 u_engine (.ap_clk(clk), .ap_rst_n(~rst),
+`else
     match_engine u_engine (.ap_clk(clk), .ap_rst_n(~rst),
+`endif
         .in_r_TDATA(ei_d), .in_r_TVALID(ei_v), .in_r_TREADY(ei_r),
         .oe_out_TDATA(eo_d), .oe_out_TVALID(eo_v), .oe_out_TREADY(eo_r),
         .md_out_TDATA(em_d), .md_out_TVALID(em_v), .md_out_TREADY(em_r),

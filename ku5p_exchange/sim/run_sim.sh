@@ -2,6 +2,7 @@
 # ku5p_exchange simulations with Vivado 2024.2 xsim. Each prints PASS or FAIL.
 #   tb_front  ex_rx x2 + ex_merge: OE validation, sessions, whole-datagram drops, CTRL, CLEAR hold
 #   tb_ex     ex_core + the HLS match_engine RTL + real MACs per lane (see the TB header)
+#   tb_model  ex_core against the C++ golden model (model_gen.cpp scenario, SEED / N env, default 1 / 300)
 #   tb_pcie   gate 2: ku5p_pcie's tb.v against this BAR0 decode (spi_regs | ex_regs), DATA_W 256
 #   tb_reboot gate 2: ku5p_pcie's tb_reboot.v on this design's fpga_reboot.v (IPROG sequence)
 # Needs the HLS IP: (cd hls/match_engine && NODE=0 ./run.sh csynth && NODE=0 ./run.sh package).
@@ -33,6 +34,16 @@ for tb in ${1:-tb_front tb_pcie tb_reboot tb_ex}; do
            $R/link_port.v $R/echo_core.v $E/eth_mac_10g_fifo.v $E/eth_mac_10g.v $E/axis_xgmii_rx_64.v $E/axis_xgmii_tx_64.v
            $E/lfsr.v $E/axis_fifo.v $E/axis_async_fifo.v $E/axis_async_fifo_adapter.v $E/axis_adapter.v $E/ptp_clock_cdc.v
            $H/*.v $V/../data/verilog/src/glbl.v" ;;
+    tb_model)
+      [ -d "$H" ] || { echo "run_sim: FAIL tb_model (no HLS IP in $H)"; f=1; continue; }
+      cp $H/*.dat . 2>/dev/null || true
+      mkdir -p model_run
+      g++ -std=c++17 -O2 -o model_run/model_gen model_gen.cpp ../model/match_engine.cpp || exit 1
+      model_run/model_gen ${SEED:-1} ${N:-300} model_run
+      SRC="tb_model.sv $R/ex_core.v $R/ex_rx.v $R/ex_merge.v $R/ex_tap.v $R/ex_tx.v $R/ex_log.v $R/ex_regs.v $R/ex_lfifo.v
+           $R/link_port.v $R/echo_core.v $E/eth_mac_10g_fifo.v $E/eth_mac_10g.v $E/axis_xgmii_rx_64.v $E/axis_xgmii_tx_64.v
+           $E/lfsr.v $E/axis_fifo.v $E/axis_async_fifo.v $E/axis_async_fifo_adapter.v $E/axis_adapter.v $E/ptp_clock_cdc.v
+           $H/*.v $V/../data/verilog/src/glbl.v" ;;
     tb_pcie)  SRC="-d DW=256 tb_pcie.v $R/pcie_cq_pio.v $R/spi_regs.v $R/ex_regs.v $R/ex_lfifo.v $V/../data/verilog/src/glbl.v" ;;
     tb_reboot) SRC="tb_reboot.v $R/fpga_reboot.v" ;;
     *) echo "unknown $tb"; exit 2 ;;
@@ -40,7 +51,7 @@ for tb in ${1:-tb_front tb_pcie tb_reboot tb_ex}; do
   SV=-sv; [ $tb = tb_reboot ] && SV=""                      # as in ku5p_pcie: plain Verilog
   $V/xvlog $SV -i $R $SRC > xvlog.out 2>&1 || { grep -E "ERROR" xvlog.out | head; exit 1; }
   top=$tb; [ $tb = tb_pcie ] && top=tb
-  G=""; [ $tb = tb_ex -o $tb = tb_pcie ] && G=glbl
+  G=""; [ $tb = tb_ex -o $tb = tb_pcie -o $tb = tb_model ] && G=glbl
   L="-L unisims_ver -L xpm"; [ $tb = tb_reboot ] && L=""     # tb_reboot has its own ICAPE3 stub
   $V/xelab -debug off $L $top $G -s $tb > xelab.out 2>&1 || { grep -E "ERROR" xelab.out | head; exit 1; }
   rc=0; $V/xsim $tb -R > xsim.out 2>&1 || rc=$?
