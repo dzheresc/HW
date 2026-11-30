@@ -112,6 +112,14 @@ module tr_rx #(
     reg         cm_md = 1'b0;
     reg [AW:0]  cm_wp = 0;
     reg [127:0] cm_hdr;
+    // the commit's log record, one cycle later (see the commit below)
+    localparam [2:0] LQ_NONE = 3'd0, LQ_OE_DUP = 3'd1, LQ_OE_GAP = 3'd2, LQ_OE_RESTART = 3'd3,
+                     LQ_MD_EPOCH = 3'd4, LQ_MD_GAP = 3'd5;
+    reg [2:0]   lq_kind = 3'd0;
+    reg [31:0]  lq_seq = 0, lq_oexp = 0, lq_odiff = 0, lq_cexp = 0, lq_cdiff = 0;
+    reg [7:0]   lq_curep = 0, lq_cep = 0;
+    reg [15:0]  lq_id = 0;
+    reg [127:0] lq_hdr = 0;
     reg [63:0]  cm_ts;
     reg [31:0]  cm_ip;
     reg [15:0]  cm_port;
@@ -249,21 +257,24 @@ module tr_rx #(
             end
         end
         // commit: header entry into its reserved slot, then release
+        // The commit's log record (dup / OE gap / restart / MD epoch / MD gap) is built one cycle after
+        // the commit from registered operands (lq_*): only the 3-bit kind depends on the seq checks in
+        // the commit cycle, not the 512-bit record (cm_hdr -> o_diff / o_dup -> lg_rec was a 17-level
+        // path). The commit itself (drop, header write, seq state) is unchanged, so t2t is too; the
+        // record reaches tr_log one cycle later (its ts is stamped there).
+        lq_kind <= LQ_NONE;
+        if (cm) begin
+            lq_seq <= c_seq;  lq_oexp <= o_exp;  lq_odiff <= o_diff;  lq_cexp <= c_exp;  lq_cdiff <= c_seq - c_exp;
+            lq_curep <= cur_ep;  lq_cep <= c_ep;  lq_id <= id_in;  lq_hdr <= cm_hdr;
+        end
         if (cm & o_dup) begin
             wp <= hp;  ev_drop <= 1'b1;
-            begin
-                lg_push <= 1'b1;
-                lg_rec  <= lrec(now_ns, K_ERROR, E_OE_DUP, 16'd0, c_seq, o_exp[15:0], o_exp, {128'd0, cm_hdr});
-            end
+            lq_kind <= LQ_OE_DUP;
         end else if (cm) begin
             if (~cm_md) begin
                 have_oe <= 1'b1;  oe_ep <= c_ep;  oe_exp <= c_seq + cm_n;
                 if (o_s1) oe_ts1 <= cm_hdr[127:80];
-                if (o_gap | o_rst) begin
-                    lg_push <= 1'b1;
-                    lg_rec  <= lrec(now_ns, K_ERROR, o_rst ? E_OE_RESTART : E_OE_GAP, id_in, c_seq, o_exp[15:0],
-                                    o_rst ? o_exp : o_diff, {128'd0, cm_hdr});
-                end
+                if (o_gap | o_rst) lq_kind <= o_rst ? LQ_OE_RESTART : LQ_OE_GAP;
             end
             mwe <= 1'b1;  mwa <= hp;
             mwd <= {1'b1, cm_md ? {cm_ep_flags(c_ep, c_snap, c_gap, c_ech)} : 16'd0,
@@ -274,13 +285,30 @@ module tr_rx #(
                 have_ep <= 1'b1;  cur_ep <= c_ep;
                 exp_seq <= c_snap ? c_seq : c_seq + cm_n;
                 ev_gap <= c_gap;  ev_epoch <= c_ech;
-                if (c_gap || c_ech) begin
-                    lg_push <= 1'b1;
-                    lg_rec  <= c_ech ? lrec(now_ns, K_STATE, S_EPOCH, id_in, {24'd0, cur_ep}, 16'd0, {24'd0, c_ep}, {128'd0, cm_hdr})
-                                     : lrec(now_ns, K_ERROR, E_SEQ_GAP, id_in, c_seq, c_exp[15:0], c_seq - c_exp, {128'd0, cm_hdr});
-                end
+                if (c_gap || c_ech) lq_kind <= c_ech ? LQ_MD_EPOCH : LQ_MD_GAP;
             end
         end
+
+        case (lq_kind)
+            LQ_OE_DUP: begin
+                lg_push <= 1'b1;
+                lg_rec  <= lrec(now_ns, K_ERROR, E_OE_DUP, 16'd0, lq_seq, lq_oexp[15:0], lq_oexp, {128'd0, lq_hdr});
+            end
+            LQ_OE_GAP, LQ_OE_RESTART: begin
+                lg_push <= 1'b1;
+                lg_rec  <= lrec(now_ns, K_ERROR, lq_kind == LQ_OE_RESTART ? E_OE_RESTART : E_OE_GAP, lq_id, lq_seq,
+                                lq_oexp[15:0], lq_kind == LQ_OE_RESTART ? lq_oexp : lq_odiff, {128'd0, lq_hdr});
+            end
+            LQ_MD_EPOCH: begin
+                lg_push <= 1'b1;
+                lg_rec  <= lrec(now_ns, K_STATE, S_EPOCH, lq_id, {24'd0, lq_curep}, 16'd0, {24'd0, lq_cep}, {128'd0, lq_hdr});
+            end
+            LQ_MD_GAP: begin
+                lg_push <= 1'b1;
+                lg_rec  <= lrec(now_ns, K_ERROR, E_SEQ_GAP, lq_id, lq_seq, lq_cexp[15:0], lq_cdiff, {128'd0, lq_hdr});
+            end
+            default: ;
+        endcase
 
         if (cm2) cp <= cm2_wp;            // the header entry is in memory from now on
         if (mwe) mem[mwa[AW-1:0]] <= mwd;
@@ -299,7 +327,7 @@ module tr_rx #(
         if (rst) begin
             in_frame <= 1'b0;  bi <= 11'd0;  cand <= 1'b0;
             wp <= 0;  cp <= 0;  rp <= 0;  hp <= 0;  cm <= 1'b0;  cm2 <= 1'b0;  mwe <= 1'b0;
-            have_ep <= 1'b0;  exp_seq <= 32'd1;  have_oe <= 1'b0;  oe_exp <= 32'd1;
+            have_ep <= 1'b0;  exp_seq <= 32'd1;  have_oe <= 1'b0;  oe_exp <= 32'd1;  lq_kind <= LQ_NONE;
         end
     end
 
