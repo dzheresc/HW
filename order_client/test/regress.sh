@@ -521,5 +521,68 @@ if [ "$nrec" -ge 1 ] && [ "$ndrop" -gt 0 ] && [ "$((nmal + ndrop))" = "${sent:-x
   pass "flow end-of-run drops: $sent sent = $nmal read + $ndrop dropped ($nrec 0x30/12 record)"
 else fail "flow end-of-run drops" "sent ${sent:-?}, read $nmal, dropped $ndrop in $nrec records: $(grep -E 'dropped|final' fd.out | head -2)"; fi
 
+# 27. md's stats record ts (review-2 of #76: its mutants "always now", "3 ms early" and "no look at
+#     the queue in the stats branch" passed every case). A stats record must not be stamped earlier
+#     than a record before it or later than the record after it (50 us slack). The stimulus makes
+#     md's main thread stall where that matters: md --top writes its screen into a FIFO with a 4 KB
+#     pipe whose reader reads nothing for 3.5 s, so from ~1.3 s on md blocks in a draw while MD
+#     datagrams (500/s, injected directly) queue up behind it. md was idle when that draw began, so
+#     the stats record that fell due at 2 s (written when the draw returns) must take the first
+#     queued datagram's receive ts, not "now". Precondition, asserted: at least one stats record was
+#     stamped from the queue (ts = the next record's ts); if none was (the pipe didn't shrink, the
+#     stall missed the 1 s marks), the case says so and retries, up to 3 attempts, then FAILS with
+#     "stimulus not delivered".
+MP6=$((BASE + 96))
+st_res=""
+for attempt in 1 2 3; do
+  mkfifo top$attempt.fifo
+  python3 - top$attempt.fifo <<'PY' &
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try: fcntl.fcntl(fd, 1031, 4096)   # F_SETPIPE_SZ: a 4 KB pipe, so md's draws block
+except OSError: pass
+time.sleep(3.5)                    # md's draws fill the pipe in ~1.3 s and then block until here
+while os.read(fd, 65536): pass
+PY
+  RDR=$!
+  "$OEC" --md-port "$MP6" --bind 127.0.0.1 --log mdst$attempt.log md --top --duration 5 > top$attempt.fifo 2> mdst.err &
+  M1=$!
+  wait_ready mdst.err
+  python3 - "$MP6" <<'PY'
+import socket, struct, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+t0 = time.time()
+for i in range(1800):
+    hdr = struct.pack('<HBBIBB6s', 0x444D, 1, 2, i + 1, 1, 0, bytes(6))   # MD, count 1, version 2, epoch 1
+    s.sendto(hdr + b'Q' + bytes(31), ('127.0.0.1', int(sys.argv[1])))
+    while time.time() < t0 + (i + 1) / 500: time.sleep(0.0005)
+PY
+  wait $M1
+  wait $RDR
+  st_res=$(python3 - mdst$attempt.log <<'PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+recs = [(struct.unpack_from('<Q', d, i)[0], d[i + 9], struct.unpack_from('<H', d, i + 12)[0],
+         struct.unpack_from('<H', d, i + 24)[0]) for i in range(0, len(d) - 63, 64)]
+slack = 50000
+stats = bad = queued = 0
+for j, (ts, kind, code, w24) in enumerate(recs):
+    if kind != 0x40 or code != 2 or w24 != 0 or j == 0 or j + 1 >= len(recs): continue   # periodic md stats only
+    stats += 1
+    if recs[j - 1][0] > ts + slack or ts > recs[j + 1][0] + slack: bad += 1
+    if ts == recs[j + 1][0]: queued += 1
+print('bad' if bad or not stats else 'ok' if queued else 'nostim',
+      '%d stats records, %d out of order (> 50 us), %d stamped from the queue' % (stats, bad, queued))
+PY
+)
+  [ "${st_res%% *}" = nostim ] || break
+  echo "note: case 27 attempt $attempt: stimulus not delivered (no stats record fell in a stalled draw: ${st_res#nostim }): retrying" >&2
+done
+case "${st_res%% *}" in
+  ok) pass "md stats ts: ${st_res#ok } (attempt $attempt)" ;;
+  nostim) fail "md stats ts" "stimulus not delivered: 3 attempts, ${st_res#nostim }" ;;
+  *) fail "md stats ts" "${st_res#bad }" ;;
+esac
+
 echo "$fails failed"
 exit $fails
