@@ -41,7 +41,7 @@ std::string default_log_path() {
   return b;
 }
 
-bool Log::open(const std::string& path) {
+bool Log::open(const std::string& path, bool async) {
   f_ = fopen(path.c_str(), "ab");
   if (!f_) {
     fprintf(stderr, "oec: cannot open log %s: %s\n", path.c_str(), strerror(errno));
@@ -49,14 +49,22 @@ bool Log::open(const std::string& path) {
   }
   setvbuf(f_, nullptr, _IOFBF, 1 << 20);
   path_ = path;
+  static bool at_exit = (atexit([] { g_log.close(); }), true);  // exit() from option errors
+  (void)at_exit;
+  if (!async) return true;
   // 2^19 records = 32 MB: ~9 s of a 20k msg/s flow (~55k records/s) if the disk stops dead.
-  // Allocated (and so faulted in) here, not on the hot path.
-  ring_.assign(size_t(1) << 19, tp::LogRecord{});
+  // Allocated (and so faulted in) here, not on the hot path; that costs ~30 ms, which is why the
+  // one-shot commands log synchronously. OEC_LOG_RING (records, a power of 2 >= 16) is a test hook.
+  size_t n = size_t(1) << 19;
+  if (const char* e = getenv("OEC_LOG_RING")) {
+    unsigned long v = strtoul(e, nullptr, 10);
+    if (v >= 16 && (v & (v - 1)) == 0) n = v;
+    else fprintf(stderr, "oec: OEC_LOG_RING=%s ignored (a power of 2 >= 16)\n", e);
+  }
+  ring_.assign(n, tp::LogRecord{});
   head_ = tail_ = tail_seen_ = 0;
   stop_ = false;
   writer_ = std::thread([this] { write_loop(); });
-  static bool at_exit = (atexit([] { g_log.close(); }), true);  // exit() from option errors
-  (void)at_exit;
   return true;
 }
 void Log::close() {
@@ -64,11 +72,24 @@ void Log::close() {
     stop_.store(true, std::memory_order_release);
     writer_.join();
   }
-  if (f_) fclose(f_);
+  if (f_) {
+    if (fclose(f_) != 0 && !lost_errno_) lost_errno_ = errno;
+    if (lost_ || lost_errno_)
+      fprintf(stderr, "oec: log %s: write error (%s): %llu records not written\n", path_.c_str(),
+              strerror(lost_errno_), (unsigned long long)lost_);
+  }
   f_ = nullptr;
+  ring_.clear();
 }
 void Log::avoid_cpu(int cpu) {
   if (writer_.joinable()) oec::avoid_cpu(&writer_, cpu);
+}
+void Log::write(const tp::LogRecord* r, size_t n) {
+  size_t w = fwrite(r, sizeof *r, n, f_);
+  if (w < n) {  // disk full, I/O error: counted and reported at close
+    if (!lost_errno_) lost_errno_ = errno;
+    lost_ += n - w;
+  }
 }
 void Log::write_loop() {
   const uint64_t mask = ring_.size() - 1;
@@ -86,18 +107,19 @@ void Log::write_loop() {
     }
     while (t != h) {
       size_t i = size_t(t & mask), n = size_t(std::min<uint64_t>(h - t, ring_.size() - i));
-      fwrite(&ring_[i], sizeof(tp::LogRecord), n, f_);
+      write(&ring_[i], n);
       t += n;
     }
-    tail_.store(t, std::memory_order_release);
+    tail_.store(t, std::memory_order_release);  // only now may the logging thread reuse the slots
   }
-  fflush(f_);
+  if (fflush(f_) != 0 && !lost_errno_) lost_errno_ = errno;
 }
 void Log::put(tp::LogRecord& r) {
   if (!f_) return;
   r.component = tp::kCompClient;
   r.port = 0;
   r.log_seq = ++seq_;
+  if (ring_.empty()) return write(&r, 1);
   const uint64_t h = head_.load(std::memory_order_relaxed);
   if (h - tail_seen_ >= ring_.size()) {
     // Full: the writer is behind (disk stalled). Wait for it; never drop a record.
@@ -133,9 +155,13 @@ void Log::hdr(bool out, uint64_t ts, uint32_t ip, uint16_t port, const tp::Heade
 }
 void Log::event(uint8_t kind, uint16_t code, uint32_t w20, uint16_t w24, uint32_t aux,
                 const uint32_t* words, int nwords) {
+  if (f_) event_at(now_ns(), kind, code, w20, w24, aux, words, nwords);
+}
+void Log::event_at(uint64_t ts, uint8_t kind, uint16_t code, uint32_t w20, uint16_t w24, uint32_t aux,
+                   const uint32_t* words, int nwords) {
   if (!f_) return;
   tp::LogRecord r{};
-  r.ts = now_ns();
+  r.ts = ts;
   r.kind = kind;
   r.code = code;
   r.peer_ip = w20;

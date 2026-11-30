@@ -167,7 +167,8 @@ int main(int argc, char** argv) {
   prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
   if (!c.no_log) {
     if (c.log_path.empty()) c.log_path = default_log_path();
-    if (!g_log.open(c.log_path)) return 1;
+    // flow, md and batch log through the writer thread; buy/sell/cancel write directly (no ~30 ms ring set-up)
+    if (!g_log.open(c.log_path, cmd == "flow" || cmd == "md" || cmd == "batch")) return 1;
   }
   if (c.cpu >= 0) {
     g_log.avoid_cpu(c.cpu);  // the log writer runs anywhere but there
