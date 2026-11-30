@@ -219,7 +219,7 @@ module top (
   wire [63:0]  xgmii_rxd_a, xgmii_rxd_b;
   wire [7:0]   xgmii_rxc_a, xgmii_rxc_b;
   wire [31:0]  spi_rdata;
-  wire [31:0]  eth_rxwd;      // GT RX restart counts (eth10g clk, Gray), read as ETH_RXWD 0x044
+  wire [47:0]  eth_rxwd;      // GT RX restart counts (eth10g clk, Gray), ETH_RXWD 0x044, ETH_RXESC 0x048
 
   // Both cages only receive: their transmitters send XGMII idle (keeps the links up)
   eth10g eth (

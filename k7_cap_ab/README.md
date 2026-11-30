@@ -15,9 +15,15 @@ its README).
   GTRXRESET and RX MMCM reset, never the shared QPLL.
 - This covers what the wizard's own 100 us no-lock retry misses: a block lock toggling faster than 100 us,
   lock held with saturated bad blocks, and an RX PCS clock that stopped with lock frozen at 1.
-- BAR0 0x044 ETH_RXWD (RO), each count saturating at 255:
-  - [7:0] A, [15:8] B: watchdog firings.
-  - [23:16] A, [31:24] B: all full RX restarts by the wizard, including bring-up.
+- Escalation: after 8 firings without a stable lock, `rx_wd_esc` pulses the wizard's `soft_reset_rx_in`.
+  That restarts both cages' RX and clears the DFE AGC / LF hold, which per-cage restarts keep. It never
+  touches TX or the QPLL. At most one per 10 s; the other cage's RX blips for about 40 us. A cage asks only
+  while its hold may be set (`data_valid` 3 ms after its last RX restart), so an empty or dead cage
+  escalates at most once per outage.
+- Registers (RO), each count saturating at 255:
+  - 0x044 ETH_RXWD: [7:0] A, [15:8] B watchdog firings; [23:16] A, [31:24] B all full RX restarts by the
+    wizard, including bring-up.
+  - 0x048 ETH_RXESC: [7:0] A, [15:8] B escalations requested by that cage.
 - `sim/run_rxwd.sh` runs `tb_rxwd` and `tb_rxwd_fsm`, both PASS. `tb_rxwd_fsm` uses the generated wizard RX
   FSM; without the generated IP it runs `sim/gen_gtx10g.tcl` first.
 

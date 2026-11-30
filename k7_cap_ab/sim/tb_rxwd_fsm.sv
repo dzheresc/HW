@@ -1,15 +1,23 @@
 // rx_lock_wd against the real 7-series GT wizard RX startup FSM (gtx10g_rx_startup_fsm.v, generated
 // from ip/gtx10g/gtx10g.xci, with the parameters of gtx10g_init.v) and the real eth_phy_10g RX
 // watchdog, on a behavioural model of one GTX channel + RX MMCM + RX gearbox / PCS clock (gt_ch below).
-// Two channels side by side see the same far end:
+// Three channels:
 //   ref: data_valid = block lock synchronised into clk (as before rx_lock_wd), eth_phy_10g's reset request unused
-//   dut: data_valid from rx_lock_wd (as eth10g.v now), backstop 1 ms instead of 100 ms to keep the run short
+//   dut (cage A) and dutb (cage B): as eth10g.v now, data_valid from rx_lock_wd, both RX FSMs on one
+//   soft_reset_rx from rx_wd_esc; time-scaled: backstop 1 ms (not 100), stable lock 1 ms (not 10),
+//   escalation holdoff 20 ms (not 10 s); the 3 ms DFE-hold gate and the wizard's 3.6 ms are real time
+// ref and dut see the same far end; dutb's far end stays clean.
 // Scenarios: bring-up; 3 ms steady; a wedged RX (block lock toggling every 20 us with bad blocks, as
 // with a wedged CDR / DFE: cleared only by GTRXRESET); a stopped RX PCS clock with block lock frozen at 1
 // (RX MMCM lost lock: cleared only by an RX MMCM reset); signal loss for 2 ms. ref shows the wizard's
-// gaps (it never recovers from the first two), dut recovers from all of them with one restart each.
-// Also: neither FSM ever asserts QPLL_RESET / CPLL_RESET, and rx_lock_wd's restart count equals the
-// RX MMCM resets the TB saw.
+// gaps (it never recovers from the first two), dut recovers from all of them with one restart each,
+// and none of them escalates. Then A's far end goes away: the per-cage restarts leave A's DFE AGC hold
+// set; the 8th backstop firing escalates (soft_reset_rx, clearing the hold). A locks again for 5 ms
+// (hold set again) and loses it: the next escalation waits for the 20 ms holdoff. After that A stays
+// without lock for 22 ms and does not escalate again (its hold cannot be set); none after the signal
+// returns either. Cage B only blips (one short RX restart per escalation, no watchdog firing).
+// Also: no FSM ever asserts QPLL_RESET / CPLL_RESET, and rx_lock_wd's restart counts equal the RX
+// MMCM resets the TB saw.
 `timescale 1ns/1ps
 `default_nettype none
 
@@ -73,7 +81,8 @@ endmodule
 module rx_chan #(parameter WD = 1) (
     input wire clk, input wire soft_reset, input wire sig, input wire wedge_set, input wire freeze_set,
     output wire fsm_done, output wire block_lock, output wire pcs_clk, output wire gtrxreset, output wire mmcm_reset,
-    output wire pll_reset, output wire [7:0] retries_gray, output wire [7:0] restarts_gray
+    output wire pll_reset, output wire [7:0] retries_gray, output wire [7:0] restarts_gray,
+    output wire esc_req, input wire esc_ack, output wire agc_hold
 );
     reg uclk = 1'b0;  always #1.5515 uclk = ~uclk;             // RXUSRCLK 322.27 MHz
     wire rxresetdone, mmcm_lock, recclk_stable, pcs_rst, reset_req, dv, qr, cr;
@@ -81,14 +90,14 @@ module rx_chan #(parameter WD = 1) (
         .freeze_set(freeze_set), .rxresetdone(rxresetdone), .mmcm_lock(mmcm_lock), .recclk_stable(recclk_stable),
         .pcs_clk(pcs_clk), .pcs_rst(pcs_rst), .block_lock(block_lock), .reset_req(reset_req));
     if (WD) begin : wd
-        rx_lock_wd #(.FR_HZ(100_000_000), .BACKSTOP_MS(1)) u_wd (.freerun(clk), .rxclk(pcs_clk), .rx_rst(pcs_rst),
-            .reset_req(reset_req), .block_lock(block_lock), .gt_restart(mmcm_reset), .data_valid(dv),
-            .retries_gray(retries_gray), .restarts_gray(restarts_gray));
+        rx_lock_wd #(.FR_HZ(100_000_000), .BACKSTOP_MS(1), .STABLE_MS(1)) u_wd (.freerun(clk), .rxclk(pcs_clk),
+            .rx_rst(pcs_rst), .reset_req(reset_req), .block_lock(block_lock), .gt_restart(mmcm_reset), .data_valid(dv),
+            .retries_gray(retries_gray), .restarts_gray(restarts_gray), .esc_req(esc_req), .esc_ack(esc_ack), .soft_rx(soft_reset));
     end else begin : nowd
         (* ASYNC_REG = "TRUE" *) reg [1:0] s = 2'b00;
         always @(posedge clk) s <= {s[0], block_lock};
         assign dv = s[1];
-        assign retries_gray = 8'd0, restarts_gray = 8'd0;
+        assign retries_gray = 8'd0, restarts_gray = 8'd0, esc_req = 1'b0;
     end
     gtx10g_RX_STARTUP_FSM #(.EXAMPLE_SIMULATION(0), .EQ_MODE("DFE"), .STABLE_CLOCK_PERIOD(10),
         .RETRY_COUNTER_BITWIDTH(8), .TX_QPLL_USED("TRUE"), .RX_QPLL_USED("TRUE"), .PHASE_ALIGNMENT_MANUAL("FALSE")
@@ -99,40 +108,59 @@ module rx_chan #(parameter WD = 1) (
         .RECCLK_MONITOR_RESTART(1'b0), .DATA_VALID(dv), .TXUSERRDY(1'b1),
         .GTRXRESET(gtrxreset), .MMCM_RESET(mmcm_reset), .QPLL_RESET(qr), .CPLL_RESET(cr),
         .RX_FSM_RESET_DONE(fsm_done), .RXUSERRDY(), .RUN_PHALIGNMENT(), .PHALIGNMENT_DONE(1'b1),
-        .RESET_PHALIGNMENT(), .RXDFEAGCHOLD(), .RXDFELFHOLD(), .RXLPMLFHOLD(), .RXLPMHFHOLD(), .RETRY_COUNTER());
+        .RESET_PHALIGNMENT(), .RXDFEAGCHOLD(agc_hold), .RXDFELFHOLD(), .RXLPMLFHOLD(), .RXLPMHFHOLD(), .RETRY_COUNTER());
     assign pll_reset = qr | cr;
 endmodule
 
 module tb_rxwd_fsm;
     reg clk = 1'b0;  always #5 clk = ~clk;
     reg soft_ref = 1'b1, soft_dut = 1'b1, sig = 1'b1, wedge = 1'b0, freeze = 1'b0;
-    wire done_r, done_d, bl_r, bl_d, pc_r, pc_d, gtr_r, gtr_d, mr_r, mr_d, pr_r, pr_d;
-    wire [7:0] rg, sg, u0, u1;
+    wire done_r, done_d, done_b, bl_r, bl_d, bl_b, pc_r, pc_d, pc_b, gtr_r, gtr_d, gtr_b, mr_r, mr_d, mr_b;
+    wire pr_r, pr_d, pr_b, agc_d, agc_b, eq_a, eq_b, esc_rst;
+    wire [1:0] ack;
+    wire [7:0] rg, sg, rgb, sgb, ea, eb, u0, u1;
     rx_chan #(.WD(0)) ref_ch (.clk(clk), .soft_reset(soft_ref), .sig(sig), .wedge_set(wedge), .freeze_set(freeze),
         .fsm_done(done_r), .block_lock(bl_r), .pcs_clk(pc_r), .gtrxreset(gtr_r), .mmcm_reset(mr_r), .pll_reset(pr_r),
-        .retries_gray(u0), .restarts_gray(u1));
-    rx_chan #(.WD(1)) dut_ch (.clk(clk), .soft_reset(soft_dut), .sig(sig), .wedge_set(wedge), .freeze_set(freeze),
+        .retries_gray(u0), .restarts_gray(u1), .esc_req(), .esc_ack(1'b0), .agc_hold());
+    rx_chan #(.WD(1)) dut_ch (.clk(clk), .soft_reset(soft_dut | esc_rst), .sig(sig), .wedge_set(wedge), .freeze_set(freeze),
         .fsm_done(done_d), .block_lock(bl_d), .pcs_clk(pc_d), .gtrxreset(gtr_d), .mmcm_reset(mr_d), .pll_reset(pr_d),
-        .retries_gray(rg), .restarts_gray(sg));
+        .retries_gray(rg), .restarts_gray(sg), .esc_req(eq_a), .esc_ack(ack[0]), .agc_hold(agc_d));
+    rx_chan #(.WD(1)) dutb_ch (.clk(clk), .soft_reset(soft_dut | esc_rst), .sig(1'b1), .wedge_set(1'b0), .freeze_set(1'b0),
+        .fsm_done(done_b), .block_lock(bl_b), .pcs_clk(pc_b), .gtrxreset(gtr_b), .mmcm_reset(mr_b), .pll_reset(pr_b),
+        .retries_gray(rgb), .restarts_gray(sgb), .esc_req(eq_b), .esc_ack(ack[1]), .agc_hold(agc_b));
+    rx_wd_esc #(.FR_HZ(100_000_000), .HOLDOFF_MS(20)) u_esc (.freerun(clk), .req({eq_b, eq_a}), .ack(ack),
+        .soft_reset_rx(esc_rst), .esc_gray_a(ea), .esc_gray_b(eb));
     function [7:0] g2b(input [7:0] x); integer i; begin g2b[7] = x[7]; for (i = 6; i >= 0; i = i - 1) g2b[i] = g2b[i+1] ^ x[i]; end endfunction
 
-    // RX restarts per channel = rising edges of GTRXRESET; MMCM resets likewise; PLL resets ever
-    integer rs_r = 0, rs_d = 0, mm_d = 0, pll = 0;
-    reg gtr_r_q = 1'b0, gtr_d_q = 1'b0, mr_d_q = 1'b1;   // the FSM's MMCM reset starts high (INIT value)
+    // RX restarts per channel = rising edges of GTRXRESET; MMCM resets likewise; PLL resets ever;
+    // escalation pulses and their spacing; cage B's longest stretch without block lock
+    integer rs_r = 0, rs_d = 0, rs_b = 0, mm_d = 0, mm_b = 0, pll = 0, nesc = 0, esc_gap = 0, b_run = 0, b_max = 0;
+    time    esc_t = 0;
+    reg gtr_r_q = 1'b0, gtr_d_q = 1'b0, gtr_b_q = 1'b0, mr_d_q = 1'b1, mr_b_q = 1'b1, esc_q = 1'b0, mon_b = 1'b0;
     always @(posedge clk) begin
-        gtr_r_q <= gtr_r;  gtr_d_q <= gtr_d;  mr_d_q <= mr_d;
+        gtr_r_q <= gtr_r;  gtr_d_q <= gtr_d;  gtr_b_q <= gtr_b;  mr_d_q <= mr_d;  mr_b_q <= mr_b;  esc_q <= esc_rst;
         if (gtr_r && !gtr_r_q) rs_r = rs_r + 1;
         if (gtr_d && !gtr_d_q) rs_d = rs_d + 1;
+        if (gtr_b && !gtr_b_q) rs_b = rs_b + 1;
         if (mr_d && !mr_d_q) mm_d = mm_d + 1;
-        if (pr_r || pr_d) pll = pll + 1;
+        if (mr_b && !mr_b_q) mm_b = mm_b + 1;
+        if (pr_r || pr_d || pr_b) pll = pll + 1;
+        if (esc_rst && !esc_q) begin
+            if (nesc != 0 && (esc_gap == 0 || $time - esc_t < esc_gap)) esc_gap = $time - esc_t;
+            nesc = nesc + 1;  esc_t = $time;
+        end
+        if (mon_b && !bl_b) begin b_run = b_run + 1;  if (b_run > b_max) b_max = b_run; end else b_run = 0;
     end
     // PCS clock edges per channel in a window (a stopped clock = no edges)
-    integer pe_r = 0, pe_d = 0;
+    integer pe_r = 0, pe_d = 0, pe_b = 0;
     always @(posedge pc_r) pe_r = pe_r + 1;
     always @(posedge pc_d) pe_d = pe_d + 1;
+    always @(posedge pc_b) pe_b = pe_b + 1;
     // healthy: FSM done, block lock, PCS clock running (edges in the last 10 us)
+    reg hb_ok;
     task health(output reg hr, output reg hd);
-        integer a, b; begin a = pe_r; b = pe_d; #10us; hr = done_r && bl_r && pe_r - a > 1000; hd = done_d && bl_d && pe_d - b > 1000; end
+        integer a, b, c; begin a = pe_r; b = pe_d; c = pe_b; #10us;
+            hr = done_r && bl_r && pe_r - a > 1000; hd = done_d && bl_d && pe_d - b > 1000; hb_ok = done_b && bl_b && pe_b - c > 1000; end
     endtask
 
     integer err = 0;
@@ -144,17 +172,21 @@ module tb_rxwd_fsm;
         begin if (got < lo) begin $display("FAIL %s: %0d, want >= %0d", what, got, lo); err = err + 1; end
               else $display("ok   %s = %0d (>= %0d)", what, got, lo); end
     endtask
+    task chk_le(input integer got, input integer hi, input string what);
+        begin if (got > hi) begin $display("FAIL %s: %0d, want <= %0d", what, got, hi); err = err + 1; end
+              else $display("ok   %s = %0d (<= %0d)", what, got, hi); end
+    endtask
     task do_wedge;  begin @(negedge clk); wedge = 1'b1;  @(negedge clk); wedge = 1'b0;  end endtask
     task do_freeze; begin @(negedge clk); freeze = 1'b1; @(negedge clk); freeze = 1'b0; end endtask
     // put ref back into a clean state (its own wedge / freeze outlive anything it does)
     task reset_ref; begin @(posedge clk); soft_ref = 1'b1; repeat (100) @(posedge clk); soft_ref = 1'b0; end endtask
 
     reg hr, hd;
-    integer r0, d0, m0, w0;
+    integer r0, d0, b0, w0;
     initial begin
         repeat (100) @(posedge clk);  soft_ref = 1'b0;  soft_dut = 1'b0;
         #1ms;  health(hr, hd);
-        chk(hr, 1, "ref up after bring-up");      chk(hd, 1, "dut up after bring-up");
+        chk(hr, 1, "ref up after bring-up");      chk(hd, 1, "dut up after bring-up");  chk(hb_ok, 1, "dutb up after bring-up");
         chk(rs_r, 1, "ref RX restarts at bring-up");  chk(rs_d, 1, "dut RX restarts at bring-up");
         chk(g2b(rg), 0, "dut watchdog retries at bring-up");
 
@@ -182,9 +214,45 @@ module tb_rxwd_fsm;
         chk_ge(rs_r - r0, 5, "ref restarts in 2 ms without signal");  chk_ge(rs_d - d0, 5, "dut restarts in 2 ms without signal");
         chk(hr, 1, "ref up after the signal returns");  chk(hd, 1, "dut up after the signal returns");
 
-        chk(pll, 0, "cycles with QPLL_RESET / CPLL_RESET from either RX FSM");
-        chk(g2b(sg), mm_d, "dut restart count vs RX MMCM resets seen");
+        // escalation: A's far end goes away (B keeps a clean link)
+        #4ms;  health(hr, hd);
+        chk(hd && hb_ok, 1, "dut and dutb up before the outage");
+        chk(nesc, 0, "escalations so far (wedge, freeze, 2 ms loss: none)");
+        chk(rs_b, 1, "dutb RX restarts so far (bring-up only)");
+        chk(agc_d, 1, "dut DFE AGC hold set (over 3.6 ms locked)");
+        b0 = rs_b;  w0 = g2b(rgb);  mon_b = 1'b1;
+        @(posedge clk);  sig = 1'b0;  #7ms;                          // t0 + 7 ms
+        chk(nesc, 0, "escalations after 7 ms without lock (7 firings)");
+        chk(agc_d, 1, "dut DFE AGC hold still set after 7 ms of per-cage restarts");
+        #2ms;                                                        // t0 + 9 ms
+        chk(nesc, 1, "escalations after 9 ms without lock (8th firing)");
+        chk(agc_d, 0, "dut DFE AGC hold cleared by the escalation");
+        sig = 1'b1;  #4.9ms;                                         // t0 + 13.9 ms
+        health(hr, hd);
+        chk(hd, 1, "dut up 4.9 ms after the signal returned");
+        chk(agc_d, 1, "dut DFE AGC hold set again after 3.6 ms locked");
+        sig = 1'b0;  #13.5ms;                                        // t0 + 27.4 ms: 8th firing at ~22, holdoff to ~28
+        chk(nesc, 1, "escalations at t0 + 27.4 ms (request waits for the 20 ms holdoff)");
+        #1.6ms;                                                      // t0 + 29 ms
+        chk(nesc, 2, "escalations at t0 + 29 ms (after the holdoff)");
+        chk_ge(esc_gap, 20_000_000, "ns between escalations");
+        chk(agc_d, 0, "dut DFE AGC hold cleared by the 2nd escalation");
+        #22ms;                                                       // t0 + 51 ms, holdoff over at ~48
+        chk(nesc, 2, "escalations after 22 more ms without lock (no lock, so no hold to clear)");
+        chk(g2b(ea), 2, "escalations counted for A");  chk(g2b(eb), 0, "escalations counted for B");
+        chk(rs_b - b0, 2, "dutb RX restarts during A's outages (one per escalation)");
+        chk_le(b_max, 20_000, "dutb longest stretch without block lock (clk cycles, 200 us)");
+        chk(g2b(rgb) - w0, 0, "dutb watchdog retries during A's outages");
+        sig = 1'b1;  #2ms;  health(hr, hd);
+        chk(hd, 1, "dut up after the signal returns");  chk(hb_ok, 1, "dutb up at the end");
+        #5ms;
+        chk(nesc, 2, "escalations 7 ms after the signal returned (no more)");
+        mon_b = 1'b0;
+
+        chk(pll, 0, "cycles with QPLL_RESET / CPLL_RESET from any RX FSM");
+        chk(g2b(sg), mm_d > 255 ? 255 : mm_d, "dut restart count vs RX MMCM resets seen (saturating)");
         chk(rs_d, mm_d, "dut GTRXRESETs vs RX MMCM resets");
+        chk(g2b(sgb), mm_b, "dutb restart count vs RX MMCM resets seen");
         if (!err) $display("PASS rxwd_fsm");
         $finish;
     end

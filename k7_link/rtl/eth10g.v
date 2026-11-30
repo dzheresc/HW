@@ -9,7 +9,9 @@
 //       4 SFP B block lock              5 heartbeat from the TX PCS clock (156.25 MHz avg)
 // JTAG: status_vio (read_status.tcl).
 // GT RX lock recovery: rx_lock_wd.v per cage (eth_phy_10g's RX reset request and a 100 ms no-lock
-// backstop restart that cage's RX through the wizard's RX FSM; counts on `rxwd`).
+// backstop restart that cage's RX through the wizard's RX FSM; after 8 of them without a stable lock,
+// and if the wizard's DFE hold may be set, rx_wd_esc pulses its soft_reset_rx_in, at most every 10 s;
+// counts on `rxwd`).
 // In k7_nic this is a submodule of top.v; status also goes out (clk domain) for the
 // PCIe BAR0 registers. `stat` and `rates` are valid in the clk domain; `rates_tgl`
 // flips on the clk edge where the per-second rates update (they then hold for 1 s).
@@ -44,7 +46,7 @@ module eth10g (
     output wire [63:0] xgmii_rxd_b,
     output wire [7:0]  xgmii_rxc_b,
     output reg  [1:0]  link = 2'b00,  // clk domain, {B, A}: block lock, low BER, no faults in the last second
-    output reg  [31:0] rxwd = 32'd0   // clk domain, Gray-coded bytes {restarts B, restarts A, retries B, retries A}
+    output reg  [47:0] rxwd = 48'd0   // clk domain, Gray-coded bytes {escalations B, A, restarts B, A, retries B, A}
 );
     // ---------------- power-on reset (~10 ms) + VIO controls ----------------
     reg [19:0] por_cnt = 0;
@@ -107,9 +109,14 @@ module eth10g (
     wire [1:0]  wd_dv;
     wire [7:0]  wd_retries [0:1];
     wire [7:0]  wd_restarts [0:1];
+    // escalation (rx_wd_esc, below): soft_reset_rx_in restarts both RX FSMs (clears the DFE holds); TX and
+    // the QPLL stay on `reset` only
+    wire [1:0]  esc_req, esc_ack;
+    wire        esc_rst;
+    wire [7:0]  esc_a, esc_b;
 
     gtx10g u_gt (
-        .sysclk_in(clk), .soft_reset_tx_in(reset), .soft_reset_rx_in(reset),
+        .sysclk_in(clk), .soft_reset_tx_in(reset), .soft_reset_rx_in(reset | esc_rst),
         .dont_reset_on_data_error_in(1'b0),
         .gt0_tx_fsm_reset_done_out(tx_fsm_done[0]), .gt0_rx_fsm_reset_done_out(rx_fsm_done[0]),
         .gt0_data_valid_in(wd_dv[0]),
@@ -270,10 +277,13 @@ module eth10g (
 
         rx_lock_wd u_wd (.freerun(clk), .rxclk(rx_pcs_clk[g]), .rx_rst(rx_pcs_rst), .reset_req(phy_rx_reset_req),
             .block_lock(block_lock[g]), .gt_restart(rx_mmcm_rst[g]), .data_valid(wd_dv[g]),
-            .retries_gray(wd_retries[g]), .restarts_gray(wd_restarts[g]));
+            .retries_gray(wd_retries[g]), .restarts_gray(wd_restarts[g]),
+            .esc_req(esc_req[g]), .esc_ack(esc_ack[g]), .soft_rx(reset | esc_rst));
     end endgenerate
+    rx_wd_esc u_esc (.freerun(clk), .req(esc_req), .ack(esc_ack), .soft_reset_rx(esc_rst),
+        .esc_gray_a(esc_a), .esc_gray_b(esc_b));
     // one register for the Gray counts as they leave for the register clock (set_bus_skew in top.xdc)
-    always @(posedge clk) rxwd <= {wd_restarts[1], wd_restarts[0], wd_retries[1], wd_retries[0]};
+    always @(posedge clk) rxwd <= {esc_b, esc_a, wd_restarts[1], wd_restarts[0], wd_retries[1], wd_retries[0]};
 
     assign tx_pcs_clk_o = tx_pcs_clk;
     assign tx_pcs_rst_o = tx_pcs_rst;

@@ -199,7 +199,7 @@ module top (
   wire [63:0]  xgmii_rxd_a, xgmii_rxd_b, xgmii_txd_a, xgmii_txd_b;
   wire [7:0]   xgmii_rxc_a, xgmii_rxc_b, xgmii_txc_a, xgmii_txc_b;
   wire [31:0]  spi_rdata;
-  wire [31:0]  eth_rxwd;      // GT RX restart counts (eth10g clk, Gray), read as ETH_RXWD 0x044
+  wire [47:0]  eth_rxwd;      // GT RX restart counts (eth10g clk, Gray), ETH_RXWD 0x044, ETH_RXESC 0x048
 
   eth10g eth (
     .clk(sys_clk), .led(eth_led),
