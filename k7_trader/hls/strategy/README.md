@@ -1,13 +1,20 @@
 # strategy (HLS): design note
 
-Status (2026-11-29): v0 implemented against the final model (main, PR #30) and R3's final shell
-interface (tx-k7-shell 58ed5f2).
-- C-sim and co-sim are bit-exact against `tr::Strategy`.
-- `'Q'` in → order out takes about 7 cycles.
-- csynth meets 6.2 ns (est.).
+Status (2026-11-30): v0.3 on tx-hls-ooc. This header is the current state; the sections further down
+are history, and their numbers are those of their own version.
+- Bit-exact against `tr::Strategy` in C-sim, co-sim (`ap_ctrl_hs` variant) and the deployed
+  `ap_ctrl_none` RTL (`./run.sh rtl`: isolated and stress, 20000 events each).
+- A firing `'Q'` event takes **16 cycles** (co-sim). The order write is issued 6 FSM states after
+  the input read, about 7-8 cycles to order TVALID. In R3's shell, at c684da2, t2t was 43/56/45.3
+  cycles min/max/mean.
+- Resources (csynth at 6f64db1): 20.2k LUT, about 19.9k FF, 4 DSP, 0 BRAM. Estimated slack
+  +0.09 ns at 6.2 ns with 22 % uncertainty.
+- OOC post-route WNS +0.208 ns (6f64db1, boundary-flop wrapper, 0.15 ns uncertainty). It does not
+  include the combinational paths at the shell boundary (see v0.3 below); R3's full build is the
+  timing gate.
 
-The design note below predates the interface decisions. The "v0 as built" section at the end is
-authoritative.
+The design note below predates the interface decisions; the "v0 as built" and later sections are
+authoritative for their versions, this header for the current one.
 
 This is the k7_trader fair-value strategy core, in Vitis HLS 2024.2 C++ and free-running
 (`ap_ctrl_none`).
@@ -122,12 +129,12 @@ Interface, as R3's shell expects it (`k7_trader/README.md` "Strategy core interf
 
 | port | HLS | content |
 |---|---|---|
-| `in` | axis 400 | msg, tag `{rx_ts_cycles, peer_ip, peer_port, dgram_id}`, flags |
+| `in` | **ap_fifo** 400 (v0.2) | msg `[255:0]`, tag `[383:256]` = `{rx_ts_cycles, peer_ip, peer_port, dgram_id}` MSB first (rx_ts at `[383:320]`), flags `[399:384]`. Wiring to the shell: `in_r_dout` = TDATA, `in_r_empty_n` = TVALID, `in_r_read` = TREADY (asserted only while empty_n). No register slice: the shell's FIFO output flop drives the core directly |
 | `prm` | axis 48 | `[7:0]` id, `[15:8]` sym, `[47:16]` raw value (the core clamps). The shell's FIFO is 8 deep. A parameter write goes before a waiting input |
 | `orders` | axis 289 | `'O'` message, `[287:256]` aux, `[288]` auxv (1 when a market input fired it) |
 | `log` | axis 512 | record with ts, component and log_seq left 0 |
-| `ev` | **ap_fifo** 4 | one beat per evaluation. The shell's `ev_v` is `ev_write` and `ev_code` is `ev_din`; tie `ev_full_n` high |
-| `now_ns`, `now_ms` | ap_none 64 | levels, latched once per event. `now_ms` is the shell's exact counter, so no divider is needed |
+| `ev` | **axis** 8 (registered) | one beat per evaluation. The shell's `ev_v` is `ev_TVALID` and `ev_code` is `ev_TDATA[3:0]`; tie `ev_TREADY` high (changed from ap_fifo in v0.1: its full_n → din path was combinational) |
+| `now_ns`, `now_ms` | ap_none 64, **registered in the core** (v0.1) | levels, latched once per event. `now_ms` is the shell's exact counter, so no divider is needed. The core samples them through an input register, one cycle late; C-sim and the model see the same value |
 | `pos_o` / `eb_o` / `es_o` | ap_none 128 / 256 / 256 | position (s32 per symbol) and realised edge of buys / sells (s64 per symbol) |
 | `n_timeouts` / `n_late` / `n_unmatched` | ap_none 32 | the model's `Stats::timeouts` / `late` / `unmatched` (an unmatched `'E'`, 0x30/5, is not counted in `n_unmatched`) |
 
@@ -163,6 +170,7 @@ Co-sim:
 | C-sim, seed 7, now starting at 2^60 | PASS |
 | Co-sim, ST_N=3000 (mixed) | PASS |
 | Co-sim, ST_QLAT=1 (every `'Q'` fires, each order canceled right away) | PASS. Per-transaction latency: **11 cycles per firing `'Q'` event**, 5 per `'C'` response, about 9-12 per parameter write (24 for a global write, which evaluates 4 symbols) |
+| Vivado 2024.2 OOC synth + place + route (`./run.sh ooc`, `ooc_impl.tcl`), 6.2 ns | **post-route WNS +0.135 ns, WHS +0.081 ns**, all constraints met; 17.4k LUT, 19.9k FF, 0 BRAM. The worst paths are fanout, not logic: the FSM state register drives the clock enable of the 256-bit stored-top register (0 logic levels, 5.5 ns of routing) |
 | C-synth | slack +0.03 ns (est., clock uncertainty 12 %), Fmax est. 184 MHz; 16.4k LUT (8 %), 19.1k FF (4 %), 4 DSP (the realised-edge multiply), 0 BRAM |
 
 Coverage, seed 1:
@@ -180,7 +188,14 @@ Mutation checks (each must fail; all six do):
 - edge `<=` → `<`;
 - dedup off for one code;
 - unmatched-fill side check removed;
-- late fill using the current fv instead of the order's.
+- late fill using the current fv instead of the order's;
+- (added after verif's PR #43 review) a late `'J'` that does not end the late state: caught now that
+  a second final response can follow a `'J'`;
+- the edge product truncated to 48 bits: caught by stray `'E'`s with qty near 2^32 and price 0 or
+  2^32-1.
+
+Position and edge sums are 64-bit two's complement and wrap, as in the model (architecture.md
+"Position and edge"). The `d · q` product is 34 × 34 bits truncated to 64.
 
 **Latency.** The order beat is written about **7 cycles after the input is read** (≈ 43 ns). That
 comes from the HLS schedule of the `'Q'` path: input read → timeout compares → decode → 3 rule
@@ -196,3 +211,142 @@ input FIFO absorbs this; pipelining across events is a v1 item if needed.
 
 **Resources** are higher than the note's estimate (3-5k LUT). The causes are the 4 unrolled
 evaluations of a global write and the 512-bit log record muxes. It is still 8 % of the K7.
+
+## v0.1 (tx-hls-ooc): timing under realistic boundary constraints
+
+Changes, all bit-exact against the model (`./run.sh regress` PASS: 3 × 300k, now at 2^60, co-sim 3k,
+latency co-sim):
+- The stored top is 200 bits instead of the whole 256-bit `'Q'`: flags, 4 fields, ts. The 0x10
+  record's msg is rebuilt from it. This assumes a `'Q'`'s reserved bytes are 0, as protocol.md
+  says they are sent.
+- `fv − edge`, `fv + edge` and the position room `max_pos ∓ pos` are kept as registers. They are
+  updated at the parameter write or the fill, so the `'Q'` path has no 35/64-bit add in front of
+  its compares.
+- The ap_none levels are registered at the core boundary (`register`). Co-sim uses plain ap_none,
+  because it hangs at transaction 0 with registered levels.
+- `ev` is axis with a regslice.
+- The realised edges are kept only in the packed output registers. A separate `eb`/`es` array
+  next to them lost its accumulated value in co-sim (RTL ≠ C, cause not isolated); this form is
+  verified.
+- HLS clock uncertainty is 22 % (was 12 %), so the scheduler leaves more margin for routing.
+
+OOC (`./run.sh ooc`, `ooc_impl.tcl`, `ooc_wrap.v`):
+- Every core port gets a flop in `ooc_wrap.v`, as in R3's shell: AXIS FIFOs and skid buffers, and
+  ap_none level registers at the boundary. The wrapper's own ports are false paths, so the boundary
+  budget is just clk-to-Q + route + setup.
+- Clock: 6.2 ns with 0.15 ns uncertainty.
+- Flow: Explore directives, forced replication of nets with more than 150 loads, and post-route
+  phys_opt.
+
+| | result |
+|---|---|
+| post-route WNS / WHS | **+0.337 ns / +0.005 ns**, all constraints met |
+| worst path | the buy-room register update `max_pos − pos` (64-bit, 12 CARRY4, at a fill / max_pos write), not the `'Q'` path |
+| utilization (with the wrapper's ~2.7k boundary flops) | 21.0k LUT, 24.2k FF, 4 DSP, 0 BRAM; csynth for the core alone: 16.1k LUT, 21.4k FF |
+| latency (co-sim) | firing `'Q'` event 12 cycles; order write issued 6 FSM states after the input read (about 7-8 cycles to TVALID through the output regslice); `'C'` response 5 |
+
+The run-to-run spread of OOC WNS is about ±0.1 ns. Earlier variants of these changes reached
++0.12 to +0.28 ns. They were limited by the input AXIS regslice's load enable (about 300 loads)
+and by the fv ± edge and room adds. `register_mode=reverse` on `in` is ignored by HLS 2024.2 here:
+the RTL still has a `regslice_both`.
+
+## v0.2 (tx-hls-ooc)
+
+- **Bug fix (R3's integration sim):** `rx_ts` now comes from `tag[127:64]` = `in[383:320]`. Core,
+  types, adapter and TB had the low half; they agreed with each other, so the bit-exact TB passed.
+  - The TB now checks every order's aux against the rx_ts it packed into the input (model-free).
+  - The adapter calls the model's `on_word_tag` with the raw 128-bit tag.
+- **Directed cases** after the setup in every run: gap / epoch / both, each with a `'Q'` for another
+  symbol, followed by per-symbol and global parameter writes. They expect 0x10/8 "top unknown", as
+  in R3's case. They pass in C-sim and co-sim, also with main's v0 core, so the core handles
+  unknown tops correctly here.
+- **Timing:**
+  - `in` is ap_fifo: HLS 2024.2 ignores `register_mode` on axis, and the input regslice's
+    ~300-bit load mux was the limiting path.
+  - The position rooms move by `q` from their own registers.
+  - The status outputs are unregistered ap_none; they are driven from the core's packed registers
+    and land in the shell's snapshot flops.
+- OOC (`ooc_wrap.v` boundary flops, 6.2 ns, 0.15 ns uncertainty): **post-route WNS +0.313 ns, WHS
+  +0.020 ns**. 20.1k LUT and 23.0k FF including the wrapper.
+  - The worst path is the room update at a `max_pos` write: clamp, then a 64-bit subtract.
+  - Run-to-run spread is about ±0.1 ns; the same netlist before the last two changes gave
+    +0.117 to +0.26.
+- `./run.sh regress` PASS. A firing `'Q'` event takes 12 cycles.
+
+## v0.3 (tx-hls-ooc): stale state in the ap_ctrl_none RTL
+
+R3's integration found two bugs that only the deployed `ap_ctrl_none` RTL had. Co-sim builds the
+`ap_ctrl_hs` variant, so it never saw them:
+- FIRED on a pre-gap top after a parameter write;
+- FIRED past `max_pos` after a MAX_POS write.
+
+**New check: `./run.sh rtl`, part of regress.**
+- The C TB writes every event's input and the model's expected outputs (`ST_VEC`).
+- `rtl/tb_rtl.sv` drives the csynth `ap_ctrl_none` RTL (`work/hls/syn/verilog`) event by event,
+  in xsim under Docker. It compares orders, log words, evaluation counts per code and status
+  outputs.
+
+**Causes it showed:**
+- `INTERFACE ... register` on `now_ns`/`now_ms` made HLS 2024.2 emit registered `*_load_load`
+  copies of state (position, o_sell, kill, rate, ...). Each event then read values one event stale.
+- Loads of the global parameters were hoisted above the same event's parameter store.
+
+**Fix:**
+- No `register` on the level ports, so `now_*` reach the logic straight from the shell's flops.
+- The globals (kill, user, rate, ack) are read once into a local per event. A parameter write
+  updates that local, and the timeout check and `evaluate()` use it.
+- A single `evaluate()` call site with constant symbol indices, plus constant-index parameter stores.
+- The position and edges are read-modify-written as one 64-bit slice of the packed registers.
+- `syn.rtl.reset=state`, and no busy-wait loop.
+
+**Results:**
+- `./run.sh regress` PASS: 3 × 300k, now at 2^60, co-sim, latency co-sim, RTL check 4000 events.
+- Firing `'Q'` event: 16 cycles (12 before). The order write is still 6 FSM states after the input
+  read.
+- csynth: 20.2k LUT, slack +0.09 ns (est.).
+- OOC with the tightened setup: **WNS +0.208 ns** (+0.233 on 37f45ac). It is met, but below the
+  +0.3 target. The worst paths are fanout from FSM state and offset registers into wide muxes.
+
+### v0.3 interface for the shell (R3)
+
+| port | HLS | shell wiring |
+|---|---|---|
+| `in` | ap_fifo 400 | `in_r_dout` = TDATA, `in_r_empty_n` = TVALID, `in_r_read` = TREADY |
+| `prm` | **ap_fifo** 48 (was axis) | `prm_dout` = `{value, sym, id}`, `prm_empty_n` = valid, `prm_read` = ready |
+| `orders`, `log` | axis 296 / 512 | as before, backpressure allowed |
+| `ev` | axis 8 | `ev_TVALID` = ev_v, `ev_TDATA[3:0]` = ev_code, `ev_TREADY` tied high |
+| `now_ns`, `now_ms` | ap_none 64 | from the shell's flops; the core latches them when it starts an event |
+| `pos_o`, `eb_o`, `es_o`, `n_timeouts`, `n_late`, `n_unmatched` | ap_none | into the shell's snapshot flops |
+
+`prm` moved to ap_fifo for the arbitration. As axis, its register slice made a parameter beat visible
+one cycle after its handshake. A parameter and an input word offered in the same cycle were then
+taken input first, against the intended "parameter first". The RTL stress mode found this. With
+both ports as ap_fifo, the core sees both in the same cycle and takes the parameter first.
+
+**Combinational boundary paths (not timed by the OOC run):**
+- `in_r_empty_n` → `in_r_read` and `prm_empty_n` → `prm_read` are combinational inside the core.
+  The read is the FSM state ANDed with the empty flag and the log stall.
+- The AXIS ready inputs (`orders_TREADY`, `log_TREADY`) also reach logic in the same cycle.
+- In R3's `tr_shell.v`, `c_valid` (→ `empty_n`) is combinational from the FIFO state and
+  `lp_room`, and `c_acc` (← read) drives `e_pop` and `lp_push`. That is a shell → core → shell path
+  in one cycle.
+- `ooc_wrap.v` flops every port, so the OOC number does not include these paths. The full shell
+  build times them. If they fail there, the fix is a register slice on the shell side of the two
+  FIFO interfaces.
+
+### v0.3 RTL check: two modes, both in regress
+
+- **Isolated:** 20000 events. Each event is fed alone, then WIN idle cycles, and the outputs are
+  compared per event.
+- **Stress:** 20000 events from `ST_BURST=1` vectors, where runs of events share one now.
+  - Events are fed back to back, with random backpressure on `orders` and `log` (about 30 % low).
+  - A parameter beat and the next input word are offered in the same cycle.
+  - Output streams are compared as a whole.
+  - now_* change only while the core is idle, because the model gives each event the now it was
+    offered with.
+- **Directed blocks** in every vector set (#46 review):
+  - MAXPOS small → D_POS, then the write's own evaluate fires clipped, and a large MAXPOS fires
+    again;
+  - an FV write and an EDGE write that make a resting top cross;
+  - RATE 3, then KILL 0 with 4 crossing symbols: 3 orders with consecutive tokens, plus one D_RATE;
+  - fill → MAXPOS → `'Q'` (room after a fill).

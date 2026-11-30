@@ -6,8 +6,8 @@
 #include <hls_stream.h>
 
 typedef ap_uint<256> msg_t;
-// in:     [255:0] msg, [383:256] tag {[319:256] rx_ts_cycles, [351:320] peer_ip, [367:352] peer_port,
-//         [383:368] dgram_id}, [399:384] flags ([0] MD, [1] first, [2] last, [3] gap, [4] epoch change,
+// in:     [255:0] msg, [383:256] tag = {rx_ts_cycles[63:0], peer_ip[31:0], peer_port[15:0], dgram_id[15:0]} MSB
+//         first, i.e. [383:320] rx_ts_cycles, [319:288] peer_ip, [287:272] peer_port, [271:256] dgram_id; [399:384] flags ([0] MD, [1] first, [2] last, [3] gap, [4] epoch change,
 //         [5] snapshot, [15:8] epoch)
 typedef ap_uint<400> in_word;
 // prm:    [7:0] id, [15:8] sym, [47:16] value (raw register value; the core clamps), one beat per register write
@@ -17,8 +17,8 @@ typedef ap_uint<48> prm_word;
 typedef ap_uint<289> ord_word;
 // log:    LogRecord without ts / component / log_seq (0; the shell fills them)
 typedef ap_uint<512> log_word;
-// ev:     one beat per evaluation = its decision code 1..8 (ap_fifo: ev_write is the shell's ev_v, ev_din its
-//         ev_code; the shell ties ev_full_n high)
+// ev:     one beat per evaluation = its decision code 1..8 (axis, registered: ev_TVALID is the shell's ev_v,
+//         ev_TDATA[3:0] its ev_code; the shell ties ev_TREADY high)
 typedef ap_uint<4> ev_word;
 
 namespace st {

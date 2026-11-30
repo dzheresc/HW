@@ -28,7 +28,9 @@ class Golden {
     tp::Msg m;
     for (int i = 0; i < 32; i++) m.raw[i] = (uint8_t)(unsigned)w(8 * i + 7, 8 * i);
     snap();
-    st_.on_word(m, (uint16_t)(unsigned)w(399, 384), now, o_, (uint64_t)w(319, 256));
+    tr::Tag128 tag;  // the raw contract tag, decoded by the model (rx_ts = tag[127:64])
+    tag.hi = (uint64_t)w(383, 320); tag.lo = (uint64_t)w(319, 256);
+    st_.on_word_tag(m, tag, (uint16_t)(unsigned)w(399, 384), now, o_);
     conv(r, true);
   }
 
