@@ -217,6 +217,7 @@ int cmd_batch(Common& c, std::vector<std::string>& a) {
     }
   }
   int to = pump(s, t, c);
+  s.sync_drops();
   printf("batch: %zu orders in %llu datagrams, receive socket drops %u, duplicate responses dropped %llu, "
          "seq restarts %llu\n",
          msgs.size(), (unsigned long long)s.tx_dgrams, s.sock_drops, (unsigned long long)s.rx_dups,

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <ctime>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -31,6 +32,112 @@ struct Top {
   bool have = false;
   uint32_t last_px = 0, last_qty = 0;
   uint64_t msgs = 0, trades = 0;
+};
+
+// Receive side of md (README "Performance"): a thread that only reads the socket (recvmmsg, up to
+// kBatch datagrams per call) straight into a ring of datagram slots, with the receive time and the
+// kernel's drop count. The main thread checks, logs and prints from the ring, so a slow write to the
+// log or to stdout never leaves the socket unread. Single producer, single consumer.
+struct Slot {
+  uint64_t t;      // now_ns() when read (the log ts, as before)
+  uint32_t drops;  // SO_RXQ_OVFL running count as of this datagram
+  uint32_t ip;     // source, host order
+  uint16_t port;
+  int32_t len;     // bytes, or -errno: the receiver stopped on a socket error
+  uint8_t buf[2048];
+};
+class Rx {
+ public:
+  Rx(int fd, const Common& c) : fd_(fd), c_(c), ring_(kSlots) {}
+  void start() { th_ = std::thread([this] { loop(); }); }
+  void stop() {
+    stop_ = true;
+    if (th_.joinable()) th_.join();
+  }
+  // Consumer: the oldest slot, or nullptr if none; pop() releases it.
+  const Slot* front() {
+    if (tail_ == head_seen_ && tail_ == (head_seen_ = head_.load(std::memory_order_acquire))) return nullptr;
+    return &ring_[tail_ & (kSlots - 1)];
+  }
+  void pop() { tail_pub_.store(++tail_, std::memory_order_release); }
+
+ private:
+  static constexpr size_t kSlots = 8192;  // 17 MB: ~0.6 s of MD at 13k datagrams/s
+  static constexpr int kBatch = 32;
+  int fd_;
+  const Common& c_;
+  std::vector<Slot> ring_;
+  std::thread th_;
+  std::atomic<bool> stop_{false};
+  alignas(64) std::atomic<uint64_t> head_{0};     // producer
+  alignas(64) std::atomic<uint64_t> tail_pub_{0};  // consumer
+  alignas(64) uint64_t tail_ = 0, head_seen_ = 0;  // consumer's own
+  alignas(64) uint32_t drops_ = 0;                 // producer: SO_RXQ_OVFL running count
+
+  void loop() {
+    if (c_.cpu >= 0) pin_this_thread(c_.cpu);
+    mmsghdr mh[kBatch];
+    iovec iov[kBatch];
+    sockaddr_in src[kBatch];
+    char ctl[kBatch][CMSG_SPACE(sizeof(uint32_t))];
+    uint64_t h = 0;  // next slot to fill
+    while (!stop_.load(std::memory_order_relaxed)) {
+      if (!c_.spin) {
+        pollfd p{fd_, POLLIN, 0};
+        int pr = poll(&p, 1, 50);
+        if (pr < 0 && errno != EINTR) return fail(h, errno);
+        if (pr <= 0) continue;
+      }
+      // free slots; none: the main thread is behind (0.6 s of MD queued); the socket buffer waits
+      uint64_t free = kSlots - (h - tail_pub_.load(std::memory_order_acquire));
+      if (free == 0) {
+        timespec ts{0, 50000};
+        nanosleep(&ts, nullptr);
+        continue;
+      }
+      int nb = int(std::min<uint64_t>(free, kBatch));
+      for (int i = 0; i < nb; i++) {
+        Slot& sl = ring_[(h + i) & (kSlots - 1)];
+        iov[i] = {sl.buf, sizeof sl.buf};
+        mh[i].msg_hdr = msghdr{};
+        mh[i].msg_hdr.msg_name = &src[i];
+        mh[i].msg_hdr.msg_namelen = sizeof src[i];
+        mh[i].msg_hdr.msg_iov = &iov[i];
+        mh[i].msg_hdr.msg_iovlen = 1;
+        mh[i].msg_hdr.msg_control = ctl[i];
+        mh[i].msg_hdr.msg_controllen = sizeof ctl[i];
+      }
+      int n = recvmmsg(fd_, mh, unsigned(nb), MSG_DONTWAIT, nullptr);
+      uint64_t t = now_ns();
+      if (n < 0) {
+        if (errno == EAGAIN || errno == EINTR) continue;
+        return fail(h, errno);
+      }
+      for (int i = 0; i < n; i++) {
+        Slot& sl = ring_[(h + i) & (kSlots - 1)];
+        for (cmsghdr* cm = CMSG_FIRSTHDR(&mh[i].msg_hdr); cm; cm = CMSG_NXTHDR(&mh[i].msg_hdr, cm))
+          if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SO_RXQ_OVFL) memcpy(&drops_, CMSG_DATA(cm), sizeof drops_);
+        sl.t = t;
+        sl.drops = drops_;
+        sl.ip = ntohl(src[i].sin_addr.s_addr);
+        sl.port = ntohs(src[i].sin_port);
+        sl.len = int32_t(mh[i].msg_len);
+      }
+      h += uint64_t(n);
+      head_.store(h, std::memory_order_release);
+    }
+  }
+  void fail(uint64_t h, int e) {  // one error slot (waits for room), then the thread ends
+    while (kSlots - (h - tail_pub_.load(std::memory_order_acquire)) == 0)
+      if (stop_) return;
+      else std::this_thread::yield();
+    Slot& sl = ring_[h & (kSlots - 1)];
+    sl.t = now_ns();
+    sl.drops = drops_;
+    sl.ip = 0, sl.port = 0;
+    sl.len = -e;
+    head_.store(h + 1, std::memory_order_release);
+  }
 };
 
 }  // namespace
@@ -99,38 +206,53 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
     fflush(stdout);
   };
 
+  Rx rx(fd, c);
+  rx.start();
+  if (c.cpu >= 0) avoid_cpu(nullptr, c.cpu);  // this (processing) thread: off the receiver's CPU
+  // Log ts: records about a datagram carry its receive time (the receiver's), not the time this
+  // thread got to it, which is later when it lags. Stats: while a datagram is queued, its receive
+  // time (every datagram counted so far was received before it), else now.
   while (!g_stop) {
     if (end && mono_ns() >= end) break;
     if (count && msgs >= count) break;
-    pollfd p{fd, POLLIN, 0};
-    int pr = poll(&p, 1, 100);
-    if (pr < 0 && errno != EINTR) break;
+    const Slot* sl = rx.front();
+    if (!sl) {
+      timespec ts{0, 200000};  // idle 0.2 ms: the receiver thread keeps the socket drained meanwhile
+      nanosleep(&ts, nullptr);
+      sl = rx.front();  // look again: a datagram that came during the sleep is older than "now" below
+    }
     if (top) draw(false);
     if (mono_ns() - last_stats >= 1000000000ull) {
       uint32_t w[8] = {uint32_t(dgrams), uint32_t(msgs), uint32_t(hbs), uint32_t(gaps),
                        uint32_t(missing), uint32_t(resets), uint32_t(bad), uint32_t(mismatches)};
-      g_log.event(tp::kLogStats, kStatMd, expected, 0, 0, w, 8);
+      const uint64_t now = now_ns();  // taken before the last look at the queue, so it can't postdate one queued since
+      if (!sl) sl = rx.front();
+      g_log.event_at(sl ? sl->t : now, tp::kLogStats, kStatMd, expected, 0, 0, w, 8);
       last_stats = mono_ns();
     }
-    if (pr <= 0) continue;
-    sockaddr_in src{};
-    socklen_t sl = sizeof src;
-    (void)sl;
-    ssize_t r = recv_counted(fd, buf, sizeof buf, &src, &sock_drops);
-    uint64_t t = now_ns();
+    if (!sl) continue;
+    const ssize_t r = sl->len;
+    const uint64_t t = sl->t;
+    const uint32_t sip = sl->ip;
+    const uint16_t sport = sl->port;
+    if (sl->drops != sock_drops) {  // datagrams the kernel dropped before the receiver read them
+      g_log.event_at(t, tp::kLogError, kErrSockDrop, sl->drops - sock_drops, 0, sl->drops);
+      if (!top) fprintf(stderr, "oec md: receive socket dropped %u datagrams (buffer full; total %u)\n",
+                        sl->drops - sock_drops, sl->drops);
+      sock_drops = sl->drops;
+    }
+    if (r > 0) memcpy(buf, sl->buf, size_t(r));
+    rx.pop();
     if (r < 0) {
-      if (errno == EINTR) continue;
-      g_log.event(tp::kLogError, kErrSocket, uint32_t(errno), 2, 0);
-      fprintf(stderr, "oec md: recv: %s\n", strerror(errno));
+      g_log.event_at(t, tp::kLogError, kErrSocket, uint32_t(-r), 2, 0);
+      fprintf(stderr, "oec md: recv: %s\n", strerror(int(-r)));
       break;
     }
-    uint32_t sip = ntohl(src.sin_addr.s_addr);
-    uint16_t sport = ntohs(src.sin_port);
     if (from_ip && sip != from_ip) continue;
     tp::Header h;
     if (r < tp::kHdrBytes) {
       bad++;
-      g_log.event(tp::kLogError, kErrMalformed, uint32_t(r), 0, sip);
+      g_log.event_at(t, tp::kLogError, kErrMalformed, uint32_t(r), 0, sip);
       continue;
     }
     memcpy(&h, buf, sizeof h);
@@ -140,7 +262,7 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
       bad++;
       uint32_t w[2] = {h.magic, h.version};
       bool not_md = h.magic != tp::kMagicMD || h.version != tp::kVersion;
-      g_log.event(tp::kLogError, not_md ? kErrNotMd : kErrMalformed, uint32_t(r), h.count, sip, w, 2);
+      g_log.event_at(t, tp::kLogError, not_md ? kErrNotMd : kErrMalformed, uint32_t(r), h.count, sip, w, 2);
       if (!top) printf("!! malformed MD datagram from %s: %zd bytes, %s\n", ip_str(sip).c_str(), r, fmt_hdr(h).c_str());
       continue;
     }
@@ -150,7 +272,7 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
     if (epoch && h.epoch != epoch) {
       resets++;
       uint32_t w[3] = {epoch, h.epoch, h.seq};
-      g_log.event(tp::kLogError, kErrMdReset, expected, epoch, h.epoch, w, 3);
+      g_log.event_at(t, tp::kLogError, kErrMdReset, expected, epoch, h.epoch, w, 3);
       if (!top) printf("!! MD epoch %u -> %u (CLEAR or restart), seq %u\n", epoch, h.epoch, h.seq);
       books.clear();
       for (auto& kv : tops) kv.second.have = false;
@@ -164,13 +286,13 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
       if (h.seq > expected) {
         gaps++;
         missing += h.seq - expected;
-        g_log.event(tp::kLogError, kErrMdGap, expected, 0, h.seq - expected, w, 2);
+        g_log.event_at(t, tp::kLogError, kErrMdGap, expected, 0, h.seq - expected, w, 2);
         if (!top) printf("!! MD gap: expected seq %u, got %u (%u messages lost)\n", expected, h.seq, h.seq - expected);
         book_ok = false;
         for (auto& kv : tops) kv.second.have = false;  // top unknown until the next 'Q'
       } else {
         backwards++;
-        g_log.event(tp::kLogError, kErrMdGap, expected, 1, 0, w, 2);
+        g_log.event_at(t, tp::kLogError, kErrMdGap, expected, 1, 0, w, 2);
         if (!top) printf("!! MD seq went back: expected %u, got %u (duplicate or reordered)\n", expected, h.seq);
       }
     }
@@ -179,7 +301,7 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
       // it are unknown, so the L3 book can't be trusted until the next epoch. Tops are fine (next 'Q').
       book_ok = false;
       uint32_t w[2] = {1, h.seq};
-      g_log.event(tp::kLogError, kErrMdGap, 1, 2, h.seq - 1, w, 2);
+      g_log.event_at(t, tp::kLogError, kErrMdGap, 1, 2, h.seq - 1, w, 2);
       if (!top) printf("!! joined mid-stream at seq %u: L3 check off until the next epoch\n", h.seq);
     }
     if (!expected || h.seq >= expected) expected = h.seq + (snap ? 0 : h.count);
@@ -199,7 +321,7 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
         if (changed && tt.have && book_ok && last_ended_q) {
           // A snapshot must equal the last sequenced 'Q' unless messages were lost.
           mismatches++;
-          g_log.event(tp::kLogError, kErrBookCheck, h.seq, m.md_top.symbol, 1);
+          g_log.event_at(t, tp::kLogError, kErrBookCheck, h.seq, m.md_top.symbol, 1);
           if (!top) printf("!! snapshot Q sym %u differs from the last sequenced Q\n", m.md_top.symbol);
         }
         tt.q = m.md_top;
@@ -226,7 +348,7 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
       auto mismatch = [&](const char* what, uint32_t ref) {
         mismatches++;
         uint32_t w[1] = {m.type};
-        g_log.event(tp::kLogError, kErrBookCheck, h.seq + i, sym, ref, w, 1);
+        g_log.event_at(t, tp::kLogError, kErrBookCheck, h.seq + i, sym, ref, w, 1);
         if (!top) printf("!! L3 check (seq %u sym %u): %s\n", h.seq + i, sym, what);
       };
       switch (m.type) {
@@ -286,6 +408,13 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
         }
       }
     }
+  }
+  rx.stop();
+  if (uint32_t total = socket_drops_total(fd, sock_drops); total != sock_drops) {  // after the last datagram read
+    g_log.event(tp::kLogError, kErrSockDrop, total - sock_drops, 0, total);
+    if (!top) fprintf(stderr, "oec md: receive socket dropped %u datagrams (buffer full; total %u)\n",
+                      total - sock_drops, total);
+    sock_drops = total;
   }
   if (top) draw(true);
   close(fd);
