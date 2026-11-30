@@ -1,7 +1,7 @@
 // rx_lock_wd (GT RX lock recovery, qsfp10g.v): PHY reset requests while the PCS is in reset are ignored;
 // each request outside it gives one RX datapath reset pulse of PULSE freerun cycles and counts a retry;
 // a held block lock never triggers the backstop; with no lock and no requests (rxclk stopped) the backstop
-// fires every BACKSTOP_MS; the manual bit passes through; the Gray retry count saturates at 255.
+// fires every BACKSTOP_MS, and also when rxclk stops with the lock level stuck at 1 (no heartbeat); the manual bit passes through; the Gray retry count saturates at 255.
 `timescale 1ns/1ps
 module tb_rxwd;
     reg fr = 0;   always #5 fr = ~fr;              // freerun 100 MHz
@@ -41,6 +41,9 @@ module tb_rxwd;
         manual = 1;  repeat (100) @(posedge fr);
         chk(dp, 1, "manual reset passes through");
         manual = 0;  repeat (20) @(posedge fr);
+        rx_run = 0;  p0 = npulse;  #2.5ms;                    // lock level frozen at 1, rxclk stopped
+        chk(npulse - p0, 2, "backstop pulses in 2.5 ms with rxclk stopped while locked");
+        rx_run = 1;  repeat (20) @(posedge fr);
         for (i = 0; i < 300; i = i + 1) begin phyreq; repeat (60) @(posedge rxc); end
         repeat (20) @(posedge fr);
         chk(g2b(rg), 255, "retries saturate");
