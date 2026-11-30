@@ -280,7 +280,7 @@ module top #(
   // 0xC0C QID    RO 0x51534650 ("QSFP")
   // 0xC20 + 0x20*n, lane n = 0..3 (breakout end n+1, GTY X0Y(12+n)):
   //   +0x00 status [0] block lock  [1] high BER  [2] rx_status (lock and no high BER)
-  //                [15:8] lock-loss episodes after the first lock (rx_lock_wd), saturating at 255
+  //                [15:8] lock-loss episodes after a 10 ms qualified lock (rx_lock_wd), saturating at 255
   //                [23:16] RX datapath resets by the lock watchdog (PHY reset request about every 2 ms
   //                without lock, or 100 ms without lock), bring-up included, saturating at 255
   //   +0x04 RX PCS clock Hz   +0x08 idle words/s   +0x0C local fault/s   +0x10 remote fault/s
