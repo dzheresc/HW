@@ -24,7 +24,7 @@ HLS strategy core (bit-exact against the model); see its README.
 
 ## Design
 
-Built on `k7_link`, VERSION 0x00110000 (ID "K7PC"): PCIe Gen2 x4 (10ee:7022), BAR0 flash
+Built on `k7_link`, VERSION 0x00110001 (ID "K7PC"; 0x00110000 before the log DMA): PCIe Gen2 x4 (10ee:7022), BAR0 flash
 programmer and REBOOT, JTAG-to-AXI, both 10GBASE-R cages, and the k7_link BAR0 map, all
 unchanged. Port B is the k7_link responder (10.10.0.1). Port A (10.20.0.1, KU5P lane 1) carries the trader
 and keeps k7_link's SFP A MAC, 02:4B:37:00:00:6E: the exchange's reset MD destination for
@@ -48,6 +48,7 @@ SFP A TX <- MAC <- TX mux (orders first, whole frames) <- tr_tx <- kill gate <- 
 | `rtl/tr_rx.v` | MD / OE-response front end: parse, validate, realign, split into messages, seq / epoch tracking |
 | `rtl/tr_tx.v` | OE back end: one `'O'` per datagram, Ethernet / IPv4 / UDP / header built at once |
 | `rtl/tr_log.v` | log: per-source FIFOs, arbiter, log seq, 4096-record async FIFO, PIO read side |
+| `rtl/tr_logdma.v`, `rtl/afifo.v` | log DMA (v2 transport, BAR0 0x100..0x17F): record serializer, k7_cap's ring writer; afifo from k7_cap |
 | `rtl/tr_t2t.v` | tick-to-trade min / max / count / sum and 32-bin histogram |
 | `rtl/tr_strat_stub.v` | strategy core stub |
 | `rtl/tr_lfifo.v`, `rtl/tr_defs.vh` | small FIFO; log record builder and event codes |
@@ -111,6 +112,12 @@ position limit). The stub
 handles one message at a time, with at least 5 cycles per message (3 of them pipeline for timing).
 
 ## Logging
+
+Transport: v1 PIO (LOG_COUNT / LOG_DATA, about 35k records/s at most), or the v2 log DMA into a ring of
+host hugepages, BAR0 0x100..0x17F, the contract in `ku5p_exchange/doc/logdma.md` (same on the KU5P).
+`rtl/tr_logdma.v` takes whole records from tr_log's FIFO while LDMA_CTRL.EN is set; the writer is
+k7_cap's cap_dma writer (posted MWr through a TX arbiter that gives MMIO completions priority).
+While the DMA is on or still busy, LOG_DATA reads return 0 and pop nothing. Reset: DMA off, PIO.
 
 Records follow `protocol.md` "Logging", with component 2 and port 0. Input message copies
 (0x04 MD in, 0x01 OE in) are taken when the core accepts the message. A datagram's header
@@ -208,6 +215,7 @@ LOG_DATA takes 32-bit reads only.
 ## Simulate, build
 
     numactl --cpunodebind=1 --membind=1 sh sim/run_sim.sh          # PASS
+    sh sim/run_logdma.sh                                           # PASS (log DMA, in Docker: see the script)
     ./timed_build.sh k7_trader 2024.2 1 upgrade_ip build           # from the HW root: build/top.bit, top.bin
     TRADER_PORT=B ./timed_build.sh k7_trader 2024.2 1 build        # the trader on SFP B (zlab ens6d1)
 
@@ -217,6 +225,15 @@ no-edge; an OE duplicate dropped; gap -> unknown top (a parameter write must not
 version, bad length and fragment drops; epoch change; kill; the position limit; all counters,
 the tick-to-trade stats and histogram; and the log (seq without gaps, each header before its
 first message, all kinds present, PCIe writes logged, a stats record).
+
+`sim/tb_logdma.sv` runs tr_log + tr_logdma with a host memory model and a consumer that follows
+the logdma.md polling contract: every record once, in order, intact; head writebacks only over written
+data and in whole records; TLPs <= MPS, never across an MPS boundary (MPS 128 and 256, 3DW and 4DW);
+ring wrap; a slow host (ring full, stalls, FIFO drops = log seq gaps + tail, no overwrite); EN = 0
+drains and PIO continues without a gap; LOG_DATA off in DMA mode; LOG_CLEAR during DMA; RESET
+ignored while busy; bus master off; TIMEOUT 1 with a trickle. Each of these mutants fails it: no
+whole-record rounding, no ring-space check, PIO not gated, EN = 0 stopping the writer at once, a
+double pop.
 
 Load (phase 5, volatile over JTAG; tell R3 first): as k7_link, `program.tcl` with
 `build/top.bit`. With more than one JTAG cable on the hw_server (oldgamer has one per card), set

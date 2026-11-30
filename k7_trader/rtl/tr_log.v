@@ -14,7 +14,7 @@
 // write record (clr_rec). The drain stops after popping the marker, so the LOG_CLEAR record is
 // the first record after the log seq gap it caused.
 // user_clk side: LOG_COUNT / LOG_DATA reads (16 words per record, popped on the 16th; reading
-// LOG_COUNT restarts a partial record at word 0).
+// LOG_COUNT restarts a partial record at word 0), or the log DMA (tr_logdma) takes whole records.
 `default_nettype none
 module tr_log #(
     parameter integer NS    = 6,
@@ -37,7 +37,12 @@ module tr_log #(
     input  wire              rd_data,            // read strobe of LOG_DATA
     input  wire              clear,              // LOG_CLEAR
     output reg  [31:0]       rdata = 32'd0,      // valid the cycle after the strobe
-    output wire [31:0]       u_seq, u_drops      // uclk: live LOG_SEQ / LOG_DROPS (handshake CDC, < 0.1 us old)
+    output wire [31:0]       u_seq, u_drops,     // uclk: live LOG_SEQ / LOG_DROPS (handshake CDC, < 0.1 us old)
+    // uclk: log DMA (tr_logdma, logdma.md). While dma_mode, LOG_DATA reads return 0 and pop nothing.
+    input  wire              dma_mode,
+    output wire              dma_ready,          // the head record may be taken
+    output wire [511:0]      dma_data,           //   the head record
+    input  wire              dma_take            //   pop it (one cycle, only while dma_ready)
 );
     // live copy of {seq_last, drops} into uclk: a free-running handshake
     wire        hs_rcv;
@@ -180,21 +185,27 @@ module tr_log #(
     assign rcount  = rcount_h[12:0];
 
     // user side
+    // DMA: a record is taken only at a FIFO head that is not being popped and not being cleared
+    // (the LOG_CLEAR drain pops up to the marker itself); never in the same cycle as a PIO pop,
+    // since PIO pops only outside dma_mode.
     reg [3:0]  widx = 4'd0;
     reg        drain = 1'b0;
     wire       have = ~empty & ~rd_busy;
+    assign dma_ready = have & ~drain & ~rd_en;
+    assign dma_data  = dout;
     always @(posedge uclk) begin
         rd_en <= 1'b0;
         if (rd_count) begin
             rdata <= {19'd0, (have & ~drain) ? rcount : 13'd0};
             widx  <= 4'd0;
         end else if (rd_data) begin
-            if (have & ~drain) begin
+            if (have & ~drain & ~dma_mode) begin
                 rdata <= dout[32*widx +: 32];
                 widx  <= widx + 1'b1;
                 if (widx == 4'd15) rd_en <= 1'b1;
             end else rdata <= 32'd0;
         end
+        if (dma_take) rd_en <= 1'b1;
         if (clear) begin drain <= 1'b1;  widx <= 4'd0; end
         else if (drain && have && !rd_en && !rd_data) begin
             rd_en <= 1'b1;

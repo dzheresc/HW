@@ -121,16 +121,34 @@ module top #(
   wire p_req, p_we;  wire [11:2] p_addr;  wire [31:0] p_wdata;
   wire        bus_ack;  wire [31:0] bus_rdata;
   reg         ack_to_pcie;
+  wire [63:0] pio_tdata, dma_tdata;  wire [7:0] pio_tkeep, dma_tkeep;
+  wire        pio_tlast, pio_tvalid, pio_tready, dma_tlast, dma_tvalid, dma_tready;
 
   pcie_pio pio (
     .clk(user_clk), .rst(user_reset),
     .rx_tdata(rx_tdata), .rx_tkeep(rx_tkeep), .rx_tlast(rx_tlast), .rx_tvalid(rx_tvalid),
     .rx_tready(rx_tready), .rx_tuser(rx_tuser),
-    .tx_tdata(tx_tdata), .tx_tkeep(tx_tkeep), .tx_tlast(tx_tlast), .tx_tvalid(tx_tvalid), .tx_tready(tx_tready),
+    .tx_tdata(pio_tdata), .tx_tkeep(pio_tkeep), .tx_tlast(pio_tlast), .tx_tvalid(pio_tvalid), .tx_tready(pio_tready),
     .completer_id({cfg_bus, cfg_dev, cfg_fn}),
     .bus_req(p_req), .bus_we(p_we), .bus_addr(p_addr), .bus_wdata(p_wdata),
     .bus_ack(bus_ack & ack_to_pcie), .bus_rdata(bus_rdata)
   );
+
+  // ---------------- TX arbiter: MMIO completions (pio) and log DMA writes (k7_cap's) ----------------
+  // Ownership is taken at a TLP boundary (pio first) and held until its last beat.
+  reg  [1:0]  tx_own = 2'd0;   // 0 free, 1 pio, 2 dma
+  wire        g_pio = (tx_own == 2'd1) || (tx_own == 2'd0 && pio_tvalid);
+  wire        g_dma = (tx_own == 2'd2) || (tx_own == 2'd0 && !pio_tvalid && dma_tvalid);
+  assign tx_tdata  = g_pio ? pio_tdata  : dma_tdata;
+  assign tx_tkeep  = g_pio ? pio_tkeep  : dma_tkeep;
+  assign tx_tlast  = g_pio ? pio_tlast  : dma_tlast;
+  assign tx_tvalid = g_pio ? pio_tvalid : (g_dma & dma_tvalid);
+  assign pio_tready = g_pio & tx_tready;
+  assign dma_tready = g_dma & tx_tready;
+  always @(posedge user_clk) begin
+    if (tx_tvalid && tx_tready) tx_own <= tx_tlast ? 2'd0 : (g_pio ? 2'd1 : 2'd2);
+    if (user_reset) tx_own <= 2'd0;
+  end
 
   // ---------------- JTAG-to-AXI master (AXI4-Lite) ----------------
   wire [31:0] awaddr, wdata_a, araddr;  wire awvalid, wvalid, arvalid, bready, rready;
@@ -257,13 +275,26 @@ module top #(
     .st(st_tr), .st_tgl(st_tgl_tr), .act(act_tr));
 
   wire [31:0] rdata_tr;
+  wire         ld_mode, ld_ready, ld_take;
+  wire [511:0] ld_data;
   tr_shell #(.LOCAL_MAC(TR_MAC), .LOCAL_IP(TR_IP), .EX_IP(EX_IP)) trader (
     .clk(tx_pcs_clk), .rst_i(tx_pcs_rst),
     .rb_valid(rb_valid), .rb_data(rb_data), .rb_keep(rb_keep), .rb_last(rb_last), .rb_user(rb_user),
     .ot_valid(ot_valid), .ot_ready(ot_ready), .ot_data(ot_data), .ot_keep(ot_keep), .ot_last(ot_last),
     .link(tr_link),
     .uclk(user_clk), .urst(por), .req(r_req), .we(r_we), .addr(r_addr), .wdata(r_wdata),
-    .rdata(rdata_tr));
+    .rdata(rdata_tr),
+    .log_dma_mode(ld_mode), .log_dma_ready(ld_ready), .log_dma_data(ld_data), .log_dma_take(ld_take));
+
+  // ---------------- log DMA, BAR0 0x100..0x17F (ku5p_exchange/doc/logdma.md) ----------------
+  wire [31:0] rdata_ld;
+  tr_logdma logdma (
+    .clk(user_clk), .rst(por | user_reset),
+    .req(r_req), .we(r_we), .addr(r_addr), .wdata(r_wdata), .rdata(rdata_ld),
+    .requester_id({cfg_bus, cfg_dev, cfg_fn}), .bus_master_en(cfg_command[2]), .cfg_mps(cfg_dcommand[7:5]),
+    .rec_ready(ld_ready), .rec_data(ld_data), .rec_take(ld_take), .dma_mode(ld_mode),
+    .tx_tdata(dma_tdata), .tx_tkeep(dma_tkeep), .tx_tlast(dma_tlast), .tx_tvalid(dma_tvalid),
+    .tx_tready(dma_tready));
   link_port #(.LOCAL_MAC(LK_MAC), .LOCAL_IP(LK_IP)) port_lk (
     .tx_clk(tx_pcs_clk), .tx_rst(tx_pcs_rst), .rx_clk(lk_rx_clk), .rx_rst(lk_rx_rst),
     .xgmii_txd(lk_txd), .xgmii_txc(lk_txc), .xgmii_rxd(lk_rxd), .xgmii_rxc(lk_rxc),
@@ -275,15 +306,16 @@ module top #(
   link_regs #(.MAC(MAC_B), .IP(IP_B)) regs_b (.clk(user_clk), .req(r_req), .addr(r_addr[5:2]),
     .rdata(rdata_pb), .st(st_b), .st_tgl(st_tgl_b), .link(eth_link[1]));
 
-  // register read mux: 0x200..0x23F port A, 0x240..0x27F port B, 0xE00..0xFFF trader
-  // (all answer one cycle after req; spi_regs acks every request)
-  reg sel_a = 1'b0, sel_b = 1'b0, sel_tr = 1'b0;
+  // register read mux: 0x100..0x17F log DMA, 0x200..0x23F port A, 0x240..0x27F port B,
+  // 0xE00..0xFFF trader (all answer one cycle after req; spi_regs acks every request)
+  reg sel_a = 1'b0, sel_b = 1'b0, sel_tr = 1'b0, sel_ld = 1'b0;
   always @(posedge user_clk) if (r_req) begin
     sel_a  <= (r_addr[11:6] == 6'h08);
     sel_b  <= (r_addr[11:6] == 6'h09);
     sel_tr <= (r_addr[11:9] == 3'b111);
+    sel_ld <= (r_addr[11:7] == 5'b00010);
   end
-  assign bus_rdata = sel_a ? rdata_pa : sel_b ? rdata_pb : sel_tr ? rdata_tr : spi_rdata;
+  assign bus_rdata = sel_a ? rdata_pa : sel_b ? rdata_pb : sel_tr ? rdata_tr : sel_ld ? rdata_ld : spi_rdata;
 
   // sys_clk -> user_clk. Status bits are independent flags: plain 2-flop sync.
   // Rates hold for 1 s after rates_tgl flips: capture them once the toggle has
