@@ -22,9 +22,9 @@ proc open_ku5p {url} {
 # DONE check after program_hw_devices. The 7-series scripts read REGISTER.CONFIG_STATUS.BIT14_DONE_PIN, which
 # the xcku5p does not have under Vivado 2024.2 (2017.4 had it), so a hard-coded get_property errored after a
 # good load. This reads whichever CONFIG_STATUS DONE-pin and IR DONE (capture bit 5) properties the device has,
-# and fails only if one of them reads 0. With none it says so, lists the REGISTER.CONFIG_STATUS / REGISTER.IR
-# names (to pin the real name later) and relies on program_hw_devices, which itself fails unless the
-# end-of-startup status is HIGH ([Labtools 27-3164]).
+# and fails closed: any value other than 1 (0, empty, non-numeric) is an error. With none it says so, lists
+# the REGISTER.CONFIG_STATUS / REGISTER.IR names (to pin the real name later) and relies on
+# program_hw_devices, which itself fails unless the end-of-startup status is HIGH ([Labtools 27-3164]).
 proc ku5p_done {dev} {
   catch {refresh_hw_device -update_hw_probes false $dev}
   set props [list_property $dev]
@@ -38,6 +38,6 @@ proc ku5p_done {dev} {
   foreach p $done {
     set v [get_property $p $dev]
     puts "DONE: $p = $v"
-    if {$v eq "0"} { error "KU5P DONE low after programming ($p = 0)" }
+    if {!([string is integer -strict $v] && $v == 1)} { error "KU5P DONE not 1 after programming ($p = '$v')" }
   }
 }
