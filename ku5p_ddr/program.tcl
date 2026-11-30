@@ -10,6 +10,30 @@ set d [file normalize [file dirname [info script]]]
 set bdir [expr {[info exists ::env(KU_BUILD)] ? $::env(KU_BUILD) : "build"}]
 set bit $bdir/top.bit; set ltx $bdir/top.ltx
 puts "bitstream: $d/$bit"
+# Copy of ku5p_done from ku5p_exchange/open_ku5p.tcl (also in ku5p_10g, ku5p_pcie); keep them in step.
+# DONE check after program_hw_devices. The 7-series scripts read REGISTER.CONFIG_STATUS.BIT14_DONE_PIN, which
+# the xcku5p does not have under Vivado 2024.2 (2017.4 had it), so a hard-coded get_property errored after a
+# good load. This reads whichever CONFIG_STATUS DONE-pin and IR DONE (capture bit 5) properties the device has,
+# and fails closed: any value other than 1 (0, empty, non-numeric) is an error. With none it says so, lists
+# the REGISTER.CONFIG_STATUS / REGISTER.IR names (to pin the real name later) and relies on
+# program_hw_devices, which itself fails unless the end-of-startup status is HIGH ([Labtools 27-3164]).
+proc ku5p_done {dev} {
+  catch {refresh_hw_device -update_hw_probes false $dev}
+  set props [list_property $dev]
+  set done [concat [lsearch -all -inline -nocase -regexp $props {^REGISTER\.CONFIG_STATUS\..*DONE_PIN$}] \
+                   [lsearch -all -inline -nocase -regexp $props {^REGISTER\.IR\.(BIT5_)?DONE$}]]
+  if {$done eq ""} {
+    puts "DONE: no DONE property on [get_property PART $dev]; program_hw_devices succeeded (end of startup HIGH)"
+    puts "  register properties: [lsearch -all -inline -nocase -regexp $props {^REGISTER\.(CONFIG_STATUS|IR)\.}]"
+    return
+  }
+  foreach p $done {
+    set v [get_property $p $dev]
+    puts "DONE: $p = $v"
+    if {!([string is integer -strict $v] && $v == 1)} { error "KU5P DONE not 1 after programming ($p = '$v')" }
+  }
+}
+
 open_hw
 connect_hw_server -url $url
 set dev ""
@@ -26,7 +50,7 @@ set_property FULL_PROBES.FILE $d/$ltx $dev
 if {!$noprog} {
   set_property PROGRAM.FILE $d/$bit $dev
   program_hw_devices $dev
-  puts "DONE pin: [get_property REGISTER.CONFIG_STATUS.BIT14_DONE_PIN $dev]"
+  ku5p_done $dev
   after 1000
 }
 refresh_hw_device $dev
