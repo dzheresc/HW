@@ -199,13 +199,14 @@ VM (PCI remove on oldgamer, `program.tcl` through oldgamer's hw_server picking t
 KU5P_JTAG_SERIAL = 13620207920da2 with an xcku5p check, rescan). The image is **standalone**: no
 MultiBoot settings (TIMER 0 = no configuration watchdog, no CONFIGFALLBACK / NEXT_CONFIG, WBSTAR 0;
 checked in the decoded bitstream), and REBOOT (fpga_reboot from ku5p_10g v3, WBSTAR 0) reloads whatever
-image is in the flash at 0. MultiBoot is shelved (ku5p_10g README); the size gate below just keeps the
-image within the v2 update slot in case it comes back.
+image is in the flash at 0. MultiBoot is shelved (ku5p_10g README); the size check below only reports the
+image size against the v2 update slot in case it comes back.
 
 **Build**: `./timed_build.sh ku5p_exchange 2024.2 0 gen_ip build` from the HW root, after packaging the
 HLS core (`cd hls/match_engine && NODE=0 ./run.sh csynth && NODE=0 ./run.sh package`). build.tcl reads the
-packaged IP (ip_repo_paths, `match_engine_0`) and fails if build/top.bin is larger than the MultiBoot
-update slot (v2 layout, golden = ku5p_pcie: 0x500000-0xFFFFFF, 11534336 bytes). The first full build
+packaged IP (ip_repo_paths, `match_engine_0`) and reports build/top.bin's size against the MultiBoot
+update slot (v2 layout, golden = ku5p_pcie: 0x500000-0xFFFFFF, 11534336 bytes): `SIZE WARNING` if it is
+larger, but the build does not fail (a warning only since #59). The first full build
 (pre-fix, 2026-11-30) was 10094904 B: 66.2k LUT (30.5 %), 106k FF (24.5 %), 110 BRAM, 24 URAM, WNS +0.168 ns;
 it did not fit the v1 slot (9961472 B), which is why the golden moved to ku5p_pcie.
 
@@ -216,7 +217,7 @@ it did not fit the v1 slot (9961472 B), which is why the golden moved to ku5p_pc
 | Item | Result |
 | --- | --- |
 | Timing | WNS +0.220 ns, WHS +0.011 ns, all constraints met |
-| Bus skew | 42 paths MET, 0 violated |
+| Bus skew | 42 constraints MET, 0 violated |
 | eth_cdc | 12 axis_async_fifo + 4 same-clock (16 by cell type), 16 bus-skew constraints |
 | top.bin | 10,679,504 B (fits the 11,534,336 B v2 update slot) |
 | top.bit sha256 | `b98665f55db5248a3d5f85ec7cd2771a5ff918eeee8248487da8a6f3b3174018` |
