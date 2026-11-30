@@ -644,6 +644,38 @@ module tb_logdma;
       if (got - g0 != 1000 || gaps_lost != lost0) fail($sformatf("test 13: %0d of 1000 records", got - g0));
     end
 
+    // ---- 14: a slow host while the head crosses 2^32: flow control across the 32-bit wrap ----
+    $display("== 14: slow host across 2^32");
+    setup(1, 12, 64'h00D0_0000, 0, 256, 50);
+    begin
+      automatic longint unsigned h0 = 64'h0000_0000_FFFF_8000;   // 32 KB below the carry, ring offset 0
+      automatic longint unsigned g0 = got, lost0 = gaps_lost, n0 = gen_n, hr;
+      automatic reg [31:0] d0 = u_drops, st;
+      automatic bit done = 0;
+      dut.head_r = h0;  dut.reported = h0;
+      tail = h0;  last_wb = h0;  written_hi = h0;
+      tail_wr_reg(h0);
+      wr(L_CTRL, 1);
+      host_delay = 40;
+      gen_gap = 0; gen_target = gen_n + 6000;                   // much faster than the host: the ring stays full
+      fork
+        begin wait_gen(); done = 1; end
+        while (!done) begin consume(n); if (n == 0) repeat (25) @(posedge uclk); end
+      join
+      host_delay = 0;
+      stop_dma();
+      rd(L_STALLS, st); if (st == 0) fail("test 14: no stalls: the ring never filled");
+      rd_head(hr);
+      if (hr[63:32] != 1) fail($sformatf("test 14: head %h did not cross 2^32", hr));
+      pio_drain();
+      repeat (50) @(posedge uclk);
+      gaps_lost += u_seq - last_seq;  last_seq = u_seq;      // drops after the last record (LOG_SEQ)
+      if ((got - g0) + (gaps_lost - lost0) != gen_n - n0)
+        fail($sformatf("test 14: records %0d + lost %0d != %0d", got - g0, gaps_lost - lost0, gen_n - n0));
+      if (gaps_lost - lost0 != u_drops - d0) fail($sformatf("test 14: lost %0d != LOG_DROPS +%0d", gaps_lost - lost0, u_drops - d0));
+      $display("   head %h, records %0d, lost %0d, stalls %0d", hr, got - g0, gaps_lost - lost0, st);
+    end
+
     rd(L_TLPS, v);
     $display("TLPs %0d, records %0d, errors %0d", tlps, got, errors);
     if (errors == 0) $display("PASS"); else $display("FAIL");

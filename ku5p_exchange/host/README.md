@@ -6,7 +6,7 @@
 - It appends the raw 64-byte records to a file and/or decodes them to stdout.
 - It warns on `log_seq` gaps and reports `LOG_DROPS`.
 
-The core is `fpgalog.h` (sha256 prefix `62e937e0773a2acb`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `exlog.cpp` only names the target.
+The core is `fpgalog.h` (sha256 prefix `61cb1d251c1dfd03`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `exlog.cpp` only names the target.
 
 ## Build
 
@@ -37,9 +37,12 @@ Options:
 - `--ka-ms N`: the card's keep-alive (default 200; 0 = off, bring-up only): the card aborts the DMA by itself N ms after the last `LDMA_TAIL` write. A keep-alive thread writes `LDMA_TAIL` (= the position consumed so far) every 1 ms when it moved and at least every N/4 ms, independent of output: a slow `--decode` reader or a blocking file write can't let it run out. The same thread reads `LDMA_STATUS`; if the card aborts anyway (the process was stopped longer than N, or another tool wrote ABORT), the tool takes the records up to `LDMA_HEAD`, reports how many the card discarded (`LDMA_ABORT_RECS`) and exits 2.
 - `--batch N`: PIO only, at most N records per `LOG_COUNT` read (default 256).
 - `--interval-us N`: poll interval while nothing new arrives (default PIO 1000, DMA 100).
+- Decoded output goes to stdout without ever blocking a stop: if the reader stops reading, a SIGINT/SIGTERM is still acted on, stdout gets 1 s more, then the decoded output is cut (rc 2; the `-o` file is complete).
 - `--quiet`.
 
 The raw file is the input for `oec log-dump`, which decodes and merges it with `oec`'s and the other card's logs.
+
+**Changed 2026-11-30 (00225a5):** drops before the drainer started no longer give rc 1. A script that used rc 1 to notice an incomplete log after starting the drainer late must look for the `records were dropped before this drainer started` line instead (it is printed even with `-q`); simcheck's lost-record check still sees the gap.
 
 **Exit codes:** 0 = clean; 1 = `log_seq` gaps or `LOG_DROPS` grew while draining, so a replay is not exact; 2 = error, wrong device, an output error, or the card aborted the DMA. Records the card dropped before the drainer started (the idle backlog: their log_seq is at most `LOG_SEQ` at start) are reported on a line of their own, with `LOG_DROPS` at start, and don't make rc 1.
 
@@ -98,7 +101,7 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
 - `--batch 1`;
 - records of another component;
 - `--clear` (byte-exact expected output), a gap explained by LOG_CLEAR against a real loss, `--enable` filtering, register-write decoding, and the tail drop seen via LOG_SEQ;
-- the log DMA against the fake BAR's DMA model (`--fake-dma`, a 2 × 4 KB ring unless `--fake-ring-shift S` / `--fake-ring-blocks N`; `--fake-dma-burst N` records moved per poll): auto is PIO on a v1 card and `--transport dma` is refused there; 20000 records through a 128-record ring byte-identical with EN 0 and TAIL = every byte at the end; trickle with `--follow`; a 3 × 64 KB ring with raw and decoded output identical to PIO; drops = gaps + the tail drop seen via LOG_SEQ after the stop; `--clear`; `--stats` showing the LDMA block; bad `--ring-mb` / `--transport` / `--ka-ms`; the keep-alive programmed; a stop while records flow (an engine model that holds records and lags a step, so the stop must drain until BUSY = 0 and once more: exact prefix, no HEAD mismatch); SIGHUP and SIGQUIT stop cleanly with EN 0; a closed stdout is an output error (rc 2, EN 0); an error mid-drain (a corrupt head, `--fake-dma-bad-head-at N`) still turns the engine off; after `kill -9` the next drainer ABORTs the engine left on and PIO drains everything; a `--decode` reader at 2 ms a line with a 20 ms keep-alive (no abort, exact prefix); a process stopped (SIGSTOP) past the keep-alive (the fake card's timer is card-accurate: a late TAIL can't revive it): abort noticed at once, rc 2; idle for 25 keep-alive periods without an abort;
+- the log DMA against the fake BAR's DMA model (`--fake-dma`, a 2 × 4 KB ring unless `--fake-ring-shift S` / `--fake-ring-blocks N`; `--fake-dma-burst N` records moved per poll): auto is PIO on a v1 card and `--transport dma` is refused there; 20000 records through a 128-record ring byte-identical with EN 0 and TAIL = every byte at the end; trickle with `--follow`; a 3 × 64 KB ring with raw and decoded output identical to PIO; drops = gaps + the tail drop seen via LOG_SEQ after the stop; `--clear`; `--stats` showing the LDMA block; bad `--ring-mb` / `--transport` / `--ka-ms`; the keep-alive programmed; a stop while records flow (an engine model that holds records and lags a step, so the stop must drain until BUSY = 0 and once more: exact prefix, no HEAD mismatch); SIGHUP and SIGQUIT stop cleanly with EN 0; a closed stdout is an output error (rc 2, EN 0); an error mid-drain (a corrupt head, `--fake-dma-bad-head-at N`) still turns the engine off; after `kill -9` the next drainer ABORTs the engine left on and PIO drains everything; a `--decode` reader at 2 ms a line with a 20 ms keep-alive (no abort, exact prefix); a process stopped (SIGSTOP) past the keep-alive (the fake card's timer is card-accurate: a late TAIL can't revive it, and records arrive on a clock, `--fake-arrive-us N`): abort noticed at once, the output reaches `LDMA_HEAD` beyond the last writeback, rc 2; SIGTERM while stdout is blocked by a reader that never reads: stopped about 1 s later, EN 0, rc 2; the pre-start boundary (the first record numbered after the start, dropped while draining, is loss); idle for 25 keep-alive periods without an abort;
 - optionally, a real log of component 1 (exchange) pushed through the fake FIFO (`exsim`'s log for exlog).
 
 ## exctl (control)
