@@ -311,6 +311,7 @@ module ex_logdma #(
         end
         if (rst) begin
             st <= S_CALC;  rq_tvalid <= 1'b0;  rq_tlast <= 1'b0;  rp <= 0;
+            wi <= 3'd0;         // a link reset in S_BODY must not leave the next TLP's beat 0 on a record's 2nd half
         end
     end
 endmodule
