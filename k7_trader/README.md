@@ -227,6 +227,13 @@ trading_sim's default.conf (rate 2/ms, ack 1 ms, sym 0 fv 12060, sym 1 fv 12035,
   re-evaluates every symbol). simcheck PASS, all invariants. One of two orders fired back to back by the
   release never reached exsim (a timeout; zlab IpInHdrErrors +1): the back-to-back IPv4 checksum bug fixed
   on this branch.
+- **Run 4 again on the fixed build** (main f75f19a with TRADER_PORT=B; WNS +0.153 ns, WHS +0.032 ns, 0 critical
+  warnings, 39.9k LUTs, 89 BRAM tiles; top.bit sha256 f357f5b224dc1ad87580882c3c80bb318d4282523b392aeaf42721b898c4c317,
+  top.bin e4612619eb139d9d6da136178ad13280af7309907b6ba035b428b5c5685ca10b): simcheck PASS, all invariants; 15 orders,
+  15 fills, timeouts 0, rejects 0, positions +30 / -30. The two orders fired back to back by the KILL release
+  (90 ns apart) were both acked and filled; zlab IpInHdrErrors unchanged. 36,539 MD messages while killed, 0
+  orders; one core S_PARAM record per KILL write (2 writes, 2 records). trlog 192,971 records, 0 seq gaps,
+  LOG_DROPS 0, WR_LOST 0. t2t 41 / 61 / 48.0 cycles (262 / 390 / 307 ns).
 - simcheck needs one session per card load: positions, MD / OE sequence state and the parameter timeline
   (from the log) carry over between exsim runs otherwise.
 
