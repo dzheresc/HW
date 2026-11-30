@@ -184,7 +184,8 @@ time:
 - an order with no t2t (`aux` 0: fired by a parameter write, e.g. the KILL release) starts no earlier than the
   register write (0x20/0x0100) of the parameter the core handled last before its 0x10 record (0x20/1 or 0x30/2):
   the shell logs that write as it queues the parameter for the core (64 ns before the 0x10 record in killB).
-  Without that record, no earlier than the previous order's earliest;
+  Its trigger record, if one is found, bounds it as well. Without either, no earlier than the previous order's
+  earliest (only when records were lost, which simcheck reports itself); that order is outside the zone below;
 - latest: its fired 0x10 record (written after the decision), else the OE-out ts (a TX stalled past an edge does
   not move the order);
 - both of those bounds are moved one K7 cycle (7 ns) earlier: the HLS core samples `now_ms` (an `ap_none`
@@ -196,7 +197,8 @@ time:
 Orders are decided in sequence, so their windows never go backwards. simcheck places each order in the
 earliest window its span allows that still has room. That placement is the most favourable one, so an order that
 finds no room means rate + 1 orders whose decisions all fell inside one window: a real violation. The slack is at
-most one span per order (K7 ≤ 91 ns, trsim 7 ns), only for an order whose span crosses a window boundary.
+most one span per order (K7 ≤ 91 ns; trsim 7 ns for a `'Q'`-fired order, one software t2t for a
+parameter-fired one, which has dgram id 0), only for an order whose span crosses a window boundary.
 Example (R3's K7 killB run, rate 2): orders out at 38.330000019 s (t2t 61 cycles), .330119180 and .330999897 are 3 in one window by TX time, but the
 first one's trigger `'Q'` record is at .329999929, so its decision may have been in the previous window: no
 violation. A third order decided inside 38.330 ms, also 11 ns after the boundary, is still caught
@@ -226,7 +228,8 @@ It checks the decoded position, edge and t2t exactly, and that a wrong position 
   start, fails; one whose `'Q'` came before the boundary passes; R3's sw500 snapshot case passes, and fails
   once its trigger record puts a third order into a full window (the frame-rx bound alone would pass it); a
   stalled TX (copy 15 us after its 0x10 record, past the edge) can't move an order out of a full window; a
-  parameter-write order (aux 0) 10 ns before the edge passes and 10 ns after it fails; an order whose trigger is
+  parameter-write order (aux 0) 10 ns before the edge passes and 10 ns after it fails, also when the parameter
+  was written once before (the latest write counts), and an aux-0 order bounded only by its trigger fails; an order whose trigger is
   stamped at exactly ms + 0 may belong to the previous ms (passes), one at ms + 7 ns can't (fails);
 - trader rate on trsim-style records (trigger `'Q'`, 0x10 and copy at the same `now`, t2t 50 us): an order 10 us
   after the edge is caught; without dgram ids (the old trsim) it would pass;
