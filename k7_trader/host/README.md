@@ -74,6 +74,11 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
 - **Last record dropped:** no later record reveals the gap, so the tool reads `LOG_SEQ` before `LOG_COUNT`; when the FIFO is empty, anything numbered up to `LOG_SEQ` and not seen was dropped ("lost after the last record").
 - **LOG_CLEAR:** a gap that ends at the LOG_CLEAR's own register-write record (0x20/0x0100, offset E0C, bit 31) is reported as "explained by LOG_CLEAR" and doesn't count toward exit 1. LOG_DROPS restarting from 0 after a clear isn't counted as loss either.
 - **Decoding:** event records are decoded with the names from R3's k7_trader/README.md (BAR0 map, log event codes). Register writes include the register name, for example `reg write 0xE0C LOG_CTRL = 0x800001FF (LOG_CLEAR)`. Records it doesn't know are printed as numeric words.
+- **Strategy core records** (k7_trader/hls/strategy `log_put`) are decoded by name:
+  - `param fv[2] = 12050 (applied)` (0x20/1, parameter ids 1-5 per symbol, 16-19 global);
+  - `tops-unknown ... after md-gap + epoch-change` (0x20/2);
+  - `order-done sym 1 tok 7 filled 3 (final 'C' reason I)` (0x20/4);
+  - unmatched-response, bad-param, ack-timeout (symbol disabled), late-response and unmatched-fill (0x30/1-5).
 
 ## Tests (no hardware)
 

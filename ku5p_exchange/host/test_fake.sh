@@ -243,6 +243,41 @@ PY
   [ "$n" = 9 ] && pass "trader event codes decoded (gaps/dups/restart, stats 1/2, decisions, position, write lost)" || fail "trader events" "$n/9: $out"
 fi
 
+# 9c. Strategy core records (k7_trader/hls/strategy log_put: kind, code, w20, w24, aux, msg): S_PARAM,
+#     S_TOPS_UNKNOWN, S_DONE and every core error. R3 saw them as raw "code 1 w20 0x10 ... aux 1".
+if [ $COMP = 2 ]; then
+  python3 - <<'PY'
+import struct
+def rec(seq, kind, code, w20=0, w24=0, aux=0, msg=b''):
+    return struct.pack('<QBBBBHHIIHHI', seq, 2, kind, 0, 0, code, 0, seq, w20, w24, 0, aux) + msg.ljust(32, b'\0')
+C = struct.pack('<BBBBHHIIII', ord('C'), ord('I'), 0, 0, 1, 100, 7, 0, 3, 99)        # 'C' reason I
+J = struct.pack('<BBBBHHI', ord('J'), ord('R'), ord('X'), 0, 0, 100, 8)            # 'J' reason R
+E = struct.pack('<BBBBHHIIIIII', ord('E'), ord('B'), ord('R'), 0, 2, 100, 9, 12050, 5, 77, 3, 0)  # qty 5 leaves 0
+open('core', 'wb').write(
+    rec(1, 0x20, 1, 16, 0, 1) +            # kill = on   (the raw "code 1 w20 0x10 aux 1")
+    rec(2, 0x20, 1, 1, 2, 12050) +         # fv[2]
+    rec(3, 0x20, 1, 19, 0, 1000) +         # ack-timeout
+    rec(4, 0x20, 1, 18, 0, 5) +            # rate
+    rec(5, 0x20, 2, 0, 0, 3) +             # tops unknown after gap + epoch
+    rec(6, 0x20, 2, 0, 0, 2) +             # epoch only
+    rec(7, 0x20, 4, 7, 1, 3, C) +          # order done: 'C' I, filled 3
+    rec(8, 0x30, 1, 8, 0, 0, J) +          # unmatched response 'J' R
+    rec(9, 0x30, 2, 9, 7, 42) +            # bad param id 9 sym 7
+    rec(10, 0x30, 3, 11, 3, 2) +           # ack timeout, filled 2
+    rec(11, 0x30, 4, 9, 2, 5, E) +         # late 'E' qty 5
+    rec(12, 0x30, 5, 12, 2, 4, E))         # unmatched fill
+PY
+  out=$(timeout 10 "$TOOL" --fake-bar bar3 --fake-fifo core 2>/dev/null)
+  n=$(grep -c -e 'STATE  param kill = on (applied)$' -e 'param fv\[2\] = 12050 (applied)$' -e 'param ack-timeout = 1000 us (applied)$' \
+      -e 'param rate = 5/ms (applied)$' -e 'tops-unknown (all symbols) after md-gap + epoch-change$' -e 'tops-unknown (all symbols) after epoch-change$' \
+      -e "order-done sym 1 tok 7 filled 3 (final 'C' reason I)$" -e "unmatched-response sym 0 tok 8 'J' reason R$" \
+      -e 'bad-param id 9 sym 7 value 42 (rejected)$' -e 'ack-timeout sym 3 tok 11 filled 2 (symbol disabled until re-enabled)$' \
+      -e "late-response sym 2 tok 9 'E' qty 5$" -e 'unmatched-fill sym 2 tok 12 qty 4 (position moved)$' <<< "$out")
+  raw=$(grep -c ' code [0-9]* w20 ' <<< "$out")
+  [ "$n" = 12 ] && [ "$raw" = 0 ] && pass "strategy core records decoded (S_PARAM/TOPS_UNKNOWN/DONE, E_1..5), none raw" \
+    || fail "core records" "$n/12, raw $raw: $out"
+fi
+
 # 10. --stats: counters printed by name, read-only (the fake BAR file is unchanged).
 python3 - $COMP <<'PY'
 import struct, sys
