@@ -1,15 +1,16 @@
 // rx_lock_wd (GT RX lock recovery, qsfp10g.v): PHY reset requests while the PCS is in reset are ignored;
 // each request outside it gives one RX datapath reset pulse of PULSE freerun cycles and counts a retry;
 // a held block lock never triggers the backstop; with no lock and no requests (rxclk stopped) the backstop
-// fires every BACKSTOP_MS, and also when rxclk stops with the lock level stuck at 1 (no heartbeat); the manual bit passes through; the Gray retry count saturates at 255.
+// fires every BACKSTOP_MS, and also when rxclk stops with the lock level stuck at 1 (no heartbeat);
+// lock-loss episodes count once per loss after a lock of >= 256 rxclk, never during bring-up; the manual bit passes through; the Gray retry count saturates at 255.
 `timescale 1ns/1ps
 module tb_rxwd;
     reg fr = 0;   always #5 fr = ~fr;              // freerun 100 MHz
     reg rxc = 0;  reg rx_run = 1;  always #3.2 if (rx_run) rxc = ~rxc;
     reg rx_rst = 1, req = 0, lock = 0, manual = 0;
-    wire dp;  wire [7:0] rg;
+    wire dp;  wire [7:0] rg, eg;
     rx_lock_wd #(.FR_HZ(100_000_000), .BACKSTOP_MS(1), .PULSE(16)) dut (.freerun(fr), .rxclk(rxc), .rx_rst(rx_rst),
-        .reset_req(req), .block_lock(lock), .manual(manual), .rx_dp_reset(dp), .retries_gray(rg));
+        .reset_req(req), .block_lock(lock), .manual(manual), .rx_dp_reset(dp), .retries_gray(rg), .episodes_gray(eg));
     function [7:0] g2b(input [7:0] x); integer i; begin g2b[7] = x[7]; for (i = 6; i >= 0; i = i - 1) g2b[i] = g2b[i+1] ^ x[i]; end endfunction
     integer err = 0, npulse = 0, w = 0, bad_w = 0;  reg was_manual = 0;
     always @(posedge fr) begin
@@ -26,27 +27,45 @@ module tb_rxwd;
     endtask
     integer i, p0;
     initial begin
-        lock = 1;  repeat (50) @(posedge fr);
+        // bring-up: requests during PCS reset are ignored; before the first lock they are raw resets only
+        lock = 0;  repeat (50) @(posedge fr);
         repeat (3) begin phyreq; repeat (200) @(posedge rxc); end
         chk(npulse, 0, "pulses from requests during rx_rst");
         rx_rst = 0;
         for (i = 0; i < 5; i = i + 1) begin phyreq; repeat (300) @(posedge rxc); end
-        chk(npulse, 5, "pulses from 5 PHY requests");
-        chk(g2b(rg), 5, "retries");
-        p0 = npulse;  #3ms;
+        chk(npulse, 5, "pulses from 5 PHY requests before the first lock");
+        chk(g2b(rg), 5, "raw resets");
+        chk(g2b(eg), 0, "episodes before the first lock");
+        lock = 1;  p0 = npulse;  #3ms;
         chk(npulse - p0, 0, "pulses in 3 ms with block lock held");
+        // a lock loss with 3 retries, a short relock, a second loss with 2 retries: 2 episodes, 5 resets
+        lock = 0;  for (i = 0; i < 3; i = i + 1) begin phyreq; repeat (300) @(posedge rxc); end
+        lock = 1;  repeat (2000) @(posedge rxc);
+        lock = 0;  for (i = 0; i < 2; i = i + 1) begin phyreq; repeat (300) @(posedge rxc); end
+        chk(g2b(rg), 10, "raw resets after two lock losses");
+        chk(g2b(eg), 2, "episodes after two lock losses");
+        // a relock shorter than the heartbeat (< 256 rxclk) does not start a new episode
+        lock = 1;  repeat (100) @(posedge rxc);  lock = 0;  phyreq;  repeat (300) @(posedge rxc);
+        chk(g2b(eg), 2, "episodes after a 100-cycle lock blip");
+        lock = 1;  repeat (2000) @(posedge rxc);
         lock = 0;  rx_run = 0;  p0 = npulse;  #3.5ms;
         chk(npulse - p0, 3, "backstop pulses in 3.5 ms without lock or rxclk");
+        chk(g2b(eg), 3, "episodes after the backstop recovery (one episode)");
         rx_run = 1;  lock = 1;
         manual = 1;  repeat (100) @(posedge fr);
         chk(dp, 1, "manual reset passes through");
-        manual = 0;  repeat (20) @(posedge fr);
+        manual = 0;  repeat (2000) @(posedge rxc);
         rx_run = 0;  p0 = npulse;  #2.5ms;                    // lock level frozen at 1, rxclk stopped
         chk(npulse - p0, 2, "backstop pulses in 2.5 ms with rxclk stopped while locked");
-        rx_run = 1;  repeat (20) @(posedge fr);
-        for (i = 0; i < 300; i = i + 1) begin phyreq; repeat (60) @(posedge rxc); end
+        chk(g2b(eg), 4, "episodes after the stopped-rxclk recovery");
+        rx_run = 1;
+        // saturation: 300 lock / loss cycles
+        for (i = 0; i < 300; i = i + 1) begin
+            lock = 1;  repeat (600) @(posedge rxc);  lock = 0;  phyreq;  repeat (60) @(posedge rxc);
+        end
         repeat (20) @(posedge fr);
-        chk(g2b(rg), 255, "retries saturate");
+        chk(g2b(rg), 255, "raw resets saturate");
+        chk(g2b(eg), 255, "episodes saturate");
         chk(bad_w, 0, "pulses not 16 cycles wide");
         if (!err) $display("PASS rxwd");
         $finish;
