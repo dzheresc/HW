@@ -213,6 +213,76 @@ module tb_logdma;
             end
         end
     endtask
+    // ---------------- ABORT / keep-alive (logdma.md "Abort and keep-alive") ----------------
+    integer a1, a2, p0, nt0, ka_t;  reg [511:0] pr;  reg mid;
+    task wait_idle(input string what);
+        integer w;
+        begin
+            w = 0;  do begin rd(12'h104, v); w = w + 1; end while (v[1] && w < 100);
+            if (v[1]) fail($sformatf("%s: BUSY not cleared within ~1 us", what));
+        end
+    endtask
+    task abort_tests;
+        begin
+            // 8: ABORT (with EN in the same write: ABORT wins) while a data TLP is on the stream
+            clr_mode = 0;  nrec = 0;  have_off = 0;  gaps = 0;  last_tag = npush - 1;
+            setup;
+            rq_bp = 85;  pgap = 1;  p0 = npush;  ptarget = npush + 3000;
+            repeat (1500) begin consume(4); @(negedge uclk); end
+            @(posedge uclk); while (!(dma.st == 3'd3 && dma.t_n >= 2)) @(posedge uclk);
+            nt0 = n_tlp;
+            @(negedge uclk); req = 1; we = 1; addr = 12'h100 >> 2; wdata = 32'h5; mid = dma.sending;
+            @(negedge uclk); req = 0; we = 0;
+            if (!mid) fail("TB: the abort did not hit a TLP on the stream");
+            wait_idle("abort");
+            if (v[5:0] != 6'b010_100) fail($sformatf("STATUS %h after ABORT (want ABORTED, BME only)", v));
+            if (n_tlp != nt0 + 1) fail($sformatf("%0d TLPs completed after the abort, want 1 (the one in flight)", n_tlp - nt0));
+            nt0 = n_tlp;  repeat (2000) @(negedge uclk);
+            if (n_tlp != nt0) fail("TLPs after the abort");
+            rd(12'h130, v);  if (v != data_tx[31:0]) fail($sformatf("HEAD %0d after abort, data sent %0d", v, data_tx));
+            rd(12'h144, v);  a1 = v;
+            if (a1 == 0) fail("ABORT_RECS 0: nothing was discarded");
+            rd(12'h100, v);  if (v[0]) fail("EN reads 1 after ABORT");
+            wr(12'h100, 32'd1);  rd(12'h100, v);  if (v[0]) fail("EN set after ABORT without RESET");
+            rd(12'h104, v);  if (v[1]) fail("EN write after ABORT made it BUSY");
+            stat_h = data_tx;  consume(100000);                       // host takes the ring up to HEAD
+            pio_rec(pr);                                              // the FIFO is for the next reader (PIO)
+            if (pr[159:128] != last_seq + a1 + 1) fail($sformatf("PIO seq %0d after abort, want %0d (+%0d discarded)", pr[159:128], last_seq + a1 + 1, a1));
+            gaps = gaps + (pr[159:128] - last_seq - 1);  last_seq = pr[159:128];  last_tag = pr[255:224];  nrec = nrec + 1;
+            // 10: restart after RESET (sticky bits and ABORT_RECS clear), keep-alive kept up by TAIL writes
+            wr(12'h100, 32'd2);
+            rd(12'h104, v);  if (v[5:4] != 0) fail("ABORTED / KA_EXPIRED not cleared by RESET");
+            rd(12'h144, v);  if (v != 0) fail("ABORT_RECS not cleared by RESET");
+            rq_bp = 30;
+            setup;  wr(12'h108, 32'd1);                               // KA 1 ms
+            for (i = 0; i < 60; i = i + 1) begin                      // 3 ms: a TAIL write every 50 us
+                t0 = $time;
+                while ($time - t0 < 50000) begin consume(16); repeat (8) @(negedge uclk); end
+                wr(12'h12C, T[31:0]);  T_w = T;  tail_w = T;
+            end
+            rd(12'h104, v);  if (v[4]) fail("keep-alive expired although TAIL was written every 50 us");
+            // 9: keep-alive expiry: the host goes silent (no TAIL writes, records still arriving)
+            ptarget = npush + 300;  ka_t = $time;
+            do begin repeat (250) @(negedge uclk); rd(12'h104, v); end while (!v[4] && $time - ka_t < 2000000);
+            if (!v[4] || !v[5]) fail($sformatf("STATUS %h: no keep-alive abort", v));
+            else if ($time - ka_t < 1000000 || $time - ka_t > 1100000) fail($sformatf("keep-alive fired after %0d ns, want 1..1.1 ms", $time - ka_t));
+            wait_idle("keep-alive abort");
+            if (v[0]) fail("EN still set after keep-alive expiry");
+            rd(12'h144, v);  a2 = v;
+            rd(12'h130, v);  stat_h = v;  consume(100000);
+            // restart once more and drain everything; the seq gaps must be exactly the discarded records
+            wr(12'h100, 32'd2);  setup;  wr(12'h108, 32'd200);
+            t0 = $time;
+            while (npush < ptarget || lg.n_wr_u != lg.n_rd || T < stat_h) begin
+                consume(16); repeat (8) @(negedge uclk); if ($time - t0 > 2000000) break;
+            end
+            stop_and_check;
+            $display("abort tests: ABORT mid-TLP discarded %0d, keep-alive abort discarded %0d, %0d records + 1 by PIO, seq gaps %0d, LOG_DROPS %0d",
+                     a1, a2, nrec - 1, gaps, drops);
+            if (gaps != a1 + a2 + drops) fail($sformatf("seq gaps %0d != discarded %0d + %0d + LOG_DROPS %0d", gaps, a1, a2, drops));
+            if (nrec + a1 + a2 + drops != npush - p0) fail($sformatf("records %0d + discarded %0d + drops %0d != pushed %0d", nrec, a1 + a2, drops, npush - p0));
+        end
+    endtask
     task pio_rec(output reg [511:0] r);
         integer k;
         for (k = 0; k < 16; k = k + 1) begin
@@ -223,7 +293,7 @@ module tb_logdma;
     initial begin
         repeat (20) @(negedge clk); rst = 0; repeat (40) @(negedge clk);
         rd(12'h17C, v);  if (v != 32'h4C444D41) fail("LDMA_ID");
-        rd(12'h108, v);  if (v != 0) fail("0x108 not 0");
+        rd(12'h108, v);  if (v != 200) fail("KA_MS reset not 200");
         for (phase = 0; phase < 2; phase = phase + 1) begin
             mps = (phase == 0) ? 2'd1 : 2'd0;
             nrec = 0; have_off = 0; last_tag = -1; gaps = 0;
@@ -312,7 +382,8 @@ module tb_logdma;
         if (n_clr != 2) fail($sformatf("%0d LOG_CLEAR records in the ring, want 2", n_clr));
         $display("phase 2 (two LOG_CLEARs during DMA): %0d records incl. the LOG_CLEAR records, last tag %0d of %0d", nrec, last_tag, npush - 1);
         if (last_tag != npush - 1) fail("records after the clear missing");
-        if (!err) $display("PASS logdma: MPS 256 and 128, wrap, EN stop/restart every 80 cycles, backpressure drops, PIO off while BUSY, drain/stop, PIO fallback, back-to-back LOG_CLEARs");
+        abort_tests;
+        if (!err) $display("PASS logdma: MPS 256 and 128, wrap, EN stop/restart every 80 cycles, backpressure drops, PIO off while BUSY, drain/stop, PIO fallback, back-to-back LOG_CLEARs, ABORT mid-TLP, keep-alive, restart after abort");
         $finish;
     end
     initial begin #20ms; $display("FAIL timeout"); $finish; end

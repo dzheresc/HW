@@ -124,8 +124,10 @@ clock and takes whole records from ex_log's user-clock FIFO (the one the PIO rea
 8-record buffer, then writes them to the host ring as RQ memory writes of up to min(MPS, 256 B) (4
 records at MPS 256, 2 at 128), never across an MPS-aligned boundary, followed by an 8-byte head
 writeback. With EN = 0 (reset) the card is v1 PIO; while EN or BUSY, `LOG_DATA` reads 0. STALLS counts
-episodes (the writer starting to wait for ring space). The engine resets with the register block and
-on a PCIe link reset (`user_reset`). The RQ interface is otherwise unused; RC stays tied off.
+episodes (the writer starting to wait for ring space). ABORT (CTRL[2]) and the keep-alive (KA_MS,
+default 200 ms, restarted by TAIL writes and by setting EN) finish a TLP already on the stream, discard
+the rest of the buffer into ABORT_RECS (0x144), send nothing more and lock EN off until RESET. The
+engine resets with the register block and on a PCIe link reset (`user_reset`). The RQ interface is otherwise unused; RC stays tied off.
 
 ```
 lane RX (MAC, frame FIFO) -> lane->core FIFO -> ex_rx (lanes 1, 2) -> ex_merge (sessions, CTRL) -> ex_tap
@@ -206,6 +208,12 @@ header; needs the packaged HLS IP for tb_ex and tb_model):
   at the next log_seq, two back-to-back LOG_CLEARs in PIO and in DMA mode (the second marker is dropped,
   never read or sent). PASS; mutants (no flow control, no MPS boundary, DMA port open during a LOG_CLEAR
   drain, PIO not gated, PIO gated by EN only, stray marker not dropped, no block wrap) each FAIL.
+  Abort cases: ABORT (with EN in the same write) while a data TLP is on the stream (that TLP completes,
+  nothing after it, HEAD = bytes sent, ABORT_RECS > 0, EN locked, the next PIO record's seq gap = the
+  discarded count), RESET then restart, keep-alive kept up by TAIL writes for 3 ms at KA_MS 1, then
+  expiring 1.0..1.1 ms after the last TAIL write (KA_EXPIRED), restart and full drain: seq gaps = the
+  discarded records, records + discarded + drops = pushed. Mutants (TLPs not stopped by an abort, no
+  keep-alive, EN not locked, buffer not discarded) each FAIL.
 - `tb_front`: ex_rx x2 + ex_merge with frames at the MAC tap: every drop code (0x0110..0x0116) and its
   record, sessions (heartbeat creation, reuse, the 17th key), the whole-datagram FIFO-full drop, CTRL, the
   CLEAR hold and the renumbering at the epoch beat, the RX timestamp. PASS.

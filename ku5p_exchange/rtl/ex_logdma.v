@@ -19,14 +19,25 @@
 // and a data TLP of n records has 2n + 1 beats (the last one 4 DWs). Payload DW j of a record is
 // LOG_DATA word j (little-endian, no byte swap on the US+ AXI-ST interface): byte-identical to v1.
 //
+// ABORT (CTRL[2], or the keep-alive running out): EN goes to 0 at once and no more records are taken;
+// a TLP already started on the RQ stream is finished (whole TLPs only; its records count in HEAD);
+// every other record in the buffer is discarded and counted in ABORT_RECS; no head writeback follows
+// (nor any other TLP) until RESET; BUSY clears when that TLP has gone; EN writes are ignored until
+// RESET. Keep-alive: while EN, a TAIL write or setting EN restarts a KA_MS ms timer (250000 cycles per
+// ms); running out aborts and sets KA_EXPIRED. KA_MS = 0: off.
+//
 // Registers (BAR0 0x100..0x17F, user clock, 1-cycle reads, 0 elsewhere; writes are not logged):
-//   0x100 CTRL      RW [0] EN; [1] RESET (self-clearing, ignored while BUSY)
+//   0x100 CTRL      RW [0] EN; [1] RESET (self-clearing, ignored while BUSY); [2] ABORT (self-clearing,
+//                      wins over bit 0 in the same write)
 //   0x104 STATUS    R  [0] EN applied (EN and bus master) [1] BUSY [2] bus master [3] waiting for ring space
+//                      [4] ABORTED [5] KA_EXPIRED (both sticky until RESET)
+//   0x108 KA_MS     RW [15:0] keep-alive in ms (reset 200; 0 = off)
 //   0x10C BLKCFG    RW [4:0] blk_shift 12..30 [26:16] nblocks 1..64 (clamped; reads back the clamped values)
 //   0x110 TBL_IDX   RW [5:0];  0x114 TBL_LO RW (staged);  0x118 TBL_HI RW (stores {HI, LO} at IDX)
 //   0x11C TIMEOUT   RW [15:0] 4 ns units (reset 2500 = 10 us; 0 is stored as 1)
 //   0x120/0x124 STAT_LO/HI RW;  0x128 STAT_THR RW (reset 4096);  0x12C TAIL RW
 //   0x130/0x134 HEAD_LO/HI R (reading LO latches HI);  0x138 RECORDS;  0x13C TLPS;  0x140 STALLS
+//   0x144 ABORT_RECS R records discarded by aborts (counters 0x138..0x144 and the sticky bits clear on RESET)
 //   0x17C LDMA_ID   R  0x4C444D41 "LDMA"
 // STALLS counts episodes: each time the writer starts waiting for ring space with data to send.
 `default_nettype none
@@ -69,7 +80,10 @@ module ex_logdma #(
     reg  [31:0] stat_thr = 32'd4096;
     reg  [31:0] tail = 32'd0;
     reg  [31:0] head_hi_l = 32'd0;
-    reg  [31:0] c_records = 32'd0, c_tlps = 32'd0, c_stalls = 32'd0;
+    reg  [31:0] c_records = 32'd0, c_tlps = 32'd0, c_stalls = 32'd0, c_abort = 32'd0;
+    reg  [15:0] ka_ms = 16'd200;
+    reg         aborted = 1'b0, ka_exp = 1'b0, abort_pend = 1'b0;
+    wire        abort_req;                                // CTRL[2] write or keep-alive expiry
     (* ram_style = "distributed" *) reg [63:0] tbl [0:63];
     integer z;
     initial for (z = 0; z < 64; z = z + 1) tbl[z] = 64'd0;
@@ -89,7 +103,8 @@ module ex_logdma #(
     localparam [2:0] S_CALC = 3'd0, S_CALC2 = 3'd1, S_DEC = 3'd2, S_BODY = 3'd3, S_TAIL = 3'd4, S_END = 3'd5;
     reg  [2:0]  st = S_CALC;
     reg         waiting = 1'b0;
-    wire        busy = en | (cnt != 0) | (head != rep) | (st == S_BODY) | (st == S_TAIL) | (st == S_END) | rq_tvalid;
+    wire        sending = (st == S_BODY) | (st == S_TAIL) | (st == S_END) | rq_tvalid;
+    wire        busy = en | (cnt != 0) | ((head != rep) & ~aborted) | sending | abort_pend;
     assign pio_off = busy;
 
     // configuration, clamped and registered
@@ -111,7 +126,8 @@ module ex_logdma #(
     always @(posedge clk) begin
         rdata <= 32'd0;
         if (wr) case (off[6:2])
-            5'h00: en <= wdata[0];
+            5'h00: if (!wdata[2] && !aborted) en <= wdata[0];    // ABORT wins; EN locked until RESET
+            5'h02: ka_ms <= wdata[15:0];
             5'h03: begin r_shift <= wdata[4:0]; r_nblk <= wdata[26:16]; end
             5'h04: tbl_idx <= wdata[5:0];
             5'h05: tbl_lo <= wdata;
@@ -125,7 +141,8 @@ module ex_logdma #(
         endcase
         if (req && !we && sel) case (off[6:2])
             5'h00: rdata <= {31'd0, en};
-            5'h01: rdata <= {28'd0, waiting, bme, busy, run};
+            5'h01: rdata <= {26'd0, ka_exp, aborted, waiting, bme, busy, run};
+            5'h02: rdata <= {16'd0, ka_ms};
             5'h03: rdata <= {5'd0, 4'd0, nbl, 11'd0, shift};
             5'h04: rdata <= {26'd0, tbl_idx};
             5'h05: rdata <= tbl_lo;
@@ -140,15 +157,34 @@ module ex_logdma #(
             5'h0E: rdata <= c_records;
             5'h0F: rdata <= c_tlps;
             5'h10: rdata <= c_stalls;
+            5'h11: rdata <= c_abort;
             5'h1F: rdata <= 32'h4C444D41;
             default: ;
         endcase
         if (rst) begin
             en <= 1'b0;  r_shift <= 5'd21;  r_nblk <= 11'd1;  tbl_idx <= 6'd0;  timeout <= 16'd2500;
-            stat_addr <= 64'd0;  stat_thr <= 32'd4096;  tail <= 32'd0;
+            stat_addr <= 64'd0;  stat_thr <= 32'd4096;  tail <= 32'd0;  ka_ms <= 16'd200;
         end
+        if (abort_req) en <= 1'b0;
     end
     wire do_reset = (wr && off[6:2] == 5'h00 && wdata[1] && !busy) || rst;
+
+    // ---------------- keep-alive ----------------
+    reg  [17:0] ka_pre = 18'd0;                            // 250000 cycles = 1 ms
+    reg  [15:0] ka_cnt = 16'd0;
+    reg         ka_fire = 1'b0;
+    wire        ka_restart = (wr && off[6:2] == 5'h0B) || (wr && off[6:2] == 5'h00 && wdata[0] && !en);
+    always @(posedge clk) begin
+        ka_fire <= 1'b0;
+        if (!en || ka_restart) begin ka_pre <= 18'd0; ka_cnt <= 16'd0; end
+        else begin
+            ka_pre <= (ka_pre == 18'd249999) ? 18'd0 : ka_pre + 1'b1;
+            if (ka_pre == 18'd249999 && ka_cnt != 16'hFFFF) ka_cnt <= ka_cnt + 1'b1;
+            if (ka_ms != 16'd0 && ka_cnt >= ka_ms && !ka_fire) ka_fire <= 1'b1;
+        end
+        if (rst) ka_fire <= 1'b0;
+    end
+    assign abort_req = (wr && off[6:2] == 5'h00 && wdata[2]) || ka_fire;
 
     // ---------------- record buffer ----------------
     assign s_pop = s_valid & run & (~s_rec | (cnt < NBUF));
@@ -216,7 +252,7 @@ module ex_logdma #(
             S_DEC: if (adv) begin
                 waiting <= run & (q_n != 3'd0) & ~q_space;
                 if (run & (q_n != 3'd0) & ~q_space & ~waiting) c_stalls <= c_stalls + 1'b1;
-                if (bme && (go_stat_th || go_data || go_stat)) begin
+                if (bme && !aborted && !abort_pend && !do_reset && (go_stat_th || go_data || go_stat)) begin
                     t_stat <= sel_stat;
                     t_n    <= q_n;
                     rq_tvalid <= 1'b1;
@@ -261,9 +297,17 @@ module ex_logdma #(
             end
             default: st <= S_CALC;
         endcase
+        // abort: flag it at once; discard the buffer once no TLP is on the stream
+        if (abort_req) begin abort_pend <= 1'b1; aborted <= 1'b1; if (ka_fire) ka_exp <= 1'b1; end
+        else if (abort_pend && !sending) begin
+            c_abort <= c_abort + cnt;  rp <= wp;  abort_pend <= 1'b0;
+        end
         if (do_reset) begin
             head <= 64'd0;  rep <= 64'd0;  blk <= 6'd0;  boff <= 31'd0;  rp <= wp;  waitc <= 16'd0;
             c_records <= 32'd0;  c_tlps <= 32'd0;  c_stalls <= 32'd0;  waiting <= 1'b0;
+            c_abort <= 32'd0;  aborted <= 1'b0;  ka_exp <= 1'b0;  abort_pend <= 1'b0;
+            // restart the decision pipeline: after an abort it may still hold an unreported head
+            st <= S_CALC;  q_unrep <= 1'b0;  q_n <= 3'd0;
         end
         if (rst) begin
             st <= S_CALC;  rq_tvalid <= 1'b0;  rq_tlast <= 1'b0;  rp <= 0;
