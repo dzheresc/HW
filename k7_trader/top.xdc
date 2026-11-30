@@ -92,3 +92,6 @@ set_bus_skew -from [get_cells trader/u_eseq_g_reg[*]] -to [get_cells trader/eg_s
 ## The lost-write capture (offset / value / count for the 0x30/0x0120 record) is read in the TX PCS
 ## clock after a toggle sync; bound its skew the same way.
 set_bus_skew -from [get_cells {trader/u_lost_reg[*] trader/u_lost_a_reg[*] trader/u_lost_v_reg[*]}] -to [get_cells trader/m_rec_reg[*]] 6.000
+## GT RX restart counts (eth10g.v rx_lock_wd, read as ETH_RXWD 0x044 in spi_regs): four Gray-coded
+## bytes, sys_clk -> user_clk, 2-flop sync. Bound the skew to min(source 10 ns, destination 4 ns).
+set_bus_skew -from [get_cells eth/rxwd_reg[*]] -to [get_cells regs/rxwd_s1_reg[*]] 4.000

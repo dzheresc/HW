@@ -56,6 +56,40 @@ SFP A TX <- MAC <- TX mux (orders first, whole frames) <- tr_tx <- kill gate <- 
 (32 of 33 edges, 156.25 M edges per second). Timing closes at 6.206 ns, so the HLS core targets
 6.2 ns. The protocol clock counts gated edges: `ns = cycles * 32 / 5`, truncated.
 
+**GT RX lock recovery (`rtl/rx_lock_wd.v`, one per cage in `rtl/eth10g.v`).**
+- **What the wizard already does.** The GT wizard's RX startup FSM gets block lock as `data_valid`. When
+  `data_valid` stays low for 100 us, the FSM restarts that cage's RX on its own: GTRXRESET (PMA, CDR, DFE,
+  PCS), RX MMCM reset and RXUSERRDY. It never resets the QPLL, which both cages and their TX share.
+- **What it misses.**
+  - A block lock that toggles faster than 100 us: each high clears the FSM's timer.
+  - Lock held with saturated bad blocks.
+  - An RX PCS clock that stopped with block lock frozen at 1: once done, the FSM watches only `data_valid`.
+- **Background.** On the KU5P exchange a lane stayed wedged after a load, because nothing retried its RX
+  (fixed in PR #65). eth_phy_10g's `serdes_rx_reset_req` was left unconnected there and here.
+- **What `rx_lock_wd` adds.** It forces `data_valid` low for 150 us, so the wizard does its full RX restart
+  of that cage only. Two triggers:
+  - eth_phy_10g's RX reset request: no block lock or control header, or saturated bad blocks, in each of
+    16 x 125 us, so a retry about every 2 ms, as in Corundum.
+  - A backstop in the 100 MHz clock: no block-lock heartbeat for 100 ms. The heartbeat is a toggle every
+    256 RX PCS clocks while locked, so a stopped clock counts as no lock.
+- **Why this reset path.** `gtN_gtrxreset_in` is ignored by the wizard wrapper (EXAMPLE_USE_CHIPSCOPE = 0),
+  and `soft_reset_rx_in` restarts both cages.
+- **Counts.** BAR0 0x044 ETH_RXWD, each count saturating at 255:
+  - [7:0] A and [15:8] B: watchdog firings.
+  - [23:16] A and [31:24] B: every full RX restart by the wizard, including bring-up and its own 100 us
+    retries (these run continuously while there is no signal).
+- **Simulation.** `sim/run_rxwd.sh` runs `tb_rxwd` (the module alone) and `tb_rxwd_fsm`.
+  - `tb_rxwd_fsm` runs the generated wizard RX FSM and eth_phy_10g's RX watchdog on a channel model, next
+    to an FSM without the watchdog.
+  - That plain FSM never recovers from a wedged RX (lock toggling every 20 us with bad blocks) or from a
+    frozen PCS clock. With the watchdog, each recovers with exactly one restart.
+  - Signal loss recovers in both. Neither RX FSM ever asserts a PLL reset.
+- **Not covered.**
+  - A moderate error rate with lock held (fewer than 1023 bad blocks per 125 us) triggers nothing, as on
+    the KU5P.
+  - The wizard holds the DFE AGC and LF adaptation (RXDFEAGCHOLD, RXDFELFHOLD) 3.6 ms after each lock and
+    releases them only on `soft_reset_rx_in` (POR / VIO reset), not on these per-cage restarts.
+
 **RX.** Accepted: UDP/IPv4 to our MAC and 10.20.0.1, IHL 5, IP total length = 20 + UDP length, not fragmented, to port 9100 with
 magic MD or to port 9200 with magic OE, version 2, count <= 40, UDP length field = 8 + 16 + 32 × count,
 the frame at least that long (Ethernet padding ignored), good FCS. Anything else to 9100/9200
@@ -200,6 +234,7 @@ LOG_DATA takes 32-bit reads only.
 ## Simulate, build
 
     numactl --cpunodebind=1 --membind=1 sh sim/run_sim.sh          # PASS
+    numactl --cpunodebind=1 --membind=1 sh sim/run_rxwd.sh         # PASS (GT RX lock recovery, see Design)
     ./timed_build.sh k7_trader 2024.2 1 upgrade_ip build           # from the HW root: build/top.bit, top.bin
     TRADER_PORT=B ./timed_build.sh k7_trader 2024.2 1 build        # the trader on SFP B (zlab ens6d1)
 

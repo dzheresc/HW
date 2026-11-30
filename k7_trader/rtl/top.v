@@ -202,6 +202,7 @@ module top #(
   wire [63:0]  xgmii_rxd_a, xgmii_rxd_b, xgmii_txd_a, xgmii_txd_b;
   wire [7:0]   xgmii_rxc_a, xgmii_rxc_b, xgmii_txc_a, xgmii_txc_b;
   wire [31:0]  spi_rdata;
+  wire [31:0]  eth_rxwd;      // GT RX restart counts (eth10g clk, Gray), read as ETH_RXWD 0x044
 
   eth10g eth (
     .clk(sys_clk), .led(eth_led),
@@ -217,7 +218,7 @@ module top #(
     .rx_pcs_clk_a(rx_pcs_clk_a), .rx_pcs_rst_a(rx_pcs_rst_a),
     .xgmii_rxd_a(xgmii_rxd_a), .xgmii_rxc_a(xgmii_rxc_a),
     .rx_pcs_clk_b(rx_pcs_clk_b), .rx_pcs_rst_b(rx_pcs_rst_b),
-    .xgmii_rxd_b(xgmii_rxd_b), .xgmii_rxc_b(xgmii_rxc_b), .link(eth_link)
+    .xgmii_rxd_b(xgmii_rxd_b), .xgmii_rxc_b(xgmii_rxc_b), .link(eth_link), .rxwd(eth_rxwd)
   );
 
   // ---------------- one MAC + responder per cage ----------------
@@ -303,7 +304,7 @@ module top #(
     .clk(user_clk), .rst(por),
     .req(r_req), .we(r_we), .addr(r_addr), .wdata(r_wdata), .ack(bus_ack), .rdata(spi_rdata),
     .link_status(link_status),
-    .eth_stat(eth_stat_s2), .eth_rates(eth_rates_u),
+    .eth_stat(eth_stat_s2), .eth_rates(eth_rates_u), .eth_rxwd(eth_rxwd),
     .spi_sck(spi_sck), .spi_cs_n(spi_cs_n), .spi_mosi(spi_mosi), .spi_miso(spi_miso), .busy_o(spi_busy),
     .reboot_go(reboot_go)
   );
