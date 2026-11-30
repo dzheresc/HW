@@ -65,3 +65,11 @@ MT25QU128ABA1ESE QSPI flash (128 Mbit, 1.8 V, x4), Gen3 x8 edge connector, QSFP2
 
 
 Vivado 2024.2 rebuild, 2026-11-27 (agentic VM, `timed_build.sh`, one NUMA node, nothing loaded or flashed): gen_ip 1 min 52 s, build 12 min 44 s (default, not dual). WNS +0.610 ns, WHS +0.011 ns, 0 critical warnings.
+
+## MultiBoot golden (2026-11-30)
+Since the v2 MultiBoot layout this design is the KU5P **golden** (flash 0x000000-0x4FFFFF): `build.tcl
+mb=golden` adds the REBOOT targets "UPDT" / "GOLD", the on-demand BOOTSTS read (0x030/0x034), MBADDR (0x038),
+FEAT[2] and VERSION 0x00020002; the boundary is `rtl/mb_layout.vh` (0x500000) and `host/fpgaflash.cpp`
+`kUpdate`. Layout, plan and results: ku5p_10g/README.md, "MultiBoot". Sims: `sim/run_mb_sim.sh`
+(tb_regs, tb_reboot, tb_icap_unisim) and `sim/run_sim.sh` (tb at 64/128/256). Tools: `tools/mbparse.py`,
+`tools/mb_layout.tcl`.
