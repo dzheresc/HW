@@ -37,6 +37,18 @@ set f [open build/bus_skew.rpt w]; puts $f $bskew; close $f
 report_exceptions -ignored -file build/exceptions_ignored.rpt
 if {[regexp {VIOLATED} $bskew]} { error "bus skew VIOLATED: see build/bus_skew.rpt" }
 if {[regexp {No bus skew paths found} $bskew]} { error "a set_bus_skew constraint has no paths: see build/bus_skew.rpt" }
+# Timing gate: no bitstream from a design that fails setup or hold, unless ALLOW_TIMING_FAIL=1
+# (bring-up only; the run then says so)
+set wns [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]
+set whs [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -hold]]
+puts "TIMING WNS $wns WHS $whs"
+if {$wns < 0 || $whs < 0} {
+  if {[info exists env(ALLOW_TIMING_FAIL)] && $env(ALLOW_TIMING_FAIL) eq "1"} {
+    puts "WARNING timing FAILED (WNS $wns, WHS $whs): bitstream written anyway because ALLOW_TIMING_FAIL=1"
+  } else {
+    error "timing FAILED (WNS $wns, WHS $whs): no bitstream (see build/timing.rpt; ALLOW_TIMING_FAIL=1 overrides)"
+  }
+}
 write_bitstream -force build/top.bit
 write_debug_probes -force build/top.ltx
 write_cfgmem -force -format bin -interface SPIx4 -size 32 -loadbit "up 0x0 build/top.bit" -file build/top.bin
