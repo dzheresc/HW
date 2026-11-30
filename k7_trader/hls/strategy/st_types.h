@@ -17,8 +17,8 @@ typedef ap_uint<48> prm_word;
 typedef ap_uint<289> ord_word;
 // log:    LogRecord without ts / component / log_seq (0; the shell fills them)
 typedef ap_uint<512> log_word;
-// ev:     one beat per evaluation = its decision code 1..8 (ap_fifo: ev_write is the shell's ev_v, ev_din its
-//         ev_code; the shell ties ev_full_n high)
+// ev:     one beat per evaluation = its decision code 1..8 (axis, registered: ev_TVALID is the shell's ev_v,
+//         ev_TDATA[3:0] its ev_code; the shell ties ev_TREADY high)
 typedef ap_uint<4> ev_word;
 
 namespace st {
