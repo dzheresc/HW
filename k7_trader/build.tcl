@@ -1,6 +1,7 @@
 # Non-project build: vivado -mode batch -source build.tcl   (Vivado 2024.2)
 # env: TRADER_PORT=A|B (default A); ALLOW_TIMING_FAIL=1 writes a bitstream even if timing fails (bring-up only);
-#      PLACE_DIRECTIVE / ROUTE_DIRECTIVE: Vivado directives for place_design / route_design (default none)
+#      PLACE_DIRECTIVE / ROUTE_DIRECTIVE: Vivado directives for place_design / route_design
+#      (default ExtraTimingOpt / AggressiveExplore; "Default" = Vivado's default)
 # ip/*.xci started as copies from k7_cap (2017.4) and were upgraded by upgrade_ip.tcl.
 set d [file normalize [file dirname [info script]]]
 cd $d
@@ -25,14 +26,19 @@ synth_design -top top -include_dirs $d/rtl -generic TRADER_PORT=\"$tp\"
 # verilog-ethernet CDCs: bus-skew bounds on the async FIFO pointers, ASYNC_REG (shared file, see header)
 source $d/eth_cdc.tcl
 write_checkpoint -force build/synth.dcp
-# PLACE_DIRECTIVE / ROUTE_DIRECTIVE in the environment pick Vivado directives (default: none), e.g.
-# to check that timing closes with margin across implementation variations, not by one lucky run
-proc envdir {name} { global env; return [expr {[info exists env($name)] && $env($name) ne "" ? [list -directive $env($name)] : {}}] }
-puts "IMPL place [envdir PLACE_DIRECTIVE] route [envdir ROUTE_DIRECTIVE]"
+# Implementation directives: place ExtraTimingOpt, route AggressiveExplore by default (the userclk and
+# txclk paths are tight: WNS +0.098 with them vs +0.035 without, c9d3e40, 2026-11-30).
+# PLACE_DIRECTIVE / ROUTE_DIRECTIVE in the environment override them; "Default" means none.
+proc envdir {name def} {
+  global env
+  set v [expr {[info exists env($name)] ? $env($name) : $def}]
+  return [expr {$v eq "" || $v eq "Default" ? {} : [list -directive $v]}]
+}
+puts "IMPL place [envdir PLACE_DIRECTIVE ExtraTimingOpt] route [envdir ROUTE_DIRECTIVE AggressiveExplore]"
 opt_design
-place_design {*}[envdir PLACE_DIRECTIVE]
+place_design {*}[envdir PLACE_DIRECTIVE ExtraTimingOpt]
 phys_opt_design
-route_design {*}[envdir ROUTE_DIRECTIVE]
+route_design {*}[envdir ROUTE_DIRECTIVE AggressiveExplore]
 phys_opt_design
 write_checkpoint -force build/routed.dcp
 report_timing_summary -file build/timing.rpt
