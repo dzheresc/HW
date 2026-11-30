@@ -357,3 +357,18 @@ both ports as ap_fifo, the core sees both in the same cycle and takes the parame
   - an FV write and an EDGE write that make a resting top cross;
   - RATE 3, then KILL 0 with 4 crossing symbols: 3 orders with consecutive tokens, plus one D_RATE;
   - fill → MAXPOS → `'Q'` (room after a fill).
+
+## Backlog
+
+- **Timing margin in the full shell build** (low priority; not started). R3's final build on core
+  241e503 met timing at WNS +0.063 ns.
+  - The worst path inside the core is `regslice_both_log_U/ack_in_t_reg` → `es_pk_loc_3_reg_1366[*]`
+    at +0.076 ns: one logic level, high-fanout routing.
+  - The log stream's register-slice ack is the stall condition for the states that write the
+    packed edge/position registers (`eb_pk` / `es_pk` and their HLS branch copies), so it fans out
+    to every bit.
+  - Candidate fixes:
+    - a replicated or registered enable;
+    - decoupling the packed-register updates from the log-write state, e.g. writing them a state
+      later, or the log record a state earlier.
+  - Gate any change with `./run.sh regress` (both RTL modes) and a full-build WNS.
