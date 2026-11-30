@@ -34,7 +34,7 @@ This produces `build/oec` and `build/oec-stub`, both static, so they run on zlab
 
     oec [common options] COMMAND ...
 
-Common options: `--host IP` (the target exchange; **required for sending commands**, see below), `--port N` (9000), `--md-port N` (9100), `--bind IP` (local address, e.g. 10.30.0.2 on zlab), `--src-port N` (9000 + user), `--user N` (1; flow 2), `--tick T` (0.01), `--log FILE` (`oec-<date>.log`, appended), `--no-log`, `--wait MS` (200), `--timeout MS` (1000), `--quiet` (`-q`). `oec COMMAND --help` prints that command's options without running it.
+Common options: `--host IP` (the target exchange; **required for sending commands**, see below), `--port N` (9000), `--md-port N` (9100), `--bind IP` (local address, e.g. 10.30.0.2 on zlab), `--src-port N` (9000 + user), `--user N` (1; flow 2), `--tick T` (0.01), `--log FILE` (`oec-<date>.log`, appended), `--no-log`, `--wait MS` (200), `--timeout MS` (1000), `--quiet` (`-q`), `--cpu N` and `--spin` (see Performance). `oec COMMAND --help` prints that command's options without running it.
 
 | command | what |
 |---|---|
@@ -110,6 +110,19 @@ Binds `--md-port` and decodes every MD datagram. It prints one line per message,
 - **Epoch:** an epoch change (CLEAR) resets all state and expects `seq` 1 next.
 - Snapshots arrive every 1 ms even under traffic. Anything on the MD port that isn't `magic` MD / `version` 2 is dropped with a log record.
 - **`--check`:** keeps an L3 book from `'A'`/`'E'`/`'X'` and checks every `'Q'` against it, and every snapshot `'Q'` against the last sequenced `'Q'`; this second check is skipped when the last sequenced datagram did not end with a `'Q'`, because an event may be split around the snapshot. The L3 check stops after a gap, and when the listener joins mid-stream (its first datagram is not seq 1), since orders added before that are unknown; it resumes at the next epoch. Start `oec md` before the exchange for a full check.
+
+### Performance
+
+What keeps flow at 20k msg/s and md without socket drops (zlab, 2026-11-30 analysis):
+
+- **Threads.** The log file is written by a thread of its own: records are built and numbered as before, queued in a 32 MB ring, and copied to the file there, so a `write()` that blocks (page cache, ext4 journal commit) doesn't stall the socket loop. The ring never drops; if it fills, the logging thread waits. `md` also reads its socket in a thread of its own (`recvmmsg`, up to 32 datagrams per call, into a 17 MB ring of datagram slots, with the receive time and the drop count); the main thread checks, logs and prints from the ring. The log content is unchanged: the receive ts is still when oec read the datagram.
+- **flow reads every slot.** Each slot reads whatever responses have arrived (`recvmmsg`), also when the send schedule is behind. Before, a flow that fell behind sent without reading: its ladder levels stayed blocked on unread `'A'`s, so it spun for up to 50 ms without sending or reading, and the responses aged in the socket (zlab 20k run: 974 such stalls, client latency p90 0.67 ms, p99 49 ms).
+- **flow's slot is O(open orders).** A slot looks only at the orders not yet finished (about 2 × depth per symbol). Finished ones stay tracked until the 100 ms prune but aren't scanned, and the ladder is arithmetic, with no allocation. Before, each slot scanned every tracked order once per ladder level (~40 µs a slot on the VM): 10-11k msg/s was the ceiling.
+- **`--cpu N`** pins the socket thread (flow's main thread, md's receiver) to CPU N and keeps oec's other threads off it. On zlab (6 cores, CPU n and n+6 are siblings) give flow and md separate physical cores, for example `--cpu 2` and `--cpu 3`, and leave 8 and 9 idle.
+- **`--spin`** busy-polls the socket (non-blocking `recvmmsg` in a loop) instead of sleeping in `ppoll`: no wake-up latency and exact send pacing, at the cost of one core at 100%. Use it with `--cpu`.
+- **Timer slack** is set to 1 µs (default 50 µs), so a `ppoll` timeout ends when asked: a 20k msg/s schedule has 50 µs slots.
+- **Socket buffers.** oec asks for 4 MB (OE) and 8 MB (MD) receive buffers. Unprivileged, Linux silently caps `SO_RCVBUF` at `net.core.rmem_max`, 212992 on Ubuntu: 416 KB of kernel accounting. On zlab's CX3 at MTU 9000 each small datagram costs ~4 KB of it, so the MD socket holds ~100 datagrams, ~8 ms of MD at 13k datagrams/s (the 20k run lost 81 in a 14.6 ms stall). oec prints a warning when it got less than it asked for. To get the full size, a root on that host has to raise the cap, for example `sysctl -w net.core.rmem_max=16777216` (not persistent; ask the host's owner first).
+- **md text output.** Without `--quiet` or `--top`, md prints every message (`oec md` at 15k msg/s: ~70 MB in 60 s). The log has every message anyway; use `--quiet` (or `--top`) above ~1k msg/s.
 
 ### log-dump
 
