@@ -111,11 +111,19 @@ example, when its orders are rejected while a symbol is halted).
 
 ## simcheck
 
-    simcheck [--trader-port 9200] [--t2t-scale 1.0|k7|F] [--max-violations 20] [--json FILE] [--expect FILE] LOG...
+    simcheck [--trader-port 9200] [--t2t-scale 1.0|k7|F] [--stall-ms 10] [--max-violations 20] [--json FILE] [--expect FILE] LOG...
     simcheck --list-metrics
 
 `--trader-port` is the trader's OE source port: 9200 on the lab network (the default), and `PORT_BASE + 200`
 in `run.sh` logs. `run.sh` passes it.
+
+`--stall-ms N` (default 10; 0 = off, and off by default when `--t2t-scale` is not 1, since FPGA cards each have
+their own clock) detects host stalls: stretches of more than N ms in which no log has a record, within the time
+range every log covers. In a sim that only happens when the VM or container freezes, because exsim alone logs a
+snapshot every 1 ms. Metrics `sim.stalls` and `sim.stall_max_ms`. A trader timeout counts as
+`trader.timeouts_stall` only if its order's response did arrive late (0x30/4, same token) and that latency minus
+the stall time inside it is within the ack timeout; every other timeout, a lost order or response included, is
+`trader.timeouts_real` (`trader.timeouts` is the total). The scenario expect files require `trader.timeouts_real 0`.
 
 Each file's component is identified from its records.
 
@@ -176,7 +184,7 @@ It checks the decoded position, edge and t2t exactly, and that a wrong position 
 
 `exlog` / `trlog` write the same 64-byte records, so the same command applies:
 
-    simcheck --t2t-scale k7 exlog.bin trlog.bin [oec logs...]
+    simcheck --t2t-scale k7 --stall-ms 0 exlog.bin trlog.bin [oec logs...]
 
 On the K7, `aux` is in counted cycles of the gated clock: 156.25 M per second, so ns = cycles × 32/5 = 6.4 ns
 per cycle (`k7`). That is not the 6.206 ns period of the 161.13 MHz clock, because one edge in 33 isn't

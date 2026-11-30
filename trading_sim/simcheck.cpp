@@ -3,16 +3,18 @@
 // unchanged, from exlog / trlog on the FPGAs - and prints fills, positions, realised edge, counters, latency
 // distributions and every invariant. Exit 0 = all invariants hold, 1 = at least one violation, 2 = usage / I/O.
 //
-//   simcheck [--trader-port 9200] [--t2t-scale 1.0] [--max-violations 20] [--json FILE] [--expect FILE] LOG...
+//   simcheck [--trader-port 9200] [--t2t-scale 1.0] [--stall-ms 10] [--max-violations 20] [--json FILE] [--expect FILE] LOG...
 //
 // --expect FILE (scenarios): lines `check "NAME" RANGE|any` and `metric NAME RANGE`, RANGE = N, MIN.., ..MAX or
 // MIN..MAX; '#' comments. With it, a run passes when every listed range holds and every check NOT listed has 0
 // violations (a listed check may have the count in its range). Metric names: see `simcheck --list-metrics`.
 //
-// --stall-ms N (default 10; 0 = off): a stretch of more than N ms in which NO log has a record (within the time
-// range all logs cover) is a host stall (VM / container freeze): in a sim exsim alone logs a snapshot every 1 ms.
-// Trader timeouts whose window [t - ack_timeout, t] overlaps a stall count as trader.timeouts_stall, the rest as
-// trader.timeouts_real. Use --stall-ms 0 for FPGA logs (each card has its own clock).
+// --stall-ms N (default 10; 0 = off; default off when --t2t-scale is not 1, i.e. FPGA logs, where each card has its
+// own clock): a stretch of more than N ms in which NO log has a record (within the time range all logs cover) is a
+// host stall (VM / container freeze): in a sim exsim alone logs a snapshot every 1 ms. A trader timeout (0x30/3)
+// counts as trader.timeouts_stall only if (a) its order's response did arrive, late (0x30/4, same token), and (b)
+// that response latency minus the stall time inside it is <= the ack timeout in force (without the freeze it
+// would not have timed out). Every other timeout, a lost order or response included, is trader.timeouts_real.
 // --t2t-scale converts the trader's tick-to-trade aux to ns: 1.0 for trsim (it logs ns), `k7` = 6.4 for the K7 (it
 // logs counted cycles of its gated clock, 156.25 M per second, so ns = cycles * 32 / 5).
 #include <algorithm>
@@ -135,7 +137,7 @@ int main(int argc, char** argv) {
   uint16_t trader_port = tp::kTraderSrcPort;
   double t2t_scale = 1.0;
   std::string json, expect;
-  double stall_ms = 10;
+  double stall_ms = -1;  // -1: default (10, or 0 for FPGA logs)
   bool list_metrics = false;
   std::vector<File> files;
   for (int i = 1; i < argc; i++) {
@@ -148,9 +150,10 @@ int main(int argc, char** argv) {
     else if (a == "--stall-ms") stall_ms = std::strtod(val().c_str(), nullptr);
     else if (a == "--expect") expect = val();
     else if (a == "--list-metrics") list_metrics = true;
-    else if (a[0] == '-') { std::fprintf(stderr, "usage: simcheck [--trader-port P] [--t2t-scale F] [--max-violations N] [--json FILE] LOG...\n"); return 2; }
+    else if (a[0] == '-') { std::fprintf(stderr, "usage: simcheck [--trader-port P] [--t2t-scale F] [--stall-ms N] [--max-violations N] [--json FILE] [--expect FILE] LOG...\n"); return 2; }
     else files.push_back({a, {}, 0});
   }
+  if (stall_ms < 0) stall_ms = t2t_scale == 1.0 ? 10 : 0;
   if (files.empty() && !list_metrics) { std::fprintf(stderr, "simcheck: no logs\n"); return 2; }
   for (auto& f : files) {
     FILE* fp = std::fopen(f.path.c_str(), "rb");
@@ -284,7 +287,9 @@ int main(int argc, char** argv) {
   uint64_t tr_orders = 0, tr_fills = 0, tr_fill_qty = 0, tr_md_gap = 0, tr_oe_dup = 0, tr_oe_gap = 0, tr_late = 0, tr_unm = 0,
            tr_timeouts = 0, tr_crossed = 0, tr_dec_records = 0, tr_rejects = 0;
   uint64_t tr_ack_ns = 1000000;
-  std::vector<std::pair<uint64_t, uint64_t>> tr_timeout_at;  // (record ts, ack timeout in force)
+  struct Timeout { uint64_t ts, ack, sent; uint32_t token; };  // sent = order send ts, 0 if not seen
+  std::vector<Timeout> tr_timeout_at;
+  std::vector<std::pair<uint32_t, uint64_t>> tr_late_at;  // (token, ts) of each late response (0x30/4)
   uint32_t tr_stats[8] = {}, tr_dec[8] = {};
   bool have_tr_dec = false;
   Dist t2t, rtt;
@@ -360,7 +365,12 @@ int main(int argc, char** argv) {
           V.add("|pos| <= max_pos", "sym %u pos %lld > max_pos %u (+ %lld late/unmatched slack)", s, (long long)p, tr_maxpos[s], (long long)slack[s]);
       }
       if (r.kind == tp::kLogError) {
-        if (r.code == 3) { tr_timeouts++; tr_timeout_at.push_back({r.ts, tr_ack_ns}); }
+        if (r.code == 3) {
+          tr_timeouts++;
+          auto ts = tok_sent.find(r.peer_ip);
+          tr_timeout_at.push_back({r.ts, tr_ack_ns, ts != tok_sent.end() ? ts->second : 0, r.peer_ip});
+        }
+        if (r.code == 4) tr_late_at.push_back({r.peer_ip, r.ts});
         if ((r.code == 4 || r.code == 5) && r.peer_port < tp::kNumSymbols) { slack[r.peer_port] += r.aux; (r.code == 4 ? tr_late : tr_unm)++; }
         if (r.code == 0x0118) { tr_md_gap++; V.add("MD gaps = 0", "trader: MD seq gap, seq %u expected %u", r.peer_ip, r.peer_port); }
         if (r.code == 0x0119) tr_oe_dup++;
@@ -474,13 +484,23 @@ int main(int argc, char** argv) {
     const uint64_t th = uint64_t(stall_ms * 1e6);
     for (size_t i = 1; i < ts.size(); i++)
       if (ts[i - 1] >= lo && ts[i] <= hi && ts[i] - ts[i - 1] > th) stalls.push_back({ts[i - 1], ts[i]});
-    for (auto& t : tr_timeout_at)
-      for (auto& st : stalls)
-        if (st.first < t.first && st.second > (t.first > t.second ? t.first - t.second : 0)) { tr_timeouts_stall++; break; }
+    for (auto& t : tr_timeout_at) {
+      uint64_t late = 0;  // the first late response for this token after the timeout
+      for (auto& l : tr_late_at)
+        if (l.first == t.token && l.second >= t.ts) { late = l.second; break; }
+      if (!late) continue;  // no response at all: a lost order or response, never excused
+      const uint64_t from = t.sent ? t.sent : (t.ts > t.ack ? t.ts - t.ack : 0);
+      uint64_t in_stall = 0;
+      for (auto& st : stalls) {
+        const uint64_t a = std::max(st.first, from), b = std::min(st.second, late);
+        if (b > a) in_stall += b - a;
+      }
+      if (in_stall && late - from - in_stall <= t.ack) tr_timeouts_stall++;
+    }
     if (!stalls.empty()) {
       uint64_t mx = 0;
       for (auto& st : stalls) mx = std::max(mx, st.second - st.first);
-      std::printf("\nhost stalls (all logs silent > %.0f ms): %zu, longest %.1f ms; trader timeouts overlapping one: %" PRIu64 "\n",
+      std::printf("\nhost stalls (all logs silent > %.0f ms): %zu, longest %.1f ms; trader timeouts late only because of one: %" PRIu64 "\n",
                   stall_ms, stalls.size(), double(mx) / 1e6, tr_timeouts_stall);
     }
   }
