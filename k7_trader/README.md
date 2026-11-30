@@ -125,9 +125,17 @@ header record (0x05 code 2).
 | kind | code | from | event | words |
 |---|---|---|---|---|
 | 0x10 | 1 fired, 2 edge not met, 3 position limit, 4 rate limit, 5 order outstanding, 6 kill switch, 7 disabled, 8 top unknown | core | evaluation of one symbol (every `'Q'`, every parameter write); logged only when it fires or the reason differs from the last one logged for that symbol | as architecture.md and the model: `peer_ip` = fv, `peer_port` = side << 8 \| symbol (fired, position limit, rate limit) or symbol, `aux` = qty, `msg` = the order (fired), 0 (top unknown) or the top used |
+| 0x20 | 1 | core | parameter applied | `peer_ip` = parameter id (1-5 per symbol, 16-19 global), `peer_port` = symbol (per-symbol) or 0, `aux` = applied value |
+| 0x20 | 2 | core | tops unknown (MD gap or epoch change; no order fires until a fresh `'Q'`) | `aux` bit 0 = seq gap, bit 1 = epoch change |
 | 0x20 | 0x0100 | shell | register write to 0xE00..0xFFC (always logged, whatever LOG_CTRL says; logged after it takes effect) | `peer_ip` = BAR0 offset, `aux` = value |
 | 0x20 | 0x0101 | shell | MD epoch change | `peer_ip` = old epoch, `aux` = new, `msg[0..15]` = header |
 | 0x20 | 3 | core | position change (OE `'E'`) | `peer_ip` = new position (s32), `peer_port` = symbol, `aux` = fill qty, `msg` = the `'E'` |
+| 0x20 | 4 | core | order done (final response: fill with no leaves, `'C'` or `'J'`) | `peer_ip` = token, `peer_port` = symbol, `aux` = qty filled in total, `msg` = the final response |
+| 0x30 | 1 | core | OE response matching no order (unknown token or symbol, or not a response type) | `peer_ip` = token, `peer_port` = symbol, `msg` = the response |
+| 0x30 | 2 | core | bad parameter write (unknown id, or symbol >= 4), ignored | `peer_ip` = parameter id, `peer_port` = symbol, `aux` = value |
+| 0x30 | 3 | core | order timed out (no final response within `ack_timeout_us`); its symbol is disabled | `peer_ip` = token, `peer_port` = symbol, `aux` = qty filled so far |
+| 0x30 | 4 | core | late response to a timed-out order (a fill still moves the position) | `peer_ip` = token, `peer_port` = symbol, `aux` = fill qty (`'E'`) or 0, `msg` = the response |
+| 0x30 | 5 | core | fill for no known order (the position still moves) | `peer_ip` = token, `peer_port` = symbol, `aux` = fill qty, `msg` = the `'E'` |
 | 0x30 | 0x0110 bad magic, 0x0111 bad version, 0x0112 bad length, 0x0113 count > 40 (as the exchange); 0x011B bad FCS, 0x011C IP fragment, 0x011D buffer full | shell | datagram to 9100 / 9200 dropped | `peer_ip` / `peer_port` = source, `aux` = UDP length field, `msg[0..15]` = header (as far as received) |
 | 0x30 | 0x0118 | shell | MD seq gap | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = messages lost |
 | 0x30 | 0x0119 | shell | OE response duplicate / replay (seq behind), dropped | `peer_ip` = seq received, `peer_port` = expected (low 16), `aux` = expected |
