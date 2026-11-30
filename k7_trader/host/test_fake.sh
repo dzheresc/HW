@@ -327,7 +327,7 @@ if [ $rc = 0 ] && grep -q 'transport PIO$' <<< "$out" && [ $rc2 = 2 ] && grep -q
   pass "DMA: auto on a v1 card is PIO; --transport dma refused there"
 else fail "DMA v1 card" "rc $rc/$rc2: $(head -1 <<< "$out") | $out2"; fi
 out=$(timeout 30 "$TOOL" --fake-bar dbar --fake-dma --fake-fifo recs -o draw1 2>&1); rc=$?
-if [ $rc = 0 ] && cmp -s recs draw1 && grep -q 'transport DMA, ring 2 x 4 KB$' <<< "$out" && grep -q "$N records.*gaps 0" <<< "$out" \
+if [ $rc = 0 ] && cmp -s recs draw1 && grep -q 'transport DMA, ring 2 x 4 KB, keep-alive 200 ms$' <<< "$out" && grep -q "$N records.*gaps 0" <<< "$out" \
    && [ "$(reg dbar 0x100)" = 0x0 ] && [ "$(reg dbar 0x12c)" = $(printf '0x%x' $((N * 64 % 4294967296))) ]; then
   pass "DMA: $N records through a 128-record ring byte-identical, EN 0 and TAIL = all bytes at the end"
 else fail "DMA drain" "rc $rc, CTRL $(reg dbar 0x100), TAIL $(reg dbar 0x12c): $(tail -2 <<< "$out")"; fi
@@ -352,7 +352,45 @@ if [ $rc = 0 ] && grep -q '^LDMA *off, 3 x 64 KB, head 0, tail 1280000, ' <<< "$
 else fail "DMA --stats" "$out | $out2"; fi
 out=$(timeout 10 "$TOOL" --fake-bar dbar --ring-mb 3 2>&1); rc=$?
 out2=$(timeout 10 "$TOOL" --fake-bar dbar --transport fast 2>&1); rc2=$?
-[ $rc = 2 ] && [ $rc2 = 2 ] && pass "DMA: bad --ring-mb / --transport refused" || fail "DMA options" "rc $rc/$rc2"
+out3=$(timeout 10 "$TOOL" --fake-bar dbar --ka-ms 5 2>&1); rc3=$?
+[ $rc = 2 ] && [ $rc2 = 2 ] && [ $rc3 = 2 ] && pass "DMA: bad --ring-mb / --transport / --ka-ms refused" || fail "DMA options" "rc $rc/$rc2/$rc3"
+[ "$(reg dbar 0x108)" = 0xc8 ] && pass "DMA: keep-alive 200 ms programmed" || fail "DMA keep-alive" "LDMA_KA_MS $(reg dbar 0x108)"
+
+# 12b. Stop while records flow (one arrives per engine step): the engine still holds records at
+#     EN = 0, so the stop has to keep consuming until BUSY = 0 and then once more. The output is an
+#     exact prefix, the tool's own HEAD-vs-consumed check stays quiet, and the rest waits in the FIFO.
+mkbar dbar7 $ID $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 10 "$TOOL" --fake-bar dbar7 --fake-dma --fake-fifo recs --fake-visible 1 --follow --duration 0.005 --interval-us 10 -o dstop 2>&1); rc=$?
+sz=$(stat -c %s dstop)
+if [ $rc = 0 ] && [ "$sz" -gt 0 ] && [ "$sz" -lt $((N * 64)) ] && cmp -s -n "$sz" recs dstop && ! grep -q WARNING <<< "$out" \
+   && grep -q "wait in the card's FIFO for the next reader" <<< "$out"; then
+  pass "DMA: stop while records flow: exact prefix ($((sz / 64)) records), engine drained, the rest left in the FIFO"
+else fail "DMA stop while flowing" "rc $rc, $((sz / 64)) records: $(grep -E 'WARNING|records' <<< "$out" | tail -2)"; fi
+
+# 13. Ways a DMA drain ends. Each must leave EN = 0 (the fake BAR file shows LDMA_CTRL), except
+#     kill -9, after which the next drainer must find the engine on and ABORT it. The signals go to
+#     the tool itself (not through timeout); --duration bounds each run.
+mkbar dbar6 $ID $(printf '0x%04x0003' $MAJOR)
+"$TOOL" --fake-bar dbar6 --fake-dma --fake-fifo recs --fake-visible 1 --follow --duration 8 -o dsig1 > /dev/null 2> dsig1.err &
+D1=$!; sleep 0.5; kill -HUP $D1; wait $D1; rc=$?
+[ $rc = 0 ] && [ "$(reg dbar6 0x100)" = 0x0 ] && pass "DMA: SIGHUP (dropped ssh) stops cleanly, EN 0" || fail "DMA SIGHUP" "rc $rc, CTRL $(reg dbar6 0x100): $(tail -1 dsig1.err)"
+"$TOOL" --fake-bar dbar6 --fake-dma --fake-fifo recs --fake-visible 1 --follow --duration 8 -o dsig2 > /dev/null 2> dsig2.err &
+D1=$!; sleep 0.5; kill -QUIT $D1; wait $D1; rc=$?
+[ $rc = 0 ] && [ "$(reg dbar6 0x100)" = 0x0 ] && pass "DMA: SIGQUIT stops cleanly, EN 0" || fail "DMA SIGQUIT" "rc $rc, CTRL $(reg dbar6 0x100): $(tail -1 dsig2.err)"
+timeout 10 "$TOOL" --fake-bar dbar6 --fake-dma --fake-fifo recs --fake-visible 3 --follow --decode 2> dsig3.err | head -3 > /dev/null
+rc=${PIPESTATUS[0]}
+[ $rc = 2 ] && grep -q 'output error' dsig3.err && [ "$(reg dbar6 0x100)" = 0x0 ] && pass "DMA: stdout closed (| head): output error, rc 2, EN 0" \
+  || fail "DMA SIGPIPE" "rc $rc, CTRL $(reg dbar6 0x100): $(tail -1 dsig3.err)"
+out=$(timeout 10 "$TOOL" --fake-bar dbar6 --fake-dma --fake-fifo recs --fake-dma-bad-head-at 500 -o /dev/null 2>&1); rc=$?
+[ $rc = 2 ] && grep -q 'not a valid ring position' <<< "$out" && [ "$(reg dbar6 0x100)" = 0x0 ] \
+  && pass "DMA: an error mid-drain (corrupt head) still turns the engine off" || fail "DMA error path" "rc $rc, CTRL $(reg dbar6 0x100): $out"
+"$TOOL" --fake-bar dbar6 --fake-dma --fake-fifo recs --fake-visible 1 --follow --duration 8 -o /dev/null > /dev/null 2>&1 &
+D1=$!; sleep 0.5; kill -KILL $D1; wait $D1 2>/dev/null
+ctrl=$(reg dbar6 0x100)
+out=$(timeout 10 "$TOOL" --fake-bar dbar6 --fake-dma --fake-fifo recs --transport pio -o dsig4 2>&1); rc=$?
+if [ "$ctrl" = 0x1 ] && [ $rc = 0 ] && grep -q 'log DMA was left running .*aborted' <<< "$out" && cmp -s recs dsig4 && [ "$(reg dbar6 0x100)" = 0x0 ]; then
+  pass "DMA: after kill -9 (EN left 1) the next drainer ABORTs it; PIO then drains everything"
+else fail "DMA kill -9" "CTRL after kill $ctrl, rc $rc: $out"; fi
 
 # 11. Optional: a real log of this component (e.g. exsim's), pushed through the fake FIFO.
 if [ -n "$REAL" ]; then

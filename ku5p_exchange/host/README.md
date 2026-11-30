@@ -6,7 +6,7 @@
 - It appends the raw 64-byte records to a file and/or decodes them to stdout.
 - It warns on `log_seq` gaps and reports `LOG_DROPS`.
 
-The core is `fpgalog.h` (sha256 prefix `a405eb4b93cbc1af`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `exlog.cpp` only names the target.
+The core is `fpgalog.h` (sha256 prefix `59f484a084b3d1ee`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `exlog.cpp` only names the target.
 
 ## Build
 
@@ -33,7 +33,8 @@ Options:
 - `--clear`, `--enable K,...`: see Safety.
 - `--stats`: print the exchange's BAR0 counters (engine counters F00–F24, per-lane rx/tx/drop/fcs at F40+0x10·lane, rejects per reason at F80+4·i), EPOCH, LOG_SEQ and LOG_DROPS, then exit. Read-only: no FIFO access, no writes.
 - `--transport auto|pio|dma`: auto (default) uses the DMA when the card has the block (`LDMA_ID` at 0x17C), else PIO; if the hugepages can't be had it warns and uses PIO. `dma` makes both of those an error.
-- `--ring-mb N`: DMA ring size, 2..128 MB, even (default 16 = 8 hugepages, about 1.7 s at 150k records/s), plus one hugepage for the head writeback. The tool raises `vm.nr_hugepages` itself when too few are free (as k7cap).
+- `--ring-mb N`: DMA ring size, 2..128 MB, even (default 16 = 8 hugepages, about 1.7 s at 150k records/s), plus one hugepage for the head writeback. The tool raises `vm.nr_hugepages` itself when too few are free (as k7cap). The ring is the hugetlbfs file `/dev/hugepages/fpgalog-<bdf>.ring`, kept after exit and reused (without a hugetlbfs mount: anonymous hugepages, with a warning).
+- `--ka-ms N`: the card's keep-alive (default 200; 0 = off, bring-up only): the card aborts the DMA by itself N ms after the last `LDMA_TAIL` write. The tool writes `LDMA_TAIL` at least every N/4 ms, also while idle or busy decoding.
 - `--batch N`: PIO only, at most N records per `LOG_COUNT` read (default 256).
 - `--interval-us N`: poll interval while nothing new arrives (default PIO 1000, DMA 100).
 - `--quiet`.
@@ -48,8 +49,9 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
 - **Link down:** a BAR that reads all-ones (link down) stops the tool.
 - **One drainer per card:** `LOG_DATA` pops and a `LOG_COUNT` read restarts the head record, so two readers would corrupt each other's records. The tool takes an exclusive `flock` on `/run/lock/fpgalog-<bdf>.lock` for any run that touches the FIFO (drain, `--clear`, `--enable`) and refuses if another exlog/trlog holds it. `--stats` reads no FIFO register and runs without the lock, also next to a running drainer.
 - **Access width:** every register access is a single 32-bit volatile load or store; a 64-bit read of `LOG_DATA` would also hit the next register.
-- **DMA stop:** at the end (duration, Ctrl-C, SIGTERM, drained once, or an error) the tool writes `LDMA_CTRL` = 0, keeps consuming until the card clears BUSY (it sends what it holds and writes the final head back), then frees the ring. Records that arrive later wait in the card's FIFO for the next reader; the summary says how many. A `kill -9` skips this, and the card may still write up to a ring of records into the freed hugepages: stop the tool with SIGTERM/SIGINT. The next drainer disables the engine and waits for BUSY = 0 before it allocates anything.
-- **DMA registers:** the DMA session writes the `LDMA_*` block (0x100..0x17F; not logged by the card) and sets bus mastering in the PCI command register. Needs root, hugepages and no IOMMU (as k7cap).
+- **DMA stop:** at the end (duration, SIGINT, SIGTERM, SIGHUP from a dropped ssh session, SIGQUIT, drained once, or an error) the tool writes `LDMA_CTRL` = 0, keeps consuming until the card clears BUSY (it sends what it holds and writes the final head back), then unmaps the ring. Records that arrive later wait in the card's FIFO for the next reader; the summary says how many. SIGPIPE is ignored: a closed stdout or a full disk is a write error, which stops the drain the same way and exits 2. An exception turns the engine off too (EN = 0, then ABORT).
+- **A drainer that dies anyway** (`kill -9`, a crash): the card's keep-alive aborts the DMA within `--ka-ms` (200 ms). Until then it can only write into ring space already given back, and the ring is a hugetlbfs file that keeps its pages, so nothing else is overwritten. The next drainer (DMA or PIO) finds the engine on, ABORTs it (the records it held become a log_seq gap; a warning says how many) and goes on.
+- **DMA registers:** the DMA session writes the `LDMA_*` block (0x100..0x17F; not logged by the card) and sets bus mastering in the PCI command register. Needs root, hugepages and no IOMMU translation for the device (as k7cap): a device in an IOMMU group that isn't pass-through (`identity`) is refused, since physical addresses would not reach memory.
 - **Writes:** exlog writes only `LOG_CTRL` (and, in DMA mode, the LDMA block), and only with an explicit flag:
   - `--clear` sets LOG_CLEAR (bit 31): this empties the FIFO and zeroes LOG_DROPS, and the bit self-clears; log_seq continues.
   - `--enable all|none|K,...` sets the enable bits of record kinds 0x01..0x05, 0x10, 0x20, 0x30, 0x40.
@@ -95,7 +97,7 @@ The raw file is the input for `oec log-dump`, which decodes and merges it with `
 - `--batch 1`;
 - records of another component;
 - `--clear` (byte-exact expected output), a gap explained by LOG_CLEAR against a real loss, `--enable` filtering, register-write decoding, and the tail drop seen via LOG_SEQ;
-- the log DMA against the fake BAR's DMA model (`--fake-dma`, a 2 × 4 KB ring unless `--fake-ring-shift S` / `--fake-ring-blocks N`; `--fake-dma-burst N` records moved per poll): auto is PIO on a v1 card and `--transport dma` is refused there; 20000 records through a 128-record ring byte-identical with EN 0 and TAIL = every byte at the end; trickle with `--follow`; a 3 × 64 KB ring with raw and decoded output identical to PIO; drops = gaps + the tail drop seen via LOG_SEQ after the stop; `--clear`; `--stats` showing the LDMA block; bad `--ring-mb` / `--transport`;
+- the log DMA against the fake BAR's DMA model (`--fake-dma`, a 2 × 4 KB ring unless `--fake-ring-shift S` / `--fake-ring-blocks N`; `--fake-dma-burst N` records moved per poll): auto is PIO on a v1 card and `--transport dma` is refused there; 20000 records through a 128-record ring byte-identical with EN 0 and TAIL = every byte at the end; trickle with `--follow`; a 3 × 64 KB ring with raw and decoded output identical to PIO; drops = gaps + the tail drop seen via LOG_SEQ after the stop; `--clear`; `--stats` showing the LDMA block; bad `--ring-mb` / `--transport` / `--ka-ms`; the keep-alive programmed; a stop while records flow (an engine model that holds records and lags a step, so the stop must drain until BUSY = 0 and once more: exact prefix, no HEAD mismatch); SIGHUP and SIGQUIT stop cleanly with EN 0; a closed stdout is an output error (rc 2, EN 0); an error mid-drain (a corrupt head, `--fake-dma-bad-head-at N`) still turns the engine off; after `kill -9` the next drainer ABORTs the engine left on and PIO drains everything;
 - optionally, a real log of component 1 (exchange) pushed through the fake FIFO (`exsim`'s log for exlog).
 
 ## exctl (control)
