@@ -156,13 +156,18 @@ resets a lane by hand. No PLL reset: QPLL0 is shared by all four lanes. The lane
 (0xC20 + 0x20 n) counts, saturating at 255: [15:8] lock-loss episodes (a watchdog reset after the lane had
 held a qualified lock, block lock with uninterrupted heartbeats for 10 ms; bring-up before the first lock
 counts 0, and one outage counts 1 however many retries and short lock blips it has: with a 256-cycle
-qualification one 2 s zlab ens6 bounce counted 27, as the CX3's laser came up) and [23:16] all watchdog resets (bring-up included: a ConnectX-3 partner that needs 0.5 s to
+qualification one 2 s zlab ens6 bounce counted 27, as the CX3's laser came up). Episodes are distinct
+outages of a stable link: **a link that never holds lock for 10 ms counts 0 episodes** (a lane flapping
+every few ms, or one whose lock drops for more than ~3.4 us more often than every 10 ms, stays at its
+count, and so does a 9 ms working link between two losses); check [23:16] retries and LANE_FCS
+(0xF4C + 0x10 l) for those. [23:16] counts all watchdog resets (bring-up included: a ConnectX-3 partner that needs 0.5 s to
 restart its TX after a load saturates it, as R3 saw on lanes 2 and 3). Before this a lane that came out
 of its one reset unlocked stayed down until the next load (lane 2 after one JTAG load of b226b23: hiBER,
 RX clock +1870 ppm). `tb_rxwd` covers it (requests during PCS reset ignored, one 16-cycle pulse per
 request, backstop every 100 ms without lock, also with rxclk stopped while locked, manual bit,
 episodes once per outage after a qualified lock, not during bring-up nor for 2..100 us lock blips in
-an outage, both counts saturating); mutants FAIL.
+an outage, a 600-rxclk drop without a reset request restarting the qualification and a 200-rxclk one
+not (the HB_GAP threshold), both counts saturating); mutants FAIL, HB_GAP 1000 and 100 included.
 
 **Clocks.** core_clk = 156.25 MHz from an MMCM on the QSFP 100 MHz oscillator (100 x 12.5 / 8), the same
 oscillator as the GTs, so no drift; not a lane's TXUSRCLK2, because the four TX user clocks come from
@@ -265,7 +270,9 @@ build's top.bit/ltx/bin are deleted at its start), when bus skew or any timing c
 recovery/removal or pulse width. `ALLOW_TIMING_FAIL=1` (exactly `1`, bring-up only) writes it anyway and says so
 on a WARNING line and on `BUILD DONE ... TIMING FAILED (overridden)`. The first full build
 (pre-fix, 2026-11-30) was 10094904 B: 66.2k LUT (30.5 %), 106k FF (24.5 %), 110 BRAM, 24 URAM, WNS +0.168 ns;
-it did not fit the v1 slot (9961472 B), which is why the golden moved to ku5p_pcie.
+it did not fit the v1 slot (9961472 B), which is why the golden moved to ku5p_pcie. Besides eth_cdc.tcl, build.tcl sources `rate_cdc.tcl` (byte-identical
+to ku5p_10g's): set_bus_skew (4 ns) on qsfp10g's 25 rate_meter Gray counters; dry run on the dbc0733
+routed checkpoint: 25 constraints, all MET (bus skew 67 MET in total).
 
 ## Build results
 
