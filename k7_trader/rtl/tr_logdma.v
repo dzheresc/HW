@@ -203,14 +203,19 @@ module tr_logdma (
   assign rec_take = r_en && rec_ready && sn == 4'd0 && pf_room && !erst;
   always @(posedge clk) begin
     pf_we <= 1'b0;
+    // sr follows the FIFO head on every idle cycle (sn == 0) and shifts while a record is written
+    // out; rec_take only starts the count. So the 512 sr flops are loaded on sn alone, not on
+    // rec_take (FIFO head -> dma_ready -> take: the c9d3e40 build's worst userclk path, +0.035 ns).
+    if (sn == 4'd0) sr <= rec_data;
+    else            sr <= sr >> 64;
     if (erst || ab_flush) begin
       sn <= 4'd0;
     end else if (rec_take) begin
-      sr <= rec_data;  sn <= 4'd8;
+      sn <= 4'd8;
       c_records <= c_records + 1'b1;
     end else if (sn != 4'd0) begin
       pf_we <= 1'b1;  pf_wdata <= sr[63:0];
-      sr <= sr >> 64;  sn <= sn - 1'b1;
+      sn <= sn - 1'b1;
     end
     // abort: the records taken but not sent are discarded; RECORDS then counts the records written
     if (ab_flush) c_records <= {6'd0, head_r[63:6]};
