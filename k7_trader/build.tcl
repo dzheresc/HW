@@ -8,7 +8,10 @@ read_ip [list $d/ip/gtx10g/gtx10g.xci $d/ip/status_vio/status_vio.xci \
               $d/ip/pcie_x4/pcie_x4.xci $d/ip/jtag_axi_m/jtag_axi_m.xci]
 set_property generate_synth_checkpoint false [get_files *.xci]
 generate_target all [get_ips]
-read_verilog [concat [glob $d/rtl/*.v] [glob $d/rtl/verilog-ethernet/*.v]]
+# the HLS strategy core: generate it first with hls/strategy/run.sh csynth
+set hv [glob -nocomplain $d/hls/strategy/work/hls/syn/verilog/*.v]
+if {[llength $hv] == 0} { error "no HLS core: run hls/strategy/run.sh csynth first" }
+read_verilog [concat [glob $d/rtl/*.v] [glob $d/rtl/verilog-ethernet/*.v] $hv]
 read_xdc $d/top.xdc
 synth_design -top top -include_dirs $d/rtl
 write_checkpoint -force build/synth.dcp

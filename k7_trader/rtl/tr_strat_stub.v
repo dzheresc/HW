@@ -18,8 +18,11 @@
 //   out  pos_o[32s +: 32] (s32), eb_o / es_o[64s +: 64] (s64): position and realised edge per
 //        symbol, sum (fv - px) * qty of buy fills / (px - fv) * qty of sell fills
 // What the stub does: the fair-value rule of architecture.md with clip and max_pos, the position
-// from 'E' responses, and tops marked unknown on a gap / epoch change. Not done here (the HLS
-// core will): the rate limit, the one-outstanding-order-per-symbol limit and the ack timeout.
+// from 'E' responses, tops marked unknown on a gap / epoch change, re-evaluation on parameter
+// writes (per-symbol: that symbol; global: all four, ascending) and the model's decision priority
+// (unknown > kill > disabled > edge > position limit > fired), so ev codes compare with the core.
+// Not done here, the HLS core is the reference for them: the rate limit, the one-outstanding-
+// order-per-symbol limit and the ack timeout (codes RATE / OUTSTANDING never come from the stub).
 // One message at a time: accept, decide (3 pipeline cycles), hand out the outputs, then the next.
 `default_nettype none
 module tr_strat_stub (
@@ -74,6 +77,7 @@ module tr_strat_stub (
     reg [15:0]  fl;
     reg         from_pw = 1'b0;
     reg [1:0]   pw_sym = 2'd0;
+    reg         pw_all = 1'b0;       // a global write: evaluate symbols 0..3 in turn (as the model)
 
     assign s_ready  = (st == ST_IDLE) && !pr_valid;
     assign pr_ready = (st == ST_IDLE);
@@ -131,9 +135,10 @@ module tr_strat_stub (
     reg [7:0]   side;
     always @* begin
         qty = 32'd0;  px = 32'd0;  side = "B";
-        if (r_dis)           code = D_DISABLED;     // enable 0 or clip 0
+        // the model's priority: top unknown, kill, disabled (enable 0 or clip 0), then the rule
+        if (!r_known)        code = D_UNKNOWN;
         else if (r_kill)     code = D_KILL;
-        else if (!r_known)   code = D_UNKNOWN;
+        else if (r_dis)      code = D_DISABLED;
         else if (k_buy) begin
             side = "B";  px = r_apx;  qty = k_qb;  code = (k_qb == 32'd0) ? D_POS_LIMIT : D_FIRED;
         end else if (k_sell) begin
@@ -158,10 +163,13 @@ module tr_strat_stub (
         case (st)
             ST_IDLE:
                 if (pr_valid) begin
-                    // a per-symbol parameter write re-evaluates that symbol (the values are
-                    // read from the shell's copies, which are already updated)
+                    // a per-symbol parameter write re-evaluates that symbol, a global one (kill, user,
+                    // rate, ack timeout) every symbol in ascending order, as the model; the values are
+                    // read from the shell's copies, which are already updated
                     if (pr_sym < 8'd4 && pr_id >= 8'd1 && pr_id <= 8'd5) begin
-                        from_pw <= 1'b1;  pw_sym <= pr_sym[1:0];  st <= ST_EVAL;
+                        from_pw <= 1'b1;  pw_all <= 1'b0;  pw_sym <= pr_sym[1:0];  st <= ST_EVAL;
+                    end else if (pr_id >= 8'd16 && pr_id <= 8'd19) begin
+                        from_pw <= 1'b1;  pw_all <= 1'b1;  pw_sym <= 2'd0;  st <= ST_EVAL;
                     end
                 end else if (s_valid) begin
                     from_pw <= 1'b0;
@@ -219,11 +227,14 @@ module tr_strat_stub (
                     st <= ST_OUT;
                 end
             end
-            ST_OUT: if (~(o_valid & ~o_ready) & ~(l_valid & ~l_ready)) st <= ST_IDLE;
+            ST_OUT: if (~(o_valid & ~o_ready) & ~(l_valid & ~l_ready)) begin
+                if (from_pw & pw_all & (pw_sym != 2'd3)) begin pw_sym <= pw_sym + 1'b1;  st <= ST_EVAL; end
+                else st <= ST_IDLE;
+            end
             default: st <= ST_IDLE;
         endcase
         if (rst) begin
-            st <= ST_IDLE;  o_valid <= 1'b0;  l_valid <= 1'b0;  known <= 4'd0;  f1 <= 1'b0;  f2 <= 1'b0;
+            st <= ST_IDLE;  o_valid <= 1'b0;  l_valid <= 1'b0;  known <= 4'd0;  pw_all <= 1'b0;  f1 <= 1'b0;  f2 <= 1'b0;
             token <= 32'd1;
             for (i = 0; i < 4; i = i + 1) begin pos[i] <= 0; eb[i] <= 0; es[i] <= 0; end
         end

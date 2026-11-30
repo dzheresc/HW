@@ -7,7 +7,7 @@
 // snapshot datagrams; log records (seq without gaps, header before its first message, kinds,
 // PCIe writes logged); stats snapshot record. Prints TEST PASSED / TEST FAILED.
 `timescale 1ns/1ps
-module tb_trader;
+module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0: the stub
     // ---------------- clocks ----------------
     reg tx_clk = 0, rx_clk = 0, uclk = 0;
     always #3.2   tx_clk = ~tx_clk;      // 156.25 MHz (sim: ungated)
@@ -34,7 +34,7 @@ module tb_trader;
     reg  [11:2] addr = 0;
     reg  [31:0] wdata = 0;
     wire [31:0] rdata;
-    tr_shell #(.LOCAL_MAC(K7_MAC), .LOCAL_IP(K7_IP), .STATS_PERIOD(20000)) shell (
+    tr_shell #(.LOCAL_MAC(K7_MAC), .LOCAL_IP(K7_IP), .STATS_PERIOD(20000), .HLS_CORE(HLS)) shell (
         .clk(tx_clk), .rst_i(tx_rst),
         .rb_valid(rb_valid), .rb_data(rb_data), .rb_keep(rb_keep), .rb_last(rb_last), .rb_user(rb_user),
         .ot_valid(ot_valid), .ot_ready(ot_ready), .ot_data(ot_data), .ot_keep(ot_keep), .ot_last(ot_last),
@@ -173,6 +173,18 @@ module tb_trader;
     function automatic int unsigned le16(input bq_t f, input int i); return (int'(f[i + 1]) << 8) | f[i]; endfunction
     function automatic int unsigned le32(input bq_t f, input int i); return (le16(f, i + 2) << 16) | le16(f, i); endfunction
 
+    // final OE response ('C' IOC remainder) for an order, OE seq continuing after the step-4 tests
+    int oe_next = 2;
+    task automatic ack(input int tok, input [15:0] sym);
+        automatic bq_t pl = hdr(16'h454F, 1, oe_next, 1, 0, 2, 48'h5000 + tok);
+        automatic bq_t c;
+        c.push_back("C"); c.push_back("I"); putle(c, 0, 2); putle(c, sym, 2); putle(c, 100, 2);
+        putle(c, tok, 4); putle(c, 0, 4); putle(c, 0, 4); putle(c, 1000 + tok, 4); putle(c, 0, 8);
+        foreach (c[i]) pl.push_back(c[i]);
+        oe_next++;
+        send(udp_frame(16'd9000, 16'd9200, pl));
+    endtask
+
     // ---------------- order frame check ----------------
     int n_orders = 0;
     task automatic expect_order(input [7:0] side, input [15:0] sym, input [31:0] px, input [31:0] qty,
@@ -206,10 +218,16 @@ module tb_trader;
         end
         n_orders++;
         $display("order %0d ok: %s", n_orders, what);
+        if (n_orders > 1) ack(n_orders, sym);   // final response: the core allows one outstanding order
     endtask
     task automatic expect_none(input string what, input int ns = 3000);
         #(ns);
-        if (rxq.size() != 0) begin fail({what, ": unexpected frame"}); rxq = {}; end
+        if (rxq.size() != 0) begin
+            bq_t f = rxq[0];
+            fail($sformatf("%s: unexpected frame (%0d bytes, msg type %c side %c sym %0d px %0d qty %0d token %0d)", what,
+                 f.size(), f[58], f[59], le16(f, 62), le32(f, 70), le32(f, 74), le32(f, 66)));
+            rxq = {};
+        end
     endtask
 
     // ---------------- log drain ----------------
@@ -235,6 +253,7 @@ module tb_trader;
         rd(12'hE28, v);  if (v != 32'h54524452) fail("magic");
         rd(12'hE14, v);  if (v != 100) fail("user default");
         rd(12'hE18, v);  if (v != 1) fail("rate default");
+        wr(12'hE18, 1000);                  // orders per ms: the test sends them microseconds apart
         rd(12'hE3C, v);  if (v != 1000) fail("ack timeout default");
 
         // 1. ARP request -> reply through the responder
@@ -253,6 +272,7 @@ module tb_trader;
 
         // 2. parameters for symbol 0; the write evaluates on an unknown top: no order
         wr(par(0, 0), 10100);  wr(par(0, 1), 5);  wr(par(0, 2), 10);  wr(par(0, 3), 50);  wr(par(0, 4), 1);
+        #2000;                              // read-back shows the applied value (README: poll)
         rd(par(0, 0), v);  if (v != 10100) fail("fv readback");
         expect_none("param write on unknown top");
 
@@ -347,6 +367,10 @@ module tb_trader;
         wr(12'hE10, 1);
         begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(2, 2, m)); end
         expect_none("kill");
+        // a KILL write is a global write: the core re-evaluates every symbol on the release (the stub
+        // does not), so the top is moved to no edge first and both see nothing to do
+        begin bq_t m[$]; m.push_back(msg_q(0, 10096, 15, 10104, 30)); send(md(3, 2, m)); end
+        expect_none("kill, no edge");
         wr(12'hE10, 0);
         #1000;
         if (shell.p_kill !== 1'b0) fail("KILL not released (empty write queue)");
@@ -359,14 +383,14 @@ module tb_trader;
         // 14. position limit: pos = 10 (one fill); max_pos 10 -> no buy
         wr(par(0, 3), 10);
         expect_none("pos limit (param write)");
-        begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(3, 2, m)); end
+        begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(4, 2, m)); end
         expect_none("pos limit");
 
         // ---------------- counters ----------------
         wait_snap();
-        rd(12'hEC0, v);  if (v != 10) fail($sformatf("MD_DGRAMS %0d", v));
-        rd(12'hEC8, v);  if (v != 4) fail($sformatf("OE_DGRAMS %0d", v));
-        rd(12'hEE8, v);  if (v != 3) fail($sformatf("REJECTS %0d", v));
+        rd(12'hEC0, v);  if (v != 11) fail($sformatf("MD_DGRAMS %0d", v));
+        rd(12'hEC8, v);  if (v != 4 + n_orders - 1) fail($sformatf("OE_DGRAMS %0d", v));
+        rd(12'hEE8, v);  if (v != 3 + 0) fail($sformatf("REJECTS %0d", v));
         rd(12'hED0, v);  if (v != n_orders) fail($sformatf("ORDERS %0d", v));
         rd(12'hED8, v);  if (v != 6) fail($sformatf("RX_DROPS %0d", v));
         rd(12'hEDC, v);  if (v != 1) fail($sformatf("SEQ_GAPS %0d", v));   // seq 7
@@ -433,6 +457,7 @@ module tb_trader;
             begin
                 automatic bit [31:0] s0 = logq[1][159:128];
                 // LOG_CLEAR: queue records, clear; the LOG_CLEAR record must be the first one after the gap
+                // (the gap: E0C + two USER writes, plus the HLS core's parameter record for each USER write)
                 wr(12'hE0C, 32'h0000_01FF);
                 wr(12'hE14, 100);  wr(12'hE14, 100);
                 #2000;
@@ -441,9 +466,9 @@ module tb_trader;
                 #2000;
                 logq = {};  drain_log();
                 if (logq.size() != 1) fail($sformatf("LOG_CLEAR left %0d records", logq.size()));
-                else if (logq[0][191:160] != 32'hE0C || logq[0][255:224] != 32'h8000_01FF || logq[0][159:128] != s0 + 4)
+                else if (logq[0][191:160] != 32'hE0C || logq[0][255:224] != 32'h8000_01FF || logq[0][159:128] != s0 + 4 + 2 * HLS)
                     fail($sformatf("LOG_CLEAR record: addr %h value %h seq %0d (want %0d)", logq[0][191:160],
-                                   logq[0][255:224], logq[0][159:128], s0 + 4));
+                                   logq[0][255:224], logq[0][159:128], s0 + 4 + 2 * HLS));
             end
             rd(12'hE08, v);  if (v != 0) fail("LOG_DROPS after LOG_CLEAR");
             // write FIFO overflow: jam the clk side, write 80 times, KILL last; KILL must still apply
@@ -477,12 +502,12 @@ module tb_trader;
             wr(12'hE10, 0);
             #2000;
             if (shell.p_kill !== 1'b1) fail("KILL released ahead of a queued write");
-            begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(4, 2, m)); end
+            begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(5, 2, m)); end
             expect_none("KILL release overtaking a queued fv write");
             release shell.w_pop;
             #5000;
             if (shell.p_kill !== 1'b0) fail("KILL not released after the queue drained");
-            begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(5, 2, m)); end
+            begin bq_t m[$]; m.push_back(msg_q(0, 10090, 20, 10094, 30)); send(md(6, 2, m)); end
             expect_none("new fv applied before the release");
             // 20 engage / release pairs inside one backlog (more than a 4-bit sequence holds):
             // engaged throughout, released only when the last KILL=0 is applied
