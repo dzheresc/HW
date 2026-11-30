@@ -4,7 +4,8 @@
 // destinations. From the output header records (one per frame, in TX order) it checks:
 //   MD, per destination lane: sequenced datagrams in MD seq order without gaps (seq = previous seq +
 //   count), snapshots carrying the next number;
-//   OE, per session: seq = previous seq + count (datagrams of a session never reordered).
+//   OE, per session: datagram ids (assigned at assembly) increasing, i.e. never reordered; seq = previous
+//   seq + count (that one alone could not fail: the OE seq is assigned at emission).
 // A directed phase first pins R3's e8c3925 pattern (right after a snapshot, a count-1 X overtaking a
 // count-2 E + Q while an OE frame keeps the emitter busy), sweeping the X arrival over 0..80 cycles.
 `timescale 1ns/1ps
@@ -109,7 +110,11 @@ module tb_txorder;
 
     // ---------------- checks on the header records (TX order) ----------------
     reg [31:0] md_nx [0:3];  reg [31:0] oe_nx [0:15];
-    initial begin for (k = 0; k < 4; k = k + 1) md_nx[k] = 1; for (k = 0; k < 16; k = k + 1) oe_nx[k] = 1; end
+    reg [15:0] oe_lid [0:15];   // last datagram id sent per OE session (the tap's id, assigned at assembly)
+    initial begin
+        for (k = 0; k < 4; k = k + 1) md_nx[k] = 1;
+        for (k = 0; k < 16; k = k + 1) begin oe_nx[k] = 1; oe_lid[k] = 0; end
+    end
     always @(posedge clk) if (lg_push) begin : chk
         reg [127:0] h;  reg [1:0] ln;  reg [31:0] sq, ip;  reg [5:0] cnt;  reg sn;
         h = lg_rec[383:256];  ln = lg_rec[81:80];  sq = h[63:32];  cnt = h[21:16];  sn = h[72];  ip = lg_rec[191:160];
@@ -126,6 +131,13 @@ module tb_txorder;
                 err = err + 1;
             end
             oe_nx[ip[3:0]] = sq + cnt;  noe = noe + 1;
+            // the OE header seq is taken when the frame is emitted (sseq[]), so the check above holds in
+            // any emission order; the datagram id is assigned at assembly, so it shows a reorder (PR #70 review)
+            if (lg_rec[127:112] <= oe_lid[ip[3:0]]) begin
+                if (err < 400) $display("FAIL OE session %0d order: datagram id %0d after %0d (t=%0t)", ip[3:0], lg_rec[127:112], oe_lid[ip[3:0]], $time);
+                err = err + 1;
+            end
+            oe_lid[ip[3:0]] = lg_rec[127:112];
         end
     end
 
