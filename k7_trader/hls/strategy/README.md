@@ -372,3 +372,23 @@ both ports as ap_fifo, the core sees both in the same cycle and takes the parame
     - decoupling the packed-register updates from the log-write state, e.g. writing them a state
       later, or the log record a state earlier.
   - Gate any change with `./run.sh regress` (both RTL modes) and a full-build WNS.
+- **Fast path for non-'Q' MD messages** (backlog; not started). On hardware, multi-message MD
+  datagrams add latency inside the core, because every message ahead of the firing `'Q'` occupies
+  it first.
+  - R3's measurements (t2t, cycles):
+
+    | case | t2t |
+    |---|---|
+    | lone `'Q'` at the head of a frame | 29 |
+    | 2-message `'A'` + `'Q'` | ≈ 46 |
+    | `'Q'` as message 2 of a snapshot | ≈ 60 |
+
+  - Each earlier non-firing message costs about 13 cycles for an `'A'` and about 17 for an
+    evaluated `'Q'`.
+  - Candidate: a fast path that takes MD `'A'` / `'X'` / `'E'` (no evaluation, no state change)
+    out of the stream in 1-2 cycles. The timeout check still has to run per input, so the fast path
+    can only skip when no outstanding order is near its deadline, or the timeout check moves to a
+    per-cycle background compare.
+  - The model's log for such inputs is only the possible timeout records; it has no per-message
+    records.
+  - Same gate as above: regress (both RTL modes), then R3's in-shell t2t.
