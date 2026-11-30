@@ -86,7 +86,12 @@ module tr_logdma (
   reg  [63:0] head_r = 0;                   // bytes written to the ring (the writer's head)
   reg         stalled = 1'b0;
   wire        busy;
-  assign dma_mode = r_en | busy;
+  // registered: the PIO gate in tr_log follows EN / BUSY a cycle later (the path from the prefetch
+  // level through BUSY to tr_log's pop logic was the 1a47a2c build's worst, +0.048 ns); there is
+  // only ever one reader, and BUSY is already stretched over 4 cycles
+  reg         dma_mode_r = 1'b0;
+  always @(posedge clk) dma_mode_r <= rst ? 1'b0 : (r_en | busy);
+  assign dma_mode = dma_mode_r;
 
   // the bus as it arrives (tr_regbus registers it once for every block)
   wire        q_req = req & (addr[11:7] == 5'b00010);   // 0x100..0x17F
