@@ -9,7 +9,8 @@
 module tr_shell #(
     parameter [47:0] LOCAL_MAC = 48'h02_4B_37_00_00_6E,
     parameter [31:0] LOCAL_IP  = {8'd10, 8'd20, 8'd0, 8'd1},
-    parameter integer STATS_PERIOD = 15_625_000      // clk cycles (100 ms)
+    parameter integer STATS_PERIOD = 15_625_000,     // clk cycles (100 ms)
+    parameter integer HLS_CORE = 1                   // 1: the HLS strategy core, 0: tr_strat_stub
 ) (
     input  wire         clk, rst_i,
     // RX beats from trader_port
@@ -164,7 +165,8 @@ module tr_shell #(
     reg  [255:0] n_dec = 256'd0;          // evaluations per decision code 1..8 (word code-1)
     always @(posedge clk) if (ev_v && ev_code != 4'd0 && ev_code <= 4'd8)
         n_dec[32*(ev_code-1) +: 32] <= n_dec[32*(ev_code-1) +: 32] + 1'b1;
-    tr_strat_stub u_core (
+    generate if (HLS_CORE) begin : g_core
+        tr_strat_hls u_core (
         .clk(clk), .rst(rst),
         .s_valid(c_valid), .s_ready(c_ready), .s_msg(e_data[255:0]), .s_tag(b_tag), .s_flags(c_flags),
         .o_valid(o_valid), .o_ready(o_ready), .o_msg(o_msg), .o_aux(o_aux), .o_auxv(o_auxv),
@@ -174,7 +176,20 @@ module tr_shell #(
         .pr_valid(pf_valid), .pr_ready(pf_ready), .pr_id(pf_q[47:40]), .pr_sym(pf_q[39:32]), .pr_value(pf_q[31:0]),
         .now_ns(now_ns), .now_ms(now_ms), .pos_o(c_pos), .eb_o(c_eb), .es_o(c_es),
         .n_timeouts(c_tmo), .n_late(c_late), .n_unmatched(c_unm)
-    );
+            );
+    end else begin : g_core
+        tr_strat_stub u_core (
+        .clk(clk), .rst(rst),
+        .s_valid(c_valid), .s_ready(c_ready), .s_msg(e_data[255:0]), .s_tag(b_tag), .s_flags(c_flags),
+        .o_valid(o_valid), .o_ready(o_ready), .o_msg(o_msg), .o_aux(o_aux), .o_auxv(o_auxv),
+        .l_valid(l_valid), .l_ready(lp_room[2]), .l_rec(l_rec), .ev_v(ev_v), .ev_code(ev_code),
+        .p_fv(p_fv), .p_edge(p_edge), .p_clip(p_clip), .p_maxpos(p_maxpos), .p_en(p_en),
+        .p_kill(p_kill), .p_user(p_user), .p_rate(p_rate), .p_ack_to(p_ack_to),
+        .pr_valid(pf_valid), .pr_ready(pf_ready), .pr_id(pf_q[47:40]), .pr_sym(pf_q[39:32]), .pr_value(pf_q[31:0]),
+        .now_ns(now_ns), .now_ms(now_ms), .pos_o(c_pos), .eb_o(c_eb), .es_o(c_es),
+        .n_timeouts(c_tmo), .n_late(c_late), .n_unmatched(c_unm)
+            );
+    end endgenerate
 
     // ---------------- kill gate + OE back end ----------------
     wire         t_ready;

@@ -2,13 +2,19 @@
 
 Fair-value arbitrage market taker on the K7 card, event log over PCIe. Part of the trading sim; see `ku5p_exchange/doc/architecture.md` and `ku5p_exchange/doc/protocol.md`.
 
-Status: phase 4, the RTL shell. The strategy core is still a stub (`rtl/tr_strat_stub.v`); the HLS
-`strategy` core replaces it with the same interface. Simulation PASS. Not loaded on hardware.
+Status: phase 4, the RTL shell with the HLS `strategy` core (`rtl/tr_strat_hls.v`, `HLS_CORE=1`, the
+default); `rtl/tr_strat_stub.v` stays as the `HLS_CORE=0` alternative. Simulation PASS in both modes
+(`sim/run_sim.sh`). Not loaded on hardware.
 
-Build 2026-11-29 of 5bc13b1 (Vivado 2024.2, agentic VM, node 1, 31 min): WNS +0.129 ns, WHS +0.036 ns,
-0 critical warnings, both bus-skew constraints met; 20.9k LUTs (10 %), 88 BRAM tiles (20 %). The first build missed by
-1.98 ns: the stub's one-cycle decision did not fit 6.2 ns, so the HLS core should give the rule
-about 3 pipeline stages.
+Build 2026-11-30 of main 99323a3 + this branch, core 241e503 (Vivado 2024.2, agentic VM, node 0, 36 min):
+WNS +0.063 ns, WHS +0.013 ns, 0 critical warnings, all bus-skew constraints met (worst 3.2 ns slack);
+39.4k LUTs (19 %), 46.1k FFs (11 %), 89 BRAM tiles (20 %), 4 DSPs. Worst setup paths: the register read mux on
+the PCIe user clock (+0.063 ns) and, inside the core, its log register slice's ack into the packed realised-edge
+registers (+0.076 ns, 1 logic level, fanout). The core's combinational in_r_empty_n -> in_r_read loop through
+the shell has +0.697 ns. top.bit sha256 d79fdac8a37da22d9f2b52a7cefdc2d1f225e5b21f82c2939a6f40ef94237cea,
+top.bin 1fcda042213ca3ff5b1e5f2cc5ffe4c60b25597d2639e75ce99c8af79b60f4f0. Tick-to-trade in simulation (MD
+first beat after the CDC to the order's first beat to the MAC): 29 / 41 / 31.5 cycles min / max / mean, the
+stub 21 / 33 / 23.0. (Stub-only build 2026-11-29 of 5bc13b1: WNS +0.129 ns, 20.9k LUTs, 88 BRAM tiles.)
 
 `model/` holds the C++ reference model of the strategy (tr::Strategy, unit tests, randomized
 checker) and `trsim`, the trader as a UDP process; see `model/README.md`. `hls/strategy/` is the
