@@ -1,13 +1,20 @@
 # strategy (HLS): design note
 
-Status (2026-11-29): v0 implemented against the final model (main, PR #30) and R3's final shell
-interface (tx-k7-shell 58ed5f2).
-- C-sim and co-sim are bit-exact against `tr::Strategy`.
-- `'Q'` in → order out takes about 7 cycles.
-- csynth meets 6.2 ns (est.).
+Status (2026-11-30): v0.3 on tx-hls-ooc. This header is the current state; the sections further down
+are history, and their numbers are those of their own version.
+- Bit-exact against `tr::Strategy` in C-sim, co-sim (`ap_ctrl_hs` variant) and the deployed
+  `ap_ctrl_none` RTL (`./run.sh rtl`: isolated and stress, 20000 events each).
+- A firing `'Q'` event takes **16 cycles** (co-sim). The order write is issued 6 FSM states after
+  the input read, about 7-8 cycles to order TVALID. In R3's shell, at c684da2, t2t was 43/56/45.3
+  cycles min/max/mean.
+- Resources (csynth at 6f64db1): 20.2k LUT, about 19.9k FF, 4 DSP, 0 BRAM. Estimated slack
+  +0.09 ns at 6.2 ns with 22 % uncertainty.
+- OOC post-route WNS +0.208 ns (6f64db1, boundary-flop wrapper, 0.15 ns uncertainty). It does not
+  include the combinational paths at the shell boundary (see v0.3 below); R3's full build is the
+  timing gate.
 
-The design note below predates the interface decisions. The "v0 as built" section at the end is
-authoritative.
+The design note below predates the interface decisions; the "v0 as built" and later sections are
+authoritative for their versions, this header for the current one.
 
 This is the k7_trader fair-value strategy core, in Vitis HLS 2024.2 C++ and free-running
 (`ap_ctrl_none`).
