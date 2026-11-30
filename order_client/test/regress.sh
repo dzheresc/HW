@@ -380,18 +380,35 @@ DEC=$(cd "$(dirname "$OEC")/../test" && pwd)/flow-seed11.dec
 if [ $rc = 0 ] && diff <(dec_of dec.log) "$DEC" > dec.diff; then pass "seeded flow decisions = test/flow-seed11.dec ($(wc -l < "$DEC") records)"
 else fail "seeded flow decisions" "rc $rc, first differences: $(head -4 dec.diff | tr '\n' ' ')"; fi
 
-# 23. md's records about a datagram carry its receive ts (review of #72, mutants E1/E2/E3): with the
-#     stub dropping every 7th MD datagram, every gap record (0x30 code 3) must have exactly the ts of
-#     the header record of the datagram that showed the gap, and no record (stats included) may be
-#     stamped later than a record that follows it by more than 1 ms.
-start_stub --drop-md 7
-LOG=mdts.log oec md --check --duration 2.5 --quiet > mdts.out 2>&1 &
-M1=$!
-wait_ready mdts.out
-oec flow --rate 300 --duration 1.5 --seed 5 --quiet > /dev/null 2>&1
-wait $M1
-stop_stub > /dev/null
-chk=$(python3 - mdts.log <<'PY'
+# 23. md's records about a datagram carry its receive ts (review of #72, mutants E1/E2/E3). The
+#     stimulus is injected directly and deterministically: 2000 sequenced MD datagrams (one 'Q'
+#     each) at ~1300/s, with one seq skipped every 40 datagrams, so md must see exactly 50 gaps. Every
+#     gap record (0x30 code 3) must have exactly the ts of the header record of the datagram that
+#     showed the gap, and no record (stats included) may be stamped later than a record that follows
+#     it by more than 1 ms. If the stimulus does not arrive intact (md saw socket drops or not exactly
+#     50 gaps: an overloaded host), the case says so and retries, up to 3 attempts, then FAILS with
+#     "stimulus not delivered": it never passes on a stream it didn't get.
+MP4=$((BASE + 94))
+ts_res=""
+for attempt in 1 2 3; do
+  "$OEC" --md-port "$MP4" --bind 127.0.0.1 --log mdts$attempt.log md --quiet --duration 3.5 > mdts.out 2>&1 &
+  M1=$!
+  wait_ready mdts.out
+  python3 - "$MP4" <<'PY'
+import socket, struct, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+seq, t0 = 1, time.time()
+for i in range(2000):
+    hdr = struct.pack('<HBBIBB6s', 0x444D, 1, 2, seq, 1, 0, bytes(6))   # MD, count 1, version 2, epoch 1
+    s.sendto(hdr + b'Q' + bytes(31), ('127.0.0.1', int(sys.argv[1])))
+    seq += 2 if i % 40 == 19 else 1                                    # 50 skipped seqs, each followed
+    while time.time() < t0 + (i + 1) / 1300: time.sleep(0.0002)
+PY
+  wait $M1
+  drops=$(sed -n 's/.*socket drops \([0-9]*\).*/\1/p' mdts.out)
+  ngap=$(sed -n 's/.* \([0-9]*\) gaps (.*/\1/p' mdts.out)
+  if [ "${drops:-x}" = 0 ] && [ "${ngap:-x}" = 50 ]; then
+    ts_res=$(python3 - mdts$attempt.log <<'PY'
 import struct, sys
 d = open(sys.argv[1], 'rb').read()
 recs = [(struct.unpack_from('<Q', d, i)[0], d[i + 9], struct.unpack_from('<H', d, i + 12)[0]) for i in range(0, len(d) - 63, 64)]
@@ -403,12 +420,17 @@ for ts, kind, code in recs:
     if kind == 0x40: stats += 1
     if run - ts > 1000000: late += 1
     run = max(run, ts)
-ok = gaps > 0 and bad == 0 and late == 0 and stats >= 2
+ok = gaps == 50 and bad == 0 and late == 0 and stats >= 2
 print('ok' if ok else 'bad', '%d gap records, %d not at their datagram ts, %d records > 1 ms out of order, %d stats records' % (gaps, bad, late, stats))
 PY
 )
-if [ "${chk%% *}" = ok ]; then pass "md event ts = receive ts: ${chk#ok }"
-else fail "md event ts" "$chk"; fi
+    break
+  fi
+  echo "note: case 23 attempt $attempt: stimulus not delivered intact (md: ${ngap:-?} gaps, ${drops:-?} socket drops; want 50, 0): retrying" >&2
+done
+if [ -z "$ts_res" ]; then fail "md event ts" "stimulus not delivered: 3 attempts, md never got the 2000-datagram stream intact ($(tail -1 mdts.out))"
+elif [ "${ts_res%% *}" = ok ]; then pass "md event ts = receive ts: ${ts_res#ok } (attempt $attempt)"
+else fail "md event ts" "$ts_res"; fi
 
 # 24. A log that can't be written fails loudly (review of #72, mutants W1/W3/W4): with --log
 #     /dev/full, buy (sync log) and flow (writer thread) must exit 1 and report every record as not
