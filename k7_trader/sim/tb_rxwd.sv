@@ -100,7 +100,9 @@ module tb_rxwd;
         // escalation request (rx_lock_wd): first the DFE-hold gate
         srx_pulse;  lock = 0;  nreq(8);
         chk(ereq, 0, "esc_req after 8 firings, no lock since soft_rx (hold not set)");
-        lock = 1;  #2ms;  lock = 0;  nreq(8);
+        #3.5ms;
+        chk(ereq, 0, "esc_req 3.5 ms after soft_rx, still no lock (hold not set)");
+        srx_pulse;  lock = 1;  #2ms;  lock = 0;  nreq(8);
         chk(ereq, 0, "esc_req after 8 firings, lock only 2 ms after soft_rx");
         srx_pulse;  lock = 1;  #2ms;  restart(1);  #2ms;  lock = 0;  nreq(8);
         chk(ereq, 0, "esc_req after 8 firings, lock 4 ms after soft_rx but 2 ms after a restart");
