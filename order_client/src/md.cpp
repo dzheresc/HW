@@ -219,12 +219,15 @@ int cmd_md(Common& c, std::vector<std::string>& a) {
     if (!sl) {
       timespec ts{0, 200000};  // idle 0.2 ms: the receiver thread keeps the socket drained meanwhile
       nanosleep(&ts, nullptr);
+      sl = rx.front();  // look again: a datagram that came during the sleep is older than "now" below
     }
     if (top) draw(false);
     if (mono_ns() - last_stats >= 1000000000ull) {
       uint32_t w[8] = {uint32_t(dgrams), uint32_t(msgs), uint32_t(hbs), uint32_t(gaps),
                        uint32_t(missing), uint32_t(resets), uint32_t(bad), uint32_t(mismatches)};
-      g_log.event_at(sl ? sl->t : now_ns(), tp::kLogStats, kStatMd, expected, 0, 0, w, 8);
+      const uint64_t now = now_ns();  // taken before the last look at the queue, so it can't postdate one queued since
+      if (!sl) sl = rx.front();
+      g_log.event_at(sl ? sl->t : now, tp::kLogStats, kStatMd, expected, 0, 0, w, 8);
       last_stats = mono_ns();
     }
     if (!sl) continue;
