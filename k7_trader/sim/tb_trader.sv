@@ -39,7 +39,7 @@ module tb_trader #(parameter integer HLS = 0);   // 1: the HLS strategy core, 0:
         .rb_valid(rb_valid), .rb_data(rb_data), .rb_keep(rb_keep), .rb_last(rb_last), .rb_user(rb_user),
         .ot_valid(ot_valid), .ot_ready(ot_ready), .ot_data(ot_data), .ot_keep(ot_keep), .ot_last(ot_last),
         .link(1'b1), .uclk(uclk), .urst(urst), .req(req), .we(we), .addr(addr), .wdata(wdata),
-        .rdata(rdata));
+        .rdata(rdata), .log_dma_mode(1'b0), .log_dma_ready(), .log_dma_data(), .log_dma_take(1'b0));
 
     // ---------------- peer MAC (the exchange) ----------------
     reg  [63:0] p_td = 0;  reg [7:0] p_tk = 0;  reg p_tv = 0, p_tl = 0;  wire p_tr;
