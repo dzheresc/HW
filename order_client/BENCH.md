@@ -323,7 +323,8 @@ R3 ran the commands above with oec e08eda9 (`~/oec/bin-perf`), with the K7 trade
 | simcheck | FAIL (MD gap) | PASS | PASS |
 
 - **Pacing:** at 20k msg/s the send interval is p50 / p99 50.0 / 51.3 µs; the longest silence in flow.log is 0.19 ms: check_timeouts + prune every 100 ms.
-- **Tail:** 0.04% of responses take > 30 µs (both runs), max 169 µs at 20k and 231 µs at 5k. It isn't oec: flow kept sending every 50 µs while it waited, and the late responses came in one receive batch, 2-4 together. The exchange answered every request in ≤ 0.81 µs. So the delay is in the host receive path (NIC interrupt / NAPI). Not tried yet (root, host settings): interrupt moderation off (`ethtool -C ens6 adaptive-rx off rx-usecs 0`), and the IRQ placement below.
-- **IRQs:** ens6 (mlx4, 03:00.0) completion interrupts went to CPU 1 (mlx4-8, 1.31 M in the 20k run), CPU 7 (mlx4-3, 1.20 M) and **CPU 8** (mlx4-4, 1.24 M), about one interrupt per packet. CPU 8 is the sibling of flow's CPU 2. Moving mlx4-4 off CPU 8 (`/proc/irq/N/smp_affinity`, root) is the next thing to try for the tail.
+- **Tail:** 0.04% of responses take > 30 µs (both runs), max 169 µs at 20k and 231 µs at 5k. It isn't oec: flow kept sending every 50 µs while it waited, and the late responses came in one receive batch, 2-4 together. The exchange answered every request in ≤ 0.81 µs. So the delay is in the host receive path (NIC interrupt / NAPI).
+- **IRQs:** ens6 (mlx4, 03:00.0) completion interrupts went to CPU 1 (mlx4-8, 1.31 M in the 20k run), CPU 7 (mlx4-3, 1.20 M) and **CPU 8** (mlx4-4, 1.24 M), about one interrupt per packet. CPU 8 is the sibling of flow's CPU 2.
+- **Optional tuning, not applied** (decided 2026-11-30: with 0.04% of responses over 30 µs it isn't worth changing zlab's host settings). Both need root and change host settings, so ask the lead first: move mlx4-4 off CPU 8 (`/proc/irq/N/smp_affinity`), and turn interrupt moderation off (`ethtool -C ens6 adaptive-rx off rx-usecs 0`).
 - **Receive buffer:** 208 KB (rmem_max not raised) was enough: md's receiver thread never fell behind.
 

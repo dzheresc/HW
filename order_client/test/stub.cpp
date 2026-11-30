@@ -25,6 +25,7 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <tuple>
+#include <linux/sock_diag.h>
 #include <unistd.h>
 #include <vector>
 
@@ -165,6 +166,11 @@ int main(int argc, char** argv) {
   uint64_t last_md = now_ns();
   for (;;) {
     if (g_quit) {
+      // SO_RXQ_OVFL reports drops only with a later datagram; the socket's own total also has the last ones
+      uint32_t mi[SK_MEMINFO_VARS] = {};
+      socklen_t ml = sizeof mi;
+      if (getsockopt(oe_fd, SOL_SOCKET, SO_MEMINFO, mi, &ml) == 0 && mi[SK_MEMINFO_DROPS] > rx_drops)
+        rx_drops = mi[SK_MEMINFO_DROPS];
       printf("resting %zu\nrx_dropped %u\n", book.size(), rx_drops);
       fflush(stdout);
       return 0;

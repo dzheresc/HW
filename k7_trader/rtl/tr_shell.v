@@ -32,7 +32,12 @@ module tr_shell #(
     input  wire         req, we,
     input  wire [11:2]  addr,
     input  wire [31:0]  wdata,
-    output wire [31:0]  rdata                // valid the cycle after req
+    output wire [31:0]  rdata,               // valid the cycle after req
+    // uclk: tr_log's records for the log DMA (tr_logdma)
+    input  wire         log_dma_mode,
+    output wire         log_dma_ready,
+    output wire [511:0] log_dma_data,
+    input  wire         log_dma_take
 );
     `include "tr_defs.vh"
 
@@ -409,7 +414,8 @@ module tr_shell #(
         .kind_en(p_kind_en), .clr_v(clr_v), .clr_rec(clr_rec), .clr_busy(clr_busy), .drops(log_drops), .seq_last(log_seq),
         .uclk(uclk), .urst(urst),
         .rd_count(u_rd & (addr[8:2] == 7'h00)), .rd_data(u_rd & (addr[8:2] == 7'h01)),
-        .clear(u_clear), .rdata(log_rdata), .u_seq(u_seq), .u_drops(u_drops)
+        .clear(u_clear), .rdata(log_rdata), .u_seq(u_seq), .u_drops(u_drops),
+        .dma_mode(log_dma_mode), .dma_ready(log_dma_ready), .dma_data(log_dma_data), .dma_take(log_dma_take)
     );
 
     // counters -> uclk (snapshot)

@@ -24,7 +24,7 @@ HLS strategy core (bit-exact against the model); see its README.
 
 ## Design
 
-Built on `k7_link`, VERSION 0x00110000 (ID "K7PC"): PCIe Gen2 x4 (10ee:7022), BAR0 flash
+Built on `k7_link`, VERSION 0x00110001 (ID "K7PC"; 0x00110000 before the log DMA): PCIe Gen2 x4 (10ee:7022), BAR0 flash
 programmer and REBOOT, JTAG-to-AXI, both 10GBASE-R cages, and the k7_link BAR0 map, all
 unchanged. Port B is the k7_link responder (10.10.0.1). Port A (10.20.0.1, KU5P lane 1) carries the trader
 and keeps k7_link's SFP A MAC, 02:4B:37:00:00:6E: the exchange's reset MD destination for
@@ -48,6 +48,8 @@ SFP A TX <- MAC <- TX mux (orders first, whole frames) <- tr_tx <- kill gate <- 
 | `rtl/tr_rx.v` | MD / OE-response front end: parse, validate, realign, split into messages, seq / epoch tracking |
 | `rtl/tr_tx.v` | OE back end: one `'O'` per datagram, Ethernet / IPv4 / UDP / header built at once |
 | `rtl/tr_log.v` | log: per-source FIFOs, arbiter, log seq, 4096-record async FIFO, PIO read side |
+| `rtl/tr_regbus.v` | the register bus: PCIe target + JTAG-AXI bridge (PCIe first), registered once before it fans out; every access one cycle longer than k7_link's |
+| `rtl/tr_logdma.v`, `rtl/afifo.v` | log DMA (v2 transport, BAR0 0x100..0x17F): record serializer, k7_cap's ring writer; afifo from k7_cap |
 | `rtl/tr_t2t.v` | tick-to-trade min / max / count / sum and 32-bin histogram |
 | `rtl/tr_strat_stub.v` | strategy core stub |
 | `rtl/tr_lfifo.v`, `rtl/tr_defs.vh` | small FIFO; log record builder and event codes |
@@ -111,6 +113,14 @@ position limit). The stub
 handles one message at a time, with at least 5 cycles per message (3 of them pipeline for timing).
 
 ## Logging
+
+Transport: v1 PIO (LOG_COUNT / LOG_DATA, about 35k records/s at most), or the v2 log DMA into a ring of
+host hugepages, BAR0 0x100..0x17F, the contract in `ku5p_exchange/doc/logdma.md` (same on the KU5P).
+`rtl/tr_logdma.v` takes whole records from tr_log's FIFO while LDMA_CTRL.EN is set; the writer is
+k7_cap's cap_dma writer (posted MWr through a TX arbiter that gives MMIO completions priority).
+While the DMA is on or still busy, LOG_DATA reads return 0 and pop nothing. Reset: DMA off, PIO.
+ABORT (LDMA_CTRL[2]) and the keep-alive (LDMA_KA_MS, default 200 ms) stop the engine without a live
+ring host (logdma.md "Abort and keep-alive").
 
 Records follow `protocol.md` "Logging", with component 2 and port 0. Input message copies
 (0x04 MD in, 0x01 OE in) are taken when the core accepts the message. A datagram's header
@@ -208,8 +218,15 @@ LOG_DATA takes 32-bit reads only.
 ## Simulate, build
 
     numactl --cpunodebind=1 --membind=1 sh sim/run_sim.sh          # PASS
+    sh sim/run_logdma.sh                                           # PASS (log DMA, in Docker: see the script)
+    sh sim/run_regbus.sh                                           # PASS (register bus, in Docker)
     ./timed_build.sh k7_trader 2024.2 1 upgrade_ip build           # from the HW root: build/top.bit, top.bin
     TRADER_PORT=B ./timed_build.sh k7_trader 2024.2 1 build        # the trader on SFP B (zlab ens6d1)
+
+The build stops before `write_bitstream` (and has already deleted the previous build's top.bit/bin/ltx)
+when bus skew or any timing constraint fails: setup, hold, recovery/removal or pulse width. `ALLOW_TIMING_FAIL=1`
+(exactly `1`, bring-up only) writes the bitstream anyway; the log says so on a WARNING line and on
+`BUILD DONE ... TIMING FAILED (overridden)`.
 
 `sim/tb_trader.sv` runs trader_port + tr_shell against a peer MAC. It covers an ARP reply; `'Q'`
 -> order with every byte and the IP checksum checked; position from a fill; buy and sell;
@@ -217,6 +234,27 @@ no-edge; an OE duplicate dropped; gap -> unknown top (a parameter write must not
 version, bad length and fragment drops; epoch change; kill; the position limit; all counters,
 the tick-to-trade stats and histogram; and the log (seq without gaps, each header before its
 first message, all kinds present, PCIe writes logged, a stats record).
+
+`sim/tb_regbus.sv` runs tr_regbus with the real pcie_pio (MRd/MWr TLPs), an AXI-Lite master, spi_regs,
+tr_logdma and a tr_shell stand-in: readback over both masters, 200 + 200 random accesses from both at
+once against a model, every PCIe request acked exactly once 2 cycles after pcie_pio's strobe (mutants:
+the old one-cycle PCIe or AXI ack both fail it).
+
+`sim/tb_logdma.sv` runs tr_log + tr_logdma with a host memory model and a consumer that follows
+the logdma.md polling contract: every record once, in order, intact; head writebacks only over written
+data and in whole records; TLPs <= MPS, never across an MPS boundary (MPS 128 and 256, 3DW and 4DW);
+ring wrap; a slow host (ring full, stalls, FIFO drops = log seq gaps + tail, no overwrite); EN = 0
+drains and PIO continues without a gap; LOG_DATA off in DMA mode; LOG_CLEAR during DMA; RESET
+ignored while busy; bus master off; TIMEOUT 1 with a trickle; ABORT in the middle of a TLP (the TLP
+finished, nothing after it, held records = LDMA_ABORT_RECS = gaps, EN blocked until RESET); the
+keep-alive (no expiry while the host writes TAIL, abort ~1 ms after it stops); restart after an
+abort; double LOG_CLEAR (DMA and PIO); 80 stop / restart cycles with PIO in between; a head across
+2^32 (a sim-only preload of the engine's head), with a fast and with a slow host (the ring full
+across the 32-bit wrap). Each of these mutants fails it: no whole-record rounding, no ring-space check, PIO not gated,
+EN = 0 stopping the writer at once, a double pop, an abort that cuts a TLP, no abort count, a
+keep-alive not restarted by TAIL, EN accepted after an abort, no stray-marker drop, PIO allowed
+while only BUSY, LOG_COUNT counting markers, HEAD_HI latched on the wrong read, a ring-space check
+that isn't modulo 2^32.
 
 Load (phase 5, volatile over JTAG; tell R3 first): as k7_link, `program.tcl` with
 `build/top.bit`. With more than one JTAG cable on the hw_server (oldgamer has one per card), set

@@ -48,6 +48,11 @@ responder (as in k7_link). License-free: GT wizard + open-source PCS and MAC (ve
   LEDs: LED6 = QPLL0 lock, LED7 = any lane with block lock.
 - `clock_groups.tcl`: the asynchronous clock groups, sourced after `synth_design` (the GT user
   clocks don't exist while the XDC is read during synthesis, so groups set there come out empty).
+- `eth_cdc.tcl`: the shared verilog-ethernet CDC constraints (byte-identical to ku5p_exchange's and
+  k7_trader's, sha256 c249a81f...): set_bus_skew on every axis_async_fifo pointer crossing, found by
+  its synchronizer registers, sourced after `clock_groups.tcl`. build.tcl writes `bus_skew.rpt`,
+  `cdc.rpt` and `exceptions_ignored.rpt` and fails on a violated bus skew, on a constraint without
+  paths, or when no bus skew constraint is met at all.
 - `host/qsfp10g.cpp`: `status [-w N]`, `reset [lane mask]`, `rxpol`, `txpol`, `loopback`, `diff`,
   `lpmode`, `modreset`, `ip LANE A.B.C.D`, `mac LANE XX:..`, `lat [-n N] [-l LEN] [-g GAP_NS] [-t TIMEOUT_US]`,
   `lat show|stop`, `raw`.
