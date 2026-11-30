@@ -7,6 +7,10 @@
 //       2 TX + RX reset done (A and B)  3 SFP A block lock
 //       4 SFP B block lock              5 heartbeat from the TX PCS clock (156.25 MHz avg)
 // JTAG: status_vio (read_status.tcl).
+// GT RX lock recovery: rx_lock_wd.v per cage (eth_phy_10g's RX reset request and a 100 ms no-lock
+// backstop restart that cage's RX through the wizard's RX FSM; after 8 of them without a stable lock,
+// and if the wizard's DFE hold may be set, rx_wd_esc pulses its soft_reset_rx_in, at most every 10 s;
+// counts on `rxwd`).
 // In k7_nic this is a submodule of top.v; status also goes out (clk domain) for the
 // PCIe BAR0 registers. `stat` and `rates` are valid in the clk domain; `rates_tgl`
 // flips on the clk edge where the per-second rates update (they then hold for 1 s).
@@ -23,7 +27,8 @@ module eth10g (
     output wire       sfp_a_tx_disable,
     input  wire       sfp_b_rx_p, sfp_b_rx_n,
     output wire       sfp_b_tx_p, sfp_b_tx_n,
-    output wire       sfp_b_tx_disable
+    output wire       sfp_b_tx_disable,
+    output reg  [47:0] rxwd = 48'd0   // clk domain, Gray-coded bytes {escalations B, A, restarts B, A, retries B, A}
 );
     // ---------------- power-on reset (~10 ms) + VIO controls ----------------
     reg [19:0] por_cnt = 0;
@@ -80,16 +85,27 @@ module eth10g (
     wire [1:0]  rxusrclk, rxusrclk2, rxclk2_raw;
     wire [63:0] rxdata0, rxdata1, txdata0, txdata1;
     wire [1:0]  block_lock;
+    // rx_lock_wd (per channel, below) drives the wizard's data_valid: block lock synchronised into clk,
+    // held low for 150 us when the watchdog fires, which makes the wizard's RX FSM restart that channel's
+    // RX (GTRXRESET + RX MMCM reset, no QPLL reset); see rx_lock_wd.v
+    wire [1:0]  wd_dv;
+    wire [7:0]  wd_retries [0:1];
+    wire [7:0]  wd_restarts [0:1];
+    // escalation (rx_wd_esc, below): soft_reset_rx_in restarts both RX FSMs (clears the DFE holds); TX and
+    // the QPLL stay on `reset` only
+    wire [1:0]  esc_req, esc_ack;
+    wire        esc_rst;
+    wire [7:0]  esc_a, esc_b;
 
     gtx10g u_gt (
-        .sysclk_in(clk), .soft_reset_tx_in(reset), .soft_reset_rx_in(reset),
+        .sysclk_in(clk), .soft_reset_tx_in(reset), .soft_reset_rx_in(reset | esc_rst),
         .dont_reset_on_data_error_in(1'b0),
         .gt0_tx_fsm_reset_done_out(tx_fsm_done[0]), .gt0_rx_fsm_reset_done_out(rx_fsm_done[0]),
-        .gt0_data_valid_in(block_lock[0]),
+        .gt0_data_valid_in(wd_dv[0]),
         .gt0_tx_mmcm_lock_in(tx_mmcm_locked), .gt0_tx_mmcm_reset_out(),
         .gt0_rx_mmcm_lock_in(rx_mmcm_locked[0]), .gt0_rx_mmcm_reset_out(rx_mmcm_rst[0]),
         .gt1_tx_fsm_reset_done_out(tx_fsm_done[1]), .gt1_rx_fsm_reset_done_out(rx_fsm_done[1]),
-        .gt1_data_valid_in(block_lock[1]),
+        .gt1_data_valid_in(wd_dv[1]),
         .gt1_tx_mmcm_lock_in(tx_mmcm_locked), .gt1_tx_mmcm_reset_out(),
         .gt1_rx_mmcm_lock_in(rx_mmcm_locked[1]), .gt1_rx_mmcm_reset_out(rx_mmcm_rst[1]),
 
@@ -212,7 +228,7 @@ module eth10g (
         always @(posedge rxusrclk2[g]) rx_word <= bitrev_rx_s[1] ? rev64(rxw[g]) : rxw[g];
 
         wire [65:0] rx_blk;
-        wire        rx_valid, bitslip;
+        wire        rx_valid, bitslip, phy_rx_reset_req;
         reg         bitslip_d = 1'b0;
         always @(posedge rxusrclk2[g]) bitslip_d <= bitslip;
         gearbox_rx u_gbrx (.clk(rxusrclk2[g]), .rst(rx_gb_rst), .word(rx_word),
@@ -233,14 +249,23 @@ module eth10g (
             .xgmii_rxd(xgmii_rxd[g]), .xgmii_rxc(xgmii_rxc[g]),
             .serdes_tx_data(tx_data), .serdes_tx_hdr(tx_hdr),
             .serdes_rx_data(rx_blk[65:2]), .serdes_rx_hdr(rx_blk[1:0]),
-            .serdes_rx_bitslip(bitslip), .serdes_rx_reset_req(),
+            .serdes_rx_bitslip(bitslip), .serdes_rx_reset_req(phy_rx_reset_req),
             .tx_bad_block(), .rx_error_count(rx_errs[g][6:0]), .rx_bad_block(),
             .rx_sequence_error(), .rx_block_lock(block_lock[g]), .rx_high_ber(high_ber[g]),
             .rx_status(rx_status_w[g]),
             .cfg_tx_prbs31_enable(1'b0), .cfg_rx_prbs31_enable(1'b0)
         );
         assign rx_errs[g][7] = 1'b0;
+
+        rx_lock_wd u_wd (.freerun(clk), .rxclk(rx_pcs_clk[g]), .rx_rst(rx_pcs_rst), .reset_req(phy_rx_reset_req),
+            .block_lock(block_lock[g]), .gt_restart(rx_mmcm_rst[g]), .data_valid(wd_dv[g]),
+            .retries_gray(wd_retries[g]), .restarts_gray(wd_restarts[g]),
+            .esc_req(esc_req[g]), .esc_ack(esc_ack[g]), .soft_rx(reset | esc_rst));
     end endgenerate
+    rx_wd_esc u_esc (.freerun(clk), .req(esc_req), .ack(esc_ack), .soft_reset_rx(esc_rst),
+        .esc_gray_a(esc_a), .esc_gray_b(esc_b));
+    // one register for the Gray counts as they leave for the register clock (set_bus_skew in top.xdc)
+    always @(posedge clk) rxwd <= {esc_b, esc_a, wd_restarts[1], wd_restarts[0], wd_retries[1], wd_retries[0]};
 
     // ---------------- RX classification (per channel, PCS clock domain) ----------------
     function is_lf; input [63:0] d; input [7:0] c;

@@ -20,6 +20,13 @@
 //   0x024..0x040 ETH rates RO, updated once a second: 0x024 TX PCS clock Hz, 0x028 SFP A RX
 //                      PCS clock Hz, 0x02C/0x030/0x034 SFP A idle / local fault / remote fault
 //                      words per second, 0x038/0x03C/0x040 the same for SFP B
+//   0x044 ETH_RXWD RO  GT RX restarts per SFP (eth10g.v, rx_lock_wd.v), each saturating at 255:
+//                      [7:0] A, [15:8] B by the lock watchdog (PHY RX reset request, or 100 ms
+//                      without a block-lock heartbeat); [23:16] A, [31:24] B all full RX restarts by
+//                      the GT wizard's RX FSM (bring-up, its own 100 us no-lock retries, the watchdog's)
+//   0x048 ETH_RXESC RO [7:0] A, [15:8] B: watchdog escalations to the wizard's soft_reset_rx (8 firings
+//                      without a stable lock; restarts both cages' RX, clears the DFE holds; at most one
+//                      per 10 s), counted for the cage(s) that asked, saturating at 255
 //   0x400..0x7FC TXBUF RW  bytes to send, byte i at word i/4 bits [8*(i%4)+:8]
 //   0x800..0xBFC RXBUF RO  bytes received, same layout
 // SPI mode 0, MSB first, MOSI on D0, MISO on D1, D2/D3 (WP#/HOLD#) held high.
@@ -38,6 +45,7 @@ module spi_regs (
   input  wire [31:0] link_status,
   input  wire [31:0] eth_stat,
   input  wire [255:0] eth_rates,
+  input  wire [47:0] eth_rxwd,      // eth10g clk domain, six Gray-coded bytes: synchronised here
 
   output reg         spi_sck,
   output reg         spi_cs_n,
@@ -69,6 +77,19 @@ module spi_regs (
 
   assign busy_o = busy | ~init_done;
 
+  // ETH_RXWD / ETH_RXESC: 2-flop sync of the Gray counts (set_bus_skew in top.xdc), then decode per byte
+  (* ASYNC_REG = "TRUE" *) reg [47:0] rxwd_s1 = 48'd0, rxwd_s2 = 48'd0;
+  reg [47:0] rxwd_bin = 48'd0;
+  function [7:0] g2b(input [7:0] x);
+    integer i; begin g2b[7] = x[7]; for (i = 6; i >= 0; i = i - 1) g2b[i] = g2b[i+1] ^ x[i]; end
+  endfunction
+  always @(posedge clk) begin
+    rxwd_s1  <= eth_rxwd;
+    rxwd_s2  <= rxwd_s1;
+    rxwd_bin <= {g2b(rxwd_s2[47:40]), g2b(rxwd_s2[39:32]), g2b(rxwd_s2[31:24]), g2b(rxwd_s2[23:16]),
+                 g2b(rxwd_s2[15:8]), g2b(rxwd_s2[7:0])};
+  end
+
   // register reads / writes
   always @(posedge clk) begin
     ack <= req;
@@ -86,6 +107,8 @@ module spi_regs (
           8'h08: rdata <= eth_stat;
           8'h09, 8'h0A, 8'h0B, 8'h0C, 8'h0D, 8'h0E, 8'h0F, 8'h10:
                  rdata <= eth_rates[32*(addr[9:2]-8'h09) +: 32];
+          8'h11: rdata <= rxwd_bin[31:0];
+          8'h12: rdata <= {16'd0, rxwd_bin[47:32]};
           8'h3F: rdata <= 32'h52425431;   // REBOOT signature "RBT1"
           default: rdata <= 32'd0;
         endcase

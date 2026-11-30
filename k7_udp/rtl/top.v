@@ -194,6 +194,7 @@ module top (
   // ---------------- 10GBASE-R on both SFP cages ----------------
   wire [5:0]   eth_led;
   wire [31:0]  eth_stat;
+  wire [47:0]  eth_rxwd;      // GT RX restart counts (eth10g clk, Gray), ETH_RXWD 0x044, ETH_RXESC 0x048
   wire [255:0] eth_rates;
   wire         eth_rates_tgl;
   wire         tx_pcs_clk, tx_pcs_rst, rx_pcs_clk_a, rx_pcs_rst_a;
@@ -212,7 +213,7 @@ module top (
     .tx_pcs_clk_o(tx_pcs_clk), .tx_pcs_rst_o(tx_pcs_rst),
     .xgmii_txd_a(xgmii_txd_a), .xgmii_txc_a(xgmii_txc_a),
     .rx_pcs_clk_a(rx_pcs_clk_a), .rx_pcs_rst_a(rx_pcs_rst_a),
-    .xgmii_rxd_a(xgmii_rxd_a), .xgmii_rxc_a(xgmii_rxc_a)
+    .xgmii_rxd_a(xgmii_rxd_a), .xgmii_rxc_a(xgmii_rxc_a), .rxwd(eth_rxwd)
   );
 
   // ---------------- UDP counter sender on SFP A ----------------
@@ -269,7 +270,7 @@ module top (
     .clk(user_clk), .rst(por),
     .req(r_req), .we(r_we), .addr(r_addr), .wdata(r_wdata), .ack(bus_ack), .rdata(spi_rdata),
     .link_status(link_status),
-    .eth_stat(eth_stat_s2), .eth_rates(eth_rates_u),
+    .eth_stat(eth_stat_s2), .eth_rates(eth_rates_u), .eth_rxwd(eth_rxwd),
     .spi_sck(spi_sck), .spi_cs_n(spi_cs_n), .spi_mosi(spi_mosi), .spi_miso(spi_miso), .busy_o(spi_busy)
   );
 
