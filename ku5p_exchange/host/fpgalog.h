@@ -750,7 +750,7 @@ struct StdoutWriter {
 
 struct Options {
   std::string bdf, out, fake_bar, fake_fifo;
-  bool decode = false, follow = false, quiet = false, clear = false, stats = false;
+  bool decode = false, follow = false, quiet = false, clear = false, stats = false, strict = false;
   int enable = -1;  // LOG_CTRL enable mask to write (-1 = leave)
   int expect_major = -1;
   uint32_t batch = 256, visible = 0, drop_every = 0, preload = 0;
@@ -772,6 +772,7 @@ inline void usage(const Target& t) {
                "  -o FILE       append raw 64-byte records to FILE (default: decode to stdout)\n"
                "  --decode      also decode to stdout when -o is given\n"
                "  --follow      keep polling until Ctrl-C / --duration (default: drain once and exit)\n"
+               "  --strict      records dropped before the drainer started also give rc 1\n"
                "  --batch N     PIO: at most N records per LOG_COUNT read (256)\n"
                "  --transport T auto (default: DMA if the card has it, else PIO) | pio | dma\n"
                "  --ring-mb N   DMA ring size, 2..128 MB, even (16); root, hugepages, no IOMMU\n"
@@ -1150,6 +1151,7 @@ inline int run(const Target& t, int argc, char** argv) {
       else if (a == "-o") { const char* v = val(); if (!v) die("-o needs a file"); o.out = v; }
       else if (a == "--decode") o.decode = true;
       else if (a == "--follow") o.follow = true;
+      else if (a == "--strict") o.strict = true;
       else if (a == "--quiet" || a == "-q") o.quiet = true;
       else if (a == "--list") list = true;
       else if (a == "--clear") o.clear = true;
@@ -1479,7 +1481,7 @@ inline int run(const Target& t, int argc, char** argv) {
     uint32_t drops1 = bar->rd(R_LOG_DROPS);
     if (drops1 < drops_base) drops_base = 0;  // zeroed by a LOG_CLEAR whose record we did not see
     uint32_t new_drops = drops1 - drops_base;
-    bool inexact = gaps || tail_lost || new_drops;
+    bool inexact = gaps || tail_lost || new_drops || (o.strict && pre_lost + tail_pre);
     if (!o.quiet || inexact)
       std::fprintf(stderr,
                    "%s: %llu records in %.2f s, log_seq gaps %llu (%llu lost), LOG_CLEAR gaps %llu, lost after the "
@@ -1490,7 +1492,8 @@ inline int run(const Target& t, int argc, char** argv) {
                    other_comp ? ", WARNING records of another component" : "", inexact ? " -- replay is not exact" : "");
     if (pre_lost + tail_pre)
       std::fprintf(stderr, "%s: %llu records were dropped before this drainer started (idle backlog: FIFO full; "
-                   "LOG_DROPS %u at start): not counted as loss\n", t.tool, (unsigned long long)(pre_lost + tail_pre), drops0);
+                   "LOG_DROPS %u at start): %s\n", t.tool, (unsigned long long)(pre_lost + tail_pre), drops0,
+                   o.strict ? "counted as loss (--strict)" : "not counted as loss (--strict counts them)");
     if (markers && !o.quiet) std::fprintf(stderr, "%s: %llu LOG_CLEAR marker records skipped\n", t.tool, (unsigned long long)markers);
     if (out_error) {
       std::fprintf(stderr, "%s: output error (%s): stopped\n", t.tool,

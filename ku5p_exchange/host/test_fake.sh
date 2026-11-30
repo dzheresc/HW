@@ -124,6 +124,12 @@ if [ $rc = 0 ] && [ $rc2 = 0 ] && cmp -s expect3 raw4b && cmp -s expect3 draw4b 
    && grep -q "$((N / 100)) records were dropped before this drainer started" <<< "$out2" && ! grep -q WARNING <<< "$out2"; then
   pass "pre-start backlog drops ($((N / 100))): own line, LOG_DROPS at start, rc 0 (PIO and DMA)"
 else fail "pre-start gaps" "rc $rc/$rc2: $(tail -2 <<< "$out") | $(tail -2 <<< "$out2")"; fi
+# --strict: the same backlog counts as loss (rc 1), for scripts that look at the exit code only
+mkbar bar4s $ID $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 30 "$TOOL" --fake-bar bar4s --fake-fifo recs --fake-drop-every 100 --fake-preload $N --strict -o raw4s 2>&1); rc=$?
+if [ $rc = 1 ] && cmp -s expect3 raw4s && grep -q "$((N / 100)) records were dropped before this drainer started.*counted as loss (--strict)" <<< "$out"; then
+  pass "--strict: pre-start drops count as loss (rc 1)"
+else fail "--strict" "rc $rc: $(grep -E 'before this|records in' <<< "$out")"; fi
 # a backlog with drops, and more drops while draining: the pre-start part is still not loss, the rest is (rc 1)
 mkbar bar4c $ID $(printf '0x%04x0003' $MAJOR)
 out=$(timeout 30 "$TOOL" --fake-bar bar4c --fake-fifo recs --fake-drop-every 100 --fake-preload 5000 --fake-visible 50 --follow --duration 1.5 --interval-us 10 -o raw4c 2>&1); rc=$?
