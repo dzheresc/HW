@@ -208,3 +208,15 @@ packaged IP (ip_repo_paths, `match_engine_0`) and fails if build/top.bin is larg
 update slot (v2 layout, golden = ku5p_pcie: 0x500000-0xFFFFFF, 11534336 bytes). The first full build
 (pre-fix, 2026-11-30) was 10094904 B: 66.2k LUT (30.5 %), 106k FF (24.5 %), 110 BRAM, 24 URAM, WNS +0.168 ns;
 it did not fit the v1 slot (9961472 B), which is why the golden moved to ku5p_pcie.
+
+## Build results
+
+**b226b23** (2026-11-30, Vivado 2024.2 (v2024.2.2), `timed_build.sh`, 59 min):
+
+| Item | Result |
+| --- | --- |
+| Timing | WNS +0.220 ns, WHS +0.011 ns, all constraints met |
+| Bus skew | 42 paths MET, 0 violated |
+| eth_cdc | 12 axis_async_fifo + 4 same-clock (16 by cell type), 16 bus-skew constraints |
+| top.bin | 10,679,504 B (fits the 11,534,336 B v2 update slot) |
+| top.bit sha256 | `b98665f55db5248a3d5f85ec7cd2771a5ff918eeee8248487da8a6f3b3174018` |
