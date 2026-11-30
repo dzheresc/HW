@@ -201,10 +201,11 @@ header; needs the packaged HLS IP for tb_ex and tb_model):
   above 4 GB), MPS 256 and 128: every TLP's address, size, MPS boundary and no-overwrite against TAIL,
   head writebacks (= data bytes sent before them), ring records byte-identical to what was pushed with
   log_seq gaps = LOG_DROPS, many ring passes with random RQ backpressure, a stalled host (ring full,
-  STATUS[3], STALLS, FIFO drops), LOG_DATA 0 while EN, EN = 0 drain / final head / HEAD register, PIO
-  continuing at the next log_seq, LOG_CLEAR during DMA (no marker in the ring). PASS; mutants (no flow
-  control, no MPS boundary, DMA port open during a LOG_CLEAR drain, PIO not gated, no block wrap) each
-  FAIL.
+  STATUS[3], STALLS, FIFO drops), LOG_DATA 0 while EN and while BUSY after EN = 0, EN toggled every 80
+  cycles under traffic (no loss, no duplicate), EN = 0 drain / final head / HEAD register, PIO continuing
+  at the next log_seq, two back-to-back LOG_CLEARs in PIO and in DMA mode (the second marker is dropped,
+  never read or sent). PASS; mutants (no flow control, no MPS boundary, DMA port open during a LOG_CLEAR
+  drain, PIO not gated, PIO gated by EN only, stray marker not dropped, no block wrap) each FAIL.
 - `tb_front`: ex_rx x2 + ex_merge with frames at the MAC tap: every drop code (0x0110..0x0116) and its
   record, sessions (heartbeat creation, reuse, the 17th key), the whole-datagram FIFO-full drop, CTRL, the
   CLEAR hold and the renumbering at the epoch beat, the RX timestamp. PASS.

@@ -201,6 +201,25 @@ module tb_logdma;
         end
     endtask
 
+    // two LOG_CLEARs back to back (user side, then the core side's two marker + record pairs): the drain
+    // ends at the first marker, the second marker must be dropped, never read or sent to the ring
+    task double_clear;
+        begin
+            @(negedge uclk); clear = 1; @(negedge uclk); clear = 0; @(negedge uclk); clear = 1; @(negedge uclk); clear = 0;
+            repeat (20) @(negedge clk);
+            repeat (2) begin
+                @(negedge clk); clr_v = 1; clr_rec = lrec(K_STATE, 2'd0, S_PCIE_WRITE, 16'd0, 32'hE0C, 16'd0, 32'h80000000 | 32'h1FF, 256'd0);
+                @(negedge clk); clr_v = 0;  repeat (10) @(negedge clk);
+            end
+        end
+    endtask
+    task pio_rec(output reg [511:0] r);
+        integer k;
+        for (k = 0; k < 16; k = k + 1) begin
+            @(negedge uclk); rd_data = 1; @(negedge uclk); rd_data = 0; @(negedge uclk); r[32*k +: 32] = log_rdata;
+            repeat (3) @(negedge uclk);       // >= 5 cycles between register accesses, as on the bus
+        end
+    endtask
     initial begin
         repeat (20) @(negedge clk); rst = 0; repeat (40) @(negedge clk);
         rd(12'h17C, v);  if (v != 32'h4C444D41) fail("LDMA_ID");
@@ -214,6 +233,17 @@ module tb_logdma;
             rq_bp = 30;  pgap = 3;  ptarget = npush + 3000;
             run_until(3000, 2000);
             if (nrec != 3000 || drops != 0) fail($sformatf("steady: %0d records, %0d drops", nrec, drops));
+            // EN stop / restart every 80 cycles while records flow (EN = 0 drains, EN = 1 resumes): no loss,
+            // no duplicate, seq contiguous (check_rec), every record still delivered
+            pgap = 2;  ptarget = npush + 1500;
+            for (i = 0; i < 200; i = i + 1) begin
+                t0 = $time;  wr(12'h100, i % 2);
+                consume(8);
+                while ($time - t0 < 80 * 4) @(negedge uclk);
+            end
+            wr(12'h100, 32'd1);
+            run_until(4500, 2000);
+            if (nrec != 4500 || drops != 0) fail($sformatf("EN stop/restart: %0d records, %0d drops", nrec, drops));
             // LOG_DATA returns 0 while EN, with records waiting in the FIFO (host paused)
             pgap = 0;  ptarget = npush + 300;  repeat (3000) @(negedge uclk);
             @(negedge uclk); rd_count = 1; @(negedge uclk); rd_count = 0;
@@ -225,14 +255,21 @@ module tb_logdma;
             rd(12'h104, v);  if (!v[3]) fail("STATUS[3] (waiting for ring space) not set while stalled");
             rd(12'h140, v);  if (v == 0) fail("STALLS 0 after a stall");
             if (drops == 0) fail("no drops with the host stalled");
-            run_until(9300, 4000);
+            // EN = 0 with the ring full: BUSY stays (records in the engine), PIO must still not read
+            wr(12'h100, 32'd0);
+            rd(12'h104, v);  if (v[0] || !v[1]) fail($sformatf("STATUS %h after EN = 0 with a full ring (want EN 0, BUSY 1)", v));
+            @(negedge uclk); rd_count = 1; @(negedge uclk); rd_count = 0;
+            @(negedge uclk); rd_data = 1; @(negedge uclk); rd_data = 0; @(negedge uclk);
+            if (log_rdata != 0) fail("LOG_DATA not 0 while BUSY (EN = 0)");
+            wr(12'h100, 32'd1);
+            run_until(10800, 4000);
             // the drops are the last pushes of the burst: their seq gap shows at the next record
             pgap = 3;  ptarget = npush + 10;
-            run_until(9310, 1000);
+            run_until(10810, 1000);
             $display("phase %0d (MPS %0d): %0d records, LOG_DROPS %0d, seq gaps %0d, %0d TLPs, %0d head writebacks",
                      phase, mps ? 256 : 128, nrec, drops, gaps, n_tlp, n_stat);
             if (gaps != drops) fail($sformatf("seq gaps %0d != LOG_DROPS %0d", gaps, drops));
-            if (nrec + drops != 9310) fail($sformatf("received %0d + dropped %0d != pushed 9310", nrec, drops));
+            if (nrec + drops != 10810) fail($sformatf("received %0d + dropped %0d != pushed 10810", nrec, drops));
             // 3: stop (drain), HEAD, then PIO continues at the next seq
             stop_and_check;
             ptarget = npush + 3;  repeat (2000) @(negedge uclk);
@@ -240,42 +277,42 @@ module tb_logdma;
                 reg [511:0] r;  integer k;
                 @(negedge uclk); rd_count = 1; @(negedge uclk); rd_count = 0; @(negedge uclk);
                 if (log_rdata != 3) fail($sformatf("LOG_COUNT %0d after stop, want 3", log_rdata));
-                for (k = 0; k < 16; k = k + 1) begin
-                    @(negedge uclk); rd_data = 1; @(negedge uclk); rd_data = 0; @(negedge uclk); r[32*k +: 32] = log_rdata;
-                end
+                pio_rec(r);
                 if (r[159:128] != last_seq + 1) fail($sformatf("PIO seq %0d, want %0d", r[159:128], last_seq + 1));
                 if (r[255:224] != last_tag + 1) fail("PIO record is not the next one");
-                for (k = 0; k < 2; k = k + 1) begin   // drain the other two by PIO
-                    repeat (16) begin @(negedge uclk); rd_data = 1; @(negedge uclk); rd_data = 0; end
+                for (k = 0; k < 2; k = k + 1) pio_rec(r);   // drain the other two by PIO
+            end
+            // reset the ex_log drop counter between phases with two back-to-back LOG_CLEARs, in PIO mode:
+            // the two LOG_CLEAR records come out, the second marker never does
+            double_clear;  repeat (200) @(negedge uclk);
+            begin : drain_pio
+                reg [511:0] r;  integer k;
+                @(negedge uclk); rd_count = 1; @(negedge uclk); rd_count = 0; @(negedge uclk);
+                if (log_rdata != 2) fail($sformatf("LOG_COUNT %0d after two LOG_CLEARs, want 2", log_rdata));
+                for (k = 0; k < 2; k = k + 1) begin
+                    pio_rec(r);
+                    if (r[79:72] == 8'hFF) fail("PIO read a LOG_CLEAR marker");
+                    else if (r[79:72] != K_STATE || r[111:96] != S_PCIE_WRITE) fail("PIO: not the LOG_CLEAR record");
                 end
+                pio_rec(r);  if (r != 0) fail("PIO: a third record after two LOG_CLEARs");
             end
-            // reset the ex_log drop counter between phases with LOG_CLEAR (also tests it, in PIO mode)
-            @(negedge uclk); clear = 1; @(negedge uclk); clear = 0;
-            @(negedge clk); clr_v = 1; clr_rec = lrec(K_STATE, 2'd0, S_PCIE_WRITE, 16'd0, 32'hE0C, 16'd0, 32'h80000000 | 32'h1FF, 256'd0);
-            @(negedge clk); clr_v = 0;  repeat (200) @(negedge uclk);
-            begin : drain_pio  // the LOG_CLEAR record
-                integer k;  for (k = 0; k < 16; k = k + 1) begin @(negedge uclk); rd_data = 1; @(negedge uclk); rd_data = 0; end
-            end
-            last_seq = last_seq + 1; last_tag = npush - 1;
+            last_seq = last_seq + 2; last_tag = npush - 1;
         end
         // 4: LOG_CLEAR while the DMA runs
         mps = 2'd1;  nrec = 0;  clr_mode = 1;  n_clr = 0;  last_tag = npush - 1;
         setup;
         pgap = 1;  ptarget = npush + 2000;
         repeat (3000) begin consume(4); @(negedge uclk); end
-        @(negedge uclk); clear = 1; @(negedge uclk); clear = 0;
-        repeat (20) @(negedge clk);
-        @(negedge clk); clr_v = 1; clr_rec = lrec(K_STATE, 2'd0, S_PCIE_WRITE, 16'd0, 32'hE0C, 16'd0, 32'h80000000 | 32'h1FF, 256'd0);
-        @(negedge clk); clr_v = 0;
+        double_clear;
         t0 = $time;
         while (npush < ptarget || lg.n_wr_u != lg.n_rd || T < stat_h) begin
             consume(16); repeat (8) @(negedge uclk); if ($time - t0 > 2000000) break;
         end
         stop_and_check;
-        if (n_clr != 1) fail($sformatf("%0d LOG_CLEAR records in the ring, want 1", n_clr));
-        $display("phase 2 (LOG_CLEAR during DMA): %0d records incl. the LOG_CLEAR record, last tag %0d of %0d", nrec, last_tag, npush - 1);
+        if (n_clr != 2) fail($sformatf("%0d LOG_CLEAR records in the ring, want 2", n_clr));
+        $display("phase 2 (two LOG_CLEARs during DMA): %0d records incl. the LOG_CLEAR records, last tag %0d of %0d", nrec, last_tag, npush - 1);
         if (last_tag != npush - 1) fail("records after the clear missing");
-        if (!err) $display("PASS logdma: MPS 256 and 128, wrap, backpressure drops, drain/stop, PIO fallback, LOG_CLEAR");
+        if (!err) $display("PASS logdma: MPS 256 and 128, wrap, EN stop/restart every 80 cycles, backpressure drops, PIO off while BUSY, drain/stop, PIO fallback, back-to-back LOG_CLEARs");
         $finish;
     end
     initial begin #20ms; $display("FAIL timeout"); $finish; end
