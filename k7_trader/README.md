@@ -236,9 +236,11 @@ drains and PIO continues without a gap; LOG_DATA off in DMA mode; LOG_CLEAR duri
 ignored while busy; bus master off; TIMEOUT 1 with a trickle; ABORT in the middle of a TLP (the TLP
 finished, nothing after it, held records = LDMA_ABORT_RECS = gaps, EN blocked until RESET); the
 keep-alive (no expiry while the host writes TAIL, abort ~1 ms after it stops); restart after an
-abort. Each of these mutants fails it: no whole-record rounding, no ring-space check, PIO not gated,
+abort; double LOG_CLEAR (DMA and PIO); 80 stop / restart cycles with PIO in between; a head across
+2^32 (a sim-only preload of the engine's head). Each of these mutants fails it: no whole-record rounding, no ring-space check, PIO not gated,
 EN = 0 stopping the writer at once, a double pop, an abort that cuts a TLP, no abort count, a
-keep-alive not restarted by TAIL, EN accepted after an abort.
+keep-alive not restarted by TAIL, EN accepted after an abort, no stray-marker drop, PIO allowed
+while only BUSY, LOG_COUNT counting markers, HEAD_HI latched on the wrong read.
 
 Load (phase 5, volatile over JTAG; tell R3 first): as k7_link, `program.tcl` with
 `build/top.bit`. With more than one JTAG cable on the hw_server (oldgamer has one per card), set
