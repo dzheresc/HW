@@ -126,8 +126,8 @@ Interface, as R3's shell expects it (`k7_trader/README.md` "Strategy core interf
 | `prm` | axis 48 | `[7:0]` id, `[15:8]` sym, `[47:16]` raw value (the core clamps). The shell's FIFO is 8 deep. A parameter write goes before a waiting input |
 | `orders` | axis 289 | `'O'` message, `[287:256]` aux, `[288]` auxv (1 when a market input fired it) |
 | `log` | axis 512 | record with ts, component and log_seq left 0 |
-| `ev` | **ap_fifo** 4 | one beat per evaluation. The shell's `ev_v` is `ev_write` and `ev_code` is `ev_din`; tie `ev_full_n` high |
-| `now_ns`, `now_ms` | ap_none 64 | levels, latched once per event. `now_ms` is the shell's exact counter, so no divider is needed |
+| `ev` | **axis** 8 (registered) | one beat per evaluation. The shell's `ev_v` is `ev_TVALID` and `ev_code` is `ev_TDATA[3:0]`; tie `ev_TREADY` high (changed from ap_fifo in v0.1: its full_n → din path was combinational) |
+| `now_ns`, `now_ms` | ap_none 64, **registered in the core** (v0.1) | levels, latched once per event. `now_ms` is the shell's exact counter, so no divider is needed. The core samples them through an input register, one cycle late; C-sim and the model see the same value |
 | `pos_o` / `eb_o` / `es_o` | ap_none 128 / 256 / 256 | position (s32 per symbol) and realised edge of buys / sells (s64 per symbol) |
 | `n_timeouts` / `n_late` / `n_unmatched` | ap_none 32 | the model's `Stats::timeouts` / `late` / `unmatched` (an unmatched `'E'`, 0x30/5, is not counted in `n_unmatched`) |
 
@@ -204,3 +204,41 @@ input FIFO absorbs this; pipelining across events is a v1 item if needed.
 
 **Resources** are higher than the note's estimate (3-5k LUT). The causes are the 4 unrolled
 evaluations of a global write and the 512-bit log record muxes. It is still 8 % of the K7.
+
+## v0.1 (tx-hls-ooc): timing under realistic boundary constraints
+
+Changes, all bit-exact against the model (`./run.sh regress` PASS: 3 × 300k, now at 2^60, co-sim 3k,
+latency co-sim):
+- The stored top is 200 bits instead of the whole 256-bit `'Q'`: flags, 4 fields, ts. The 0x10
+  record's msg is rebuilt from it. This assumes a `'Q'`'s reserved bytes are 0, as protocol.md
+  says they are sent.
+- `fv − edge`, `fv + edge` and the position room `max_pos ∓ pos` are kept as registers. They are
+  updated at the parameter write or the fill, so the `'Q'` path has no 35/64-bit add in front of
+  its compares.
+- The ap_none levels are registered at the core boundary (`register`). Co-sim uses plain ap_none,
+  because it hangs at transaction 0 with registered levels.
+- `ev` is axis with a regslice.
+- The realised edges are kept only in the packed output registers. A separate `eb`/`es` array
+  next to them lost its accumulated value in co-sim (RTL ≠ C, cause not isolated); this form is
+  verified.
+- HLS clock uncertainty is 22 % (was 12 %), so the scheduler leaves more margin for routing.
+
+OOC (`./run.sh ooc`, `ooc_impl.tcl`, `ooc_wrap.v`):
+- Every core port gets a flop in `ooc_wrap.v`, as in R3's shell: AXIS FIFOs and skid buffers, and
+  ap_none level registers at the boundary. The wrapper's own ports are false paths, so the boundary
+  budget is just clk-to-Q + route + setup.
+- Clock: 6.2 ns with 0.15 ns uncertainty.
+- Flow: Explore directives, forced replication of nets with more than 150 loads, and post-route
+  phys_opt.
+
+| | result |
+|---|---|
+| post-route WNS / WHS | **+0.337 ns / +0.005 ns**, all constraints met |
+| worst path | the buy-room register update `max_pos − pos` (64-bit, 12 CARRY4, at a fill / max_pos write), not the `'Q'` path |
+| utilization (with the wrapper's ~2.7k boundary flops) | 21.0k LUT, 24.2k FF, 4 DSP, 0 BRAM; csynth for the core alone: 16.1k LUT, 21.4k FF |
+| latency (co-sim) | firing `'Q'` event 12 cycles; order write issued 6 FSM states after the input read (about 7-8 cycles to TVALID through the output regslice); `'C'` response 5 |
+
+The run-to-run spread of OOC WNS is about ±0.1 ns. Earlier variants of these changes reached
++0.12 to +0.28 ns. They were limited by the input AXIS regslice's load enable (about 300 loads)
+and by the fv ± edge and room adds. `register_mode=reverse` on `in` is ignored by HLS 2024.2 here:
+the RTL still has a `regslice_both`.

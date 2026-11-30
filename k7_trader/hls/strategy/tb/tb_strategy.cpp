@@ -169,7 +169,7 @@ int main() {
   hls::stream<ord_word> ordq;
   hls::stream<log_word> lg;
   hls::stream<ev_word> evq;
-  ap_uint<128> pos_o; ap_uint<256> eb_o, es_o; ap_uint<32> n_to, n_late, n_unm;
+  ap_uint<128> pos_o = 0; ap_uint<256> eb_o = 0, es_o = 0; ap_uint<32> n_to = 0, n_late = 0, n_unm = 0;  // the core writes them when they change
   uint64_t ms = tb.now / 1000000, ms_next = (ms + 1) * 1000000;  // the shell's now_ms counter
   std::map<std::string, long> st;
   std::deque<in_word> mdq;
@@ -247,7 +247,11 @@ int main() {
       if ((uint32_t)pos_o(32 * k + 31, 32 * k) != (uint32_t)(int32_t)M.position(k) ||
           (int64_t)(uint64_t)eb_o(64 * k + 63, 64 * k) != M.edge_buy(k) ||
           (int64_t)(uint64_t)es_o(64 * k + 63, 64 * k) != M.edge_sell(k)) {
-        printf("MISMATCH at event %ld: pos/edge of symbol %d\n", n, k); ok = false;
+        printf("MISMATCH at event %ld: pos/edge of symbol %d: dut pos %d eb %lld es %lld, model pos %d eb %lld es %lld\n", n, k,
+               (int)(uint32_t)pos_o(32 * k + 31, 32 * k), (long long)(uint64_t)eb_o(64 * k + 63, 64 * k),
+               (long long)(uint64_t)es_o(64 * k + 63, 64 * k), (int)M.position(k), (long long)M.edge_buy(k),
+               (long long)M.edge_sell(k));
+        ok = false;
       }
     }
     if ((uint32_t)n_to != M.stats().timeouts || (uint32_t)n_late != M.stats().late || (uint32_t)n_unm != M.stats().unmatched) {
