@@ -7,17 +7,19 @@
 //   soft_reset_rx from rx_wd_esc; time-scaled: backstop 1 ms (not 100), escalation after 40 ms
 //   without a qualified lock (not 750), holdoff 20 ms (not 10 s); real time: the qualified lock (10 ms,
 //   it must stay above the PHY watchdog's ~2.1 ms cadence), the 3 ms DFE-hold gate, the wizard's 3.6 ms
-// ref and dut see the same far end; dutb's far end stays clean.
+// ref and dut see the same far end; dutb's far end is absent for the first 45 ms (over the 40 ms escalation
+// time: a late first lock, no escalation expected, PR #77 review) and clean after that.
 // Scenarios: bring-up; 3 ms steady; a wedged RX (block lock toggling every 20 us with bad blocks, as
 // with a wedged CDR / DFE: cleared only by GTRXRESET); a stopped RX PCS clock with block lock frozen at 1
 // (RX MMCM lost lock: cleared only by an RX MMCM reset); signal loss for 2 ms. ref shows the wizard's
 // gaps (it never recovers from the first two), dut recovers from all of them with one restart each,
 // and none of them escalates. Then, as on the card with zlab's ens6d1 admin down: A's far end gives
 // block lock but sends no control blocks, so eth_phy_10g asks for a reset every ~2.1 ms. 25 ms of it
-// (11 or so firings; the 0.2 s bounce on the card, scaled) do not escalate. 60 ms of it (the 3 s
-// outage) escalate exactly once, 40-45 ms after it started (the first 2 ms still count as locked);
-// that clears A's DFE AGC hold, which then stays clear (restarts every 2.1 ms never let it set); no
-// further escalation. Cage B only blips (one short RX restart for the escalation, no watchdog firing).
+// (11 or so firings; the 0.2 s bounce on the card, scaled) do not escalate. 100 ms of it (an outage
+// that runs on for well over the escalation time after the escalation) escalate exactly once, 40-45 ms
+// after it started (the first 2 ms still count as locked); that clears A's DFE AGC hold, which then
+// stays clear (restarts every 2.1 ms never let it set); no further escalation, also not after the
+// relock (PR #77 review: the hold arming 3 ms into the relock must not meet a saturated timer). Cage B only blips (one short RX restart for the escalation, no watchdog firing).
 // Also: no FSM ever asserts QPLL_RESET / CPLL_RESET, and rx_lock_wd's restart counts equal the RX
 // MMCM resets the TB saw.
 `timescale 1ns/1ps
@@ -117,7 +119,7 @@ endmodule
 
 module tb_rxwd_fsm;
     reg clk = 1'b0;  always #5 clk = ~clk;
-    reg soft_ref = 1'b1, soft_dut = 1'b1, sig = 1'b1, junk = 1'b0, wedge = 1'b0, freeze = 1'b0;
+    reg soft_ref = 1'b1, soft_dut = 1'b1, sig = 1'b1, sigb = 1'b0, junk = 1'b0, wedge = 1'b0, freeze = 1'b0;
     wire done_r, done_d, done_b, bl_r, bl_d, bl_b, pc_r, pc_d, pc_b, gtr_r, gtr_d, gtr_b, mr_r, mr_d, mr_b;
     wire pr_r, pr_d, pr_b, agc_d, agc_b, eq_a, eq_b, esc_rst;
     wire [1:0] ack;
@@ -128,7 +130,7 @@ module tb_rxwd_fsm;
     rx_chan #(.WD(1)) dut_ch (.clk(clk), .soft_reset(soft_dut | esc_rst), .sig(sig), .junk(junk), .wedge_set(wedge), .freeze_set(freeze),
         .fsm_done(done_d), .block_lock(bl_d), .pcs_clk(pc_d), .gtrxreset(gtr_d), .mmcm_reset(mr_d), .pll_reset(pr_d),
         .retries_gray(rg), .restarts_gray(sg), .esc_req(eq_a), .esc_ack(ack[0]), .agc_hold(agc_d));
-    rx_chan #(.WD(1)) dutb_ch (.clk(clk), .soft_reset(soft_dut | esc_rst), .sig(1'b1), .junk(1'b0), .wedge_set(1'b0), .freeze_set(1'b0),
+    rx_chan #(.WD(1)) dutb_ch (.clk(clk), .soft_reset(soft_dut | esc_rst), .sig(sigb), .junk(1'b0), .wedge_set(1'b0), .freeze_set(1'b0),
         .fsm_done(done_b), .block_lock(bl_b), .pcs_clk(pc_b), .gtrxreset(gtr_b), .mmcm_reset(mr_b), .pll_reset(pr_b),
         .retries_gray(rgb), .restarts_gray(sgb), .esc_req(eq_b), .esc_ack(ack[1]), .agc_hold(agc_b));
     rx_wd_esc #(.FR_HZ(100_000_000), .HOLDOFF_MS(20)) u_esc (.freerun(clk), .req({eq_b, eq_a}), .ack(ack),
@@ -190,7 +192,7 @@ module tb_rxwd_fsm;
     initial begin
         repeat (100) @(posedge clk);  soft_ref = 1'b0;  soft_dut = 1'b0;
         #1ms;  health(hr, hd);
-        chk(hr, 1, "ref up after bring-up");      chk(hd, 1, "dut up after bring-up");  chk(hb_ok, 1, "dutb up after bring-up");
+        chk(hr, 1, "ref up after bring-up");      chk(hd, 1, "dut up after bring-up");  chk(hb_ok, 0, "dutb down (no far end yet)");
         chk(rs_r, 1, "ref RX restarts at bring-up");  chk(rs_d, 1, "dut RX restarts at bring-up");
         chk(g2b(rg), 0, "dut watchdog retries at bring-up");
 
@@ -218,11 +220,17 @@ module tb_rxwd_fsm;
         chk_ge(rs_r - r0, 5, "ref restarts in 2 ms without signal");  chk_ge(rs_d - d0, 5, "dut restarts in 2 ms without signal");
         chk(hr, 1, "ref up after the signal returns");  chk(hd, 1, "dut up after the signal returns");
 
+        // late first lock on B: its far end appears at 45 ms (no lock since configuration, over 40 ms)
+        chk(nesc, 0, "escalations so far (wedge, freeze, 2 ms loss: none)");
+        if ($time < 45_000_000) #(45_000_000 - $time);           // (a wait() on $time never wakes up)
+        sigb = 1'b1;  #15ms;  health(hr, hd);
+        chk(hb_ok, 1, "dutb up 15 ms after its far end appeared");
+        chk(nesc, 0, "escalations after B's late first lock");
+
         // escalation: A's far end gives lock but no control blocks (B keeps a clean link)
         #12ms;  health(hr, hd);                                  // a qualified lock (10 ms) first
         chk(hd && hb_ok, 1, "dut and dutb up before the junk stream");
-        chk(nesc, 0, "escalations so far (wedge, freeze, 2 ms loss: none)");
-        chk(rs_b, 1, "dutb RX restarts so far (bring-up only)");
+        chk(nesc, 0, "escalations so far");
         chk(agc_d, 1, "dut DFE AGC hold set (over 3.6 ms locked)");
         b0 = rs_b;  w0 = g2b(rgb);  f0 = g2b(rg);  mon_b = 1'b1;
         @(posedge clk);  junk = 1'b1;  #25ms;  junk = 1'b0;     // the 0.2 s bounce, scaled
@@ -232,11 +240,11 @@ module tb_rxwd_fsm;
         chk(agc_d, 1, "dut DFE AGC hold still set (per-cage restarts keep it)");
         #15ms;  health(hr, hd);
         chk(hd, 1, "dut up 15 ms after the junk stream ended (qualified lock again)");
-        f0 = g2b(rg);  @(posedge clk);  t_j = $time;  junk = 1'b1;  #60ms;  junk = 1'b0;   // the 3 s outage, scaled
-        chk(nesc, 1, "escalations in 60 ms of the junk stream");
+        f0 = g2b(rg);  @(posedge clk);  t_j = $time;  junk = 1'b1;  #100ms;  junk = 1'b0;  // a long outage, scaled
+        chk(nesc, 1, "escalations in 100 ms of the junk stream");
         chk_ge(esc_t - t_j, 40_000_000, "ns from the start of the junk stream to the escalation");
         chk_le(esc_t - t_j, 45_000_000, "ns from the start of the junk stream to the escalation");
-        chk_ge(g2b(rg) - f0, 25, "dut watchdog firings in the 60 ms");
+        chk_ge(g2b(rg) - f0, 40, "dut watchdog firings in the 100 ms");
         chk(agc_d, 0, "dut DFE AGC hold cleared by the escalation and not set again");
         chk(g2b(ea), 1, "escalations counted for A");  chk(g2b(eb), 0, "escalations counted for B");
         chk(rs_b - b0, 1, "dutb RX restarts during A's junk streams (one, for the escalation)");
@@ -245,13 +253,13 @@ module tb_rxwd_fsm;
         #5ms;  health(hr, hd);
         chk(hd, 1, "dut up after the junk stream ended");  chk(hb_ok, 1, "dutb up at the end");
         #25ms;
-        chk(nesc, 1, "escalations 30 ms after the junk stream ended (no more)");
+        chk(nesc, 1, "escalations 30 ms after the junk stream ended (no more, also not 3 ms into the relock)");
         mon_b = 1'b0;
 
         chk(pll, 0, "cycles with QPLL_RESET / CPLL_RESET from any RX FSM");
         chk(g2b(sg), mm_d > 255 ? 255 : mm_d, "dut restart count vs RX MMCM resets seen (saturating)");
         chk(rs_d, mm_d, "dut GTRXRESETs vs RX MMCM resets");
-        chk(g2b(sgb), mm_b, "dutb restart count vs RX MMCM resets seen");
+        chk(g2b(sgb), mm_b > 255 ? 255 : mm_b, "dutb restart count vs RX MMCM resets seen (saturating)");
         if (!err) $display("PASS rxwd_fsm");
         $finish;
     end

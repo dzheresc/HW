@@ -84,7 +84,8 @@ Vivado 2024.2 rebuild, 2026-11-27 (agentic VM, `timed_build.sh`, one NUMA node, 
   That restarts both cages' RX and clears the DFE AGC / LF hold, which per-cage restarts keep. It never
   touches TX or the QPLL. At most one per 10 s; the other cage's RX blips for about 40 us. A cage asks only
   while its hold may be set (`data_valid` 3 ms after its last RX restart), so an empty or dead cage
-  escalates at most once per outage.
+  escalates at most once per outage. The 0.75 s count only while the hold is armed, so a late first lock
+  or a relock after a long outage does not escalate (PR #77 review).
 - Registers (RO), each count saturating at 255:
   - 0x044 ETH_RXWD: [7:0] A, [15:8] B watchdog firings; [23:16] A, [31:24] B all full RX restarts by the
     wizard, including bring-up.

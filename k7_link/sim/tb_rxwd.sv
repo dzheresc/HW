@@ -5,11 +5,12 @@
 // fires every BACKSTOP_MS, and also when rxclk stops with the lock level stuck at 1 (no heartbeat),
 // then with data_valid forced low, and when the PCS is held in reset (lock there is no heartbeat);
 // restarts count rising edges of gt_restart (a long high counts once, a high from configuration not at
-// all); esc_req rises after ESC_MS (5 ms here) without a qualified lock (1 ms of lock with heartbeats),
-// whatever the number of firings in between (12 firings in 3 ms followed by a qualified lock: none),
-// stays until esc_ack (which restarts the time), and a lock frozen at 1 without heartbeats is not
-// qualified; it needs a possibly set DFE hold: data_valid 3 ms after the last gt_restart / soft_rx,
-// cleared by soft_rx; Gray counts step one bit at a time and saturate.
+// all); esc_req rises after ESC_MS (25 ms here) without a qualified lock (10 ms of lock with heartbeats,
+// real time, above the 3 ms hold gate), whatever the number of firings in between, stays until esc_ack
+// (which restarts the time), and a lock frozen at 1 without heartbeats is not qualified; it needs a
+// possibly set DFE hold: data_valid 3 ms after the last gt_restart / soft_rx, cleared by soft_rx; and
+// the time counts only while the hold is armed: a late first lock and a relock after an outage longer
+// than ESC_MS past an escalation raise no request (PR #77 review); Gray counts step one bit at a time and saturate.
 // rx_wd_esc (time-scaled: 1 ms = 100 cycles, holdoff 1000 cycles): a held request escalates once per
 // holdoff, exactly HOLDOFF + 1 cycles apart, with a 100-cycle soft_reset_rx pulse and an ack to the
 // requesting cage(s); per-cage counts, also for a request by both; saturating at 255.
@@ -20,7 +21,7 @@ module tb_rxwd;
     reg rx_rst = 1, req = 0, lock = 0, gtr = 1;   // gt_restart high from configuration, as the wizard FSM's
     reg eack = 0, srx = 0;
     wire dv, ereq;  wire [7:0] rg, sg;
-    rx_lock_wd #(.FR_HZ(100_000_000), .BACKSTOP_MS(1), .STABLE_MS(1), .ESC_MS(5)) dut (.freerun(fr), .rxclk(rxc), .rx_rst(rx_rst),
+    rx_lock_wd #(.FR_HZ(100_000_000), .BACKSTOP_MS(1), .STABLE_MS(10), .ESC_MS(25)) dut (.freerun(fr), .rxclk(rxc), .rx_rst(rx_rst),
         .reset_req(req), .block_lock(lock), .gt_restart(gtr), .data_valid(dv), .retries_gray(rg),
         .restarts_gray(sg), .esc_req(ereq), .esc_ack(eack), .soft_rx(srx));
     reg  [1:0] ereq2 = 2'b00;  wire [1:0] eack2;  wire srst;  wire [7:0] ga, gb;
@@ -35,6 +36,8 @@ module tb_rxwd;
     // rx_wd_esc: soft_reset_rx pulses, widths, spacing of their starts, acks
     integer np2 = 0, pw = 0, badpw = 0, cyc = 0, last_start = -1, mingap = 1 << 30, nack_a = 0, nack_b = 0;
     reg srst_d = 0;
+    integer ecyc = 0, e0;                         // cycles with esc_req high
+    always @(posedge fr) if (ereq) ecyc = ecyc + 1;
     always @(posedge fr) begin
         cyc = cyc + 1;
         if (srst) pw = pw + 1; else if (pw != 0) begin np2 = np2 + 1; if (pw != 100) badpw = badpw + 1; pw = 0; end
@@ -100,46 +103,46 @@ module tb_rxwd;
         mon = 0;
 
         // escalation request (rx_lock_wd): first the DFE-hold gate
-        srx_pulse;  lock = 0;  #6ms;
-        chk(ereq, 0, "esc_req 6 ms without lock, no lock since soft_rx (hold not set)");
-        srx_pulse;  lock = 1;  #2ms;  lock = 0;  #6ms;
-        chk(ereq, 0, "esc_req 6 ms without lock, lock only 2 ms after soft_rx");
-        srx_pulse;  lock = 1;  #2ms;  restart(1);  #2ms;  lock = 0;  #6ms;
-        chk(ereq, 0, "esc_req 6 ms without lock, lock 4 ms after soft_rx but 2 ms after a restart");
-        // time without a qualified lock (the hold is set from here on)
-        lock = 1;  #3.2ms;
-        chk(ereq, 0, "esc_req after a qualified lock");
-        lock = 0;  #4.8ms;
-        chk(ereq, 0, "esc_req 4.8 ms after losing lock");
-        #0.4ms;
-        chk(ereq, 1, "esc_req 5.2 ms after losing lock");
+        srx_pulse;  lock = 0;  #30ms;
+        chk(ereq, 0, "esc_req 30 ms without lock, no lock since soft_rx (hold not set)");
+        srx_pulse;  lock = 1;  #2ms;  lock = 0;  #30ms;
+        chk(ereq, 0, "esc_req 30 ms without lock, lock only 2 ms after soft_rx");
+        srx_pulse;  lock = 1;  #2ms;  restart(1);  #2ms;  lock = 0;  #30ms;
+        chk(ereq, 0, "esc_req 30 ms without lock, lock 4 ms after soft_rx but 2 ms after a restart");
+        // late first lock: no lock for 30 ms (over ESC) since soft_rx; the hold arms 3 ms into the lock
+        srx_pulse;  lock = 0;  #30ms;  e0 = ecyc;  lock = 1;  #15ms;
+        chk(ecyc - e0, 0, "esc_req cycles in the 15 ms after a late first lock (30 ms without lock before)");
+        // time without a qualified lock (armed from here on)
+        lock = 0;  #24.5ms;
+        chk(ereq, 0, "esc_req 24.5 ms after losing lock");
+        #1ms;
+        chk(ereq, 1, "esc_req 25.5 ms after losing lock");
         nreq(1);  chk(ereq, 1, "esc_req held until esc_ack");
         ack_pulse;
         chk(ereq, 0, "esc_req after esc_ack");
-        #4.8ms;  chk(ereq, 0, "esc_req 4.8 ms after esc_ack, still no lock");
-        #0.4ms;  chk(ereq, 1, "esc_req 5.2 ms after esc_ack, still no lock (hold not cleared)");
-        ack_pulse;  lock = 1;  #1.2ms;
-        chk(ereq, 0, "esc_req after a qualified lock");
-        // the card's case: a far end that gives block lock between PHY reset requests every 0.25 ms here
-        // (each restart drops the lock for 50 us): 12 firings in 3 ms, then a qualified lock
+        #24.5ms;  chk(ereq, 0, "esc_req 24.5 ms after esc_ack, still no lock");
+        #1ms;     chk(ereq, 1, "esc_req 25.5 ms after esc_ack, still no lock (hold not cleared)");
+        // an escalation (ack, then soft_rx clears the hold), the outage goes on for 30 ms more, relock
+        ack_pulse;  srx_pulse;  #30ms;  e0 = ecyc;  lock = 1;  #15ms;
+        chk(ecyc - e0, 0, "esc_req cycles in the 15 ms after relock, outage 30 ms past the escalation");
+        // the card's case: a far end that gives block lock between PHY reset requests (each restart drops
+        // the lock for 50 us), 12 firings in 3 ms then a qualified lock; then 110 firings in 26 ms
         for (i = 0; i < 12; i = i + 1) begin nreq(1);  lock = 0;  #50us;  lock = 1;  #190us; end
         chk(ereq, 0, "esc_req after 12 firings in 3 ms (no qualified lock between)");
-        #1.2ms;
+        #11ms;
         for (i = 0; i < 12; i = i + 1) begin nreq(1);  lock = 0;  #50us;  lock = 1;  #190us; end
-        #2.5ms;
-        chk(ereq, 0, "esc_req after a qualified lock, 12 more firings in 3 ms and 2.5 ms of lock");
-        for (i = 0; i < 24; i = i + 1) begin nreq(1);  lock = 0;  #50us;  lock = 1;  #190us; end
-        chk(ereq, 1, "esc_req after 24 firings in 6 ms (lock between, never qualified)");
-        ack_pulse;  lock = 1;  #1.2ms;
-        lock = 1;  rx_run = 0;  #5.5ms;                         // lock frozen at 1, no heartbeat
-        chk(ereq, 1, "esc_req 5.5 ms with the lock level frozen at 1");
+        #11ms;
+        chk(ereq, 0, "esc_req after a qualified lock, 12 more firings in 3 ms and 11 ms of lock");
+        for (i = 0; i < 110; i = i + 1) begin nreq(1);  lock = 0;  #50us;  lock = 1;  #190us; end
+        chk(ereq, 1, "esc_req after 110 firings in 26 ms (lock between, never qualified)");
+        ack_pulse;  lock = 1;  #11ms;
+        rx_run = 0;  #26ms;                                     // lock frozen at 1, no heartbeat
+        chk(ereq, 1, "esc_req 26 ms with the lock level frozen at 1");
         rx_run = 1;  srx_pulse;
         chk(ereq, 0, "esc_req after soft_rx (hold cleared)");
-        ack_pulse;  #1.2ms;
-        chk(ereq, 0, "esc_req after esc_ack and a qualified lock");
-        #2.1ms;  lock = 0;  #5.5ms;                            // lock from ~0 to 3.3 ms after soft_rx
-        chk(ereq, 1, "esc_req after 5.5 ms without lock, lock until 3.3 ms after soft_rx (gate errs early: 3 ms)");
-        ack_pulse;  lock = 1;  #1.2ms;
+        ack_pulse;  #3.2ms;  lock = 0;  #26ms;                  // lock from ~0 to 3.2 ms after soft_rx
+        chk(ereq, 1, "esc_req 26 ms without lock, lock until 3.2 ms after soft_rx (gate errs early: 3 ms)");
+        ack_pulse;  lock = 1;  #11ms;
 
         // rx_wd_esc
         ereq2 = 2'b01;  repeat (3500) @(posedge fr);  ereq2 = 2'b00;  repeat (200) @(posedge fr);
