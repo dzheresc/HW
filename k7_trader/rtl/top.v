@@ -219,6 +219,16 @@ module top #(
   // 10.10.0.1, heartbeat and exchange reset IP 10.10.0.2, e.g. zlab ens6d1); each cage keeps its
   // own MAC, IP and status registers.
   localparam TB = (TRADER_PORT == "B");
+
+  // The trader's reset (trader_port's TX side and tr_shell): eth's TX PCS reset, piped two stages
+  // in the TX PCS clock. That net drives ~500 loads across the chip, and its route to tr_shell's
+  // reset replicas was a txclk2 worst path (+0.138 ns, 5.6 ns of route). Both trader blocks get
+  // the same delayed reset, so they leave it in the same cycle (two cycles after the rest of the
+  // TX PCS domain: eth10g, link_port); nothing crosses between them and those blocks in reset.
+  (* shreg_extract = "no", max_fanout = 4 *) reg tr_rst_p1 = 1'b1;
+  (* shreg_extract = "no" *)                 reg tr_rst_p2 = 1'b1;
+  always @(posedge tx_pcs_clk) begin tr_rst_p1 <= tx_pcs_rst;  tr_rst_p2 <= tr_rst_p1; end
+  wire tr_rst = tr_rst_p2;
   wire        tr_rx_clk  = TB ? rx_pcs_clk_b : rx_pcs_clk_a,  tr_rx_rst  = TB ? rx_pcs_rst_b : rx_pcs_rst_a;
   wire        lk_rx_clk  = TB ? rx_pcs_clk_a : rx_pcs_clk_b,  lk_rx_rst  = TB ? rx_pcs_rst_a : rx_pcs_rst_b;
   wire [63:0] tr_rxd = TB ? xgmii_rxd_b : xgmii_rxd_a,  lk_rxd = TB ? xgmii_rxd_a : xgmii_rxd_b;
@@ -237,7 +247,7 @@ module top #(
   wire        rb_valid, rb_last, rb_user;  wire [63:0] rb_data;  wire [7:0] rb_keep;
   wire        ot_valid, ot_ready, ot_last;  wire [63:0] ot_data;  wire [7:0] ot_keep;
   trader_port #(.LOCAL_MAC(TR_MAC), .LOCAL_IP(TR_IP), .HB_PERIOD(156_250_000), .HB_TPA(EX_IP)) port_tr (
-    .tx_clk(tx_pcs_clk), .tx_rst(tx_pcs_rst), .rx_clk(tr_rx_clk), .rx_rst(tr_rx_rst),
+    .tx_clk(tx_pcs_clk), .tx_rst(tr_rst), .rx_clk(tr_rx_clk), .rx_rst(tr_rx_rst),
     .xgmii_txd(tr_txd), .xgmii_txc(tr_txc), .xgmii_rxd(tr_rxd), .xgmii_rxc(tr_rxc),
     .rb_valid(rb_valid), .rb_data(rb_data), .rb_keep(rb_keep), .rb_last(rb_last), .rb_user(rb_user),
     .ot_valid(ot_valid), .ot_ready(ot_ready), .ot_data(ot_data), .ot_keep(ot_keep), .ot_last(ot_last),
@@ -247,7 +257,7 @@ module top #(
   wire         ld_mode, ld_ready, ld_take;
   wire [511:0] ld_data;
   tr_shell #(.LOCAL_MAC(TR_MAC), .LOCAL_IP(TR_IP), .EX_IP(EX_IP)) trader (
-    .clk(tx_pcs_clk), .rst_i(tx_pcs_rst),
+    .clk(tx_pcs_clk), .rst_i(tr_rst),
     .rb_valid(rb_valid), .rb_data(rb_data), .rb_keep(rb_keep), .rb_last(rb_last), .rb_user(rb_user),
     .ot_valid(ot_valid), .ot_ready(ot_ready), .ot_data(ot_data), .ot_keep(ot_keep), .ot_last(ot_last),
     .link(tr_link),

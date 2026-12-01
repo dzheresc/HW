@@ -42,7 +42,7 @@ module tr_shell #(
     `include "tr_defs.vh"
 
     // local copy of the reset (the PCS reset net has a large fanout already); replicated by Vivado
-    (* max_fanout = 64 *) reg rst = 1'b1;
+    (* max_fanout = 64, shreg_extract = "no" *) reg rst = 1'b1;
     always @(posedge clk) rst <= rst_i;
 
     // ---------------- protocol clock ----------------
