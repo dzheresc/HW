@@ -72,19 +72,19 @@ clockInfo.txt
 ila_*.csv
 
 # KU5P projects create all their IP with gen_ip.tcl: nothing under ip/ is source
-/ku5p_ddr/ip/
+/archive/ku5p_ddr/ip/
 /ku5p_pcie/ip/
-/ku5pf_ddr/ip/
+/archive/ku5pf_ddr/ip/
 /ku5p_10g/ip/
 # Vivado congestion reports from place/route
 cong/
 # Project-mode folders made by create_project.tcl / proj_build.tcl
 *.xpr
 /arty_blink/vivado/
-/blink/led_blinker/
-/eth_recv/eth_recv/
-/udp/udp_sender/
-/udp_2/udp_sender/
+/archive/blink/led_blinker/
+/archive/eth_recv/eth_recv/
+/archive/udp/udp_sender/
+/archive/udp_2/udp_sender/
 
 # k7_echo host tool (static binary, built in Docker)
 k7_echo/host/k7echo
