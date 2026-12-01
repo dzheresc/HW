@@ -17,6 +17,15 @@
 // record is the first record after the gap it explains.
 // user_clk side: LOG_COUNT / LOG_DATA reads, 16 words per record, popped on the 16th; reading
 // LOG_COUNT restarts a partial record at word 0; LOG_DATA on an empty log returns 0.
+// v2 DMA (doc/logdma.md, ex_logdma.v): dm_valid / dm_data / dm_pop hand whole records to the DMA
+// engine (first word fall through, pop in the same cycle). While pio_off (LDMA EN or BUSY) LOG_DATA
+// reads return 0 and pop nothing; LOG_COUNT still counts the records not yet popped. The DMA port
+// is closed while a LOG_CLEAR drain runs (and in the cycle of the clear), so the records it discards
+// never reach the ring. A marker is never data: one at the head outside a drain (back-to-back
+// LOG_CLEARs: the drain ends at the first marker) is popped and dropped here, so neither LOG_DATA nor
+// the DMA port ever sees it. Register reads are at least 5 user cycles apart (pcie_cq_pio and the
+// JTAG-AXI bridge have one access in flight); after a record pops the next one is at the head 2
+// cycles later (3 when a stray marker is dropped first), so a LOG_DATA read never sees a stale head.
 `default_nettype none
 module ex_log #(
     parameter integer NS = 6
@@ -38,7 +47,12 @@ module ex_log #(
     input  wire              rd_count,
     input  wire              rd_data,
     input  wire              clear,
-    output reg  [31:0]       rdata = 32'd0
+    output reg  [31:0]       rdata = 32'd0,
+    input  wire              pio_off,
+    output wire              dm_valid,
+    output wire [511:0]      dm_data,
+    output wire              dm_rec,      // dm_data is a record (not a LOG_CLEAR marker)
+    input  wire              dm_pop
 );
     `include "ex_defs.vh"
 
@@ -145,7 +159,7 @@ module ex_log #(
     end
 
     // mover: URAM FIFO -> 16-record async FIFO
-    wire a_full, a_wbusy, a_empty, a_rbusy;  wire [511:0] a_dout;  reg a_rd = 1'b0;
+    wire a_full, a_wbusy, a_empty, a_rbusy;  wire [511:0] a_dout;  reg a_rd = 1'b0;  wire stray;
     always @* u_rd = ~u_empty & ~u_rbusy & ~a_full & ~a_wbusy;
     xpm_fifo_async #(
         .FIFO_MEMORY_TYPE("distributed"), .FIFO_WRITE_DEPTH(16), .WRITE_DATA_WIDTH(512), .READ_DATA_WIDTH(512),
@@ -155,7 +169,7 @@ module ex_log #(
         .SIM_ASSERT_CHK(0), .WAKEUP_TIME(0)
     ) cdc (
         .wr_clk(clk), .rst(rst), .wr_en(u_rd), .din(u_dout), .full(a_full), .wr_rst_busy(a_wbusy),
-        .rd_clk(uclk), .rd_en(a_rd), .dout(a_dout), .empty(a_empty), .rd_rst_busy(a_rbusy),
+        .rd_clk(uclk), .rd_en(a_rd | (dm_pop & dm_valid) | stray), .dout(a_dout), .empty(a_empty), .rd_rst_busy(a_rbusy),
         .sleep(1'b0), .injectsbiterr(1'b0), .injectdbiterr(1'b0),
         .overflow(), .prog_full(), .wr_data_count(), .almost_full(), .wr_ack(), .underflow(), .prog_empty(),
         .almost_empty(), .data_valid(), .sbiterr(), .dbiterr(), .rd_data_count()
@@ -171,13 +185,20 @@ module ex_log #(
     reg [15:0] n_rd = 16'd0;                // records popped (markers excluded)
     wire       have = ~a_empty & ~a_rbusy;
     wire [15:0] cnt = n_wr_u - n_rd;
+    // DMA port: closed during a drain, in the cycle of a clear, and the cycle after a registered pop
+    wire   mark     = a_dout[79:72] == 8'hFF;
+    assign stray    = have & mark & ~drain & ~clear & ~a_rd;    // marker outside a drain: drop it now
+    assign dm_valid = have & ~drain & ~clear & ~a_rd & ~mark;
+    assign dm_data  = a_dout;
+    assign dm_rec   = ~mark;
+    wire   dm_inc   = dm_valid & dm_pop & dm_rec;
     always @(posedge uclk) begin
         a_rd <= 1'b0;
         if (rd_count) begin
             rdata <= drain ? 32'd0 : {16'd0, cnt};
             widx  <= 4'd0;
         end else if (rd_data) begin
-            if (have && !drain && cnt != 16'd0) begin
+            if (have && !drain && !pio_off && !mark && cnt != 16'd0) begin
                 rdata <= a_dout[32*widx +: 32];
                 widx  <= widx + 1'b1;
                 if (widx == 4'd15) begin a_rd <= 1'b1; n_rd <= n_rd + 1'b1; end
@@ -189,6 +210,9 @@ module ex_log #(
             if (a_dout[79:72] == 8'hFF) drain <= 1'b0;   // the marker: done
             else n_rd <= n_rd + 1'b1;
         end
+        // a DMA pop never coincides with the pops above: those need a PIO read (pio_off is set
+        // while the DMA runs) or a drain (dm_valid is 0 then)
+        if (dm_inc) n_rd <= n_rd + 1'b1;
         if (urst) begin widx <= 4'd0;  drain <= 1'b0;  a_rd <= 1'b0;  n_rd <= 16'd0; end
     end
 endmodule

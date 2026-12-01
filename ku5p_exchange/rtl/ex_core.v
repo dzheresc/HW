@@ -36,7 +36,13 @@ module ex_core (
     input  wire         req, we,
     input  wire [11:2]  addr,
     input  wire [31:0]  wdata,
-    output wire [31:0]  rdata
+    output wire [31:0]  rdata,
+    // v2 log DMA (user clock): ex_log's record port to ex_logdma (top.v)
+    input  wire         log_pio_off,
+    output wire         log_dm_valid,
+    output wire [511:0] log_dm_data,
+    output wire         log_dm_rec,
+    input  wire         log_dm_pop
 );
     // ---------------- core clock and reset ----------------
     wire clkfb, clk_mmcm, locked;
@@ -200,7 +206,8 @@ module ex_core (
 .room(lroom), .room2(lroom2), .kind_en(kind_en), .clr_v(clr_v), .clr_rec(clr_rec), .clr_busy(),
         .drops(log_drops), .seq_last(log_seq),
         .uclk(uclk), .urst(urst), .rd_count(log_rd_count), .rd_data(log_rd_data), .clear(log_clear_u),
-        .rdata(log_rdata));
+        .rdata(log_rdata), .pio_off(log_pio_off), .dm_valid(log_dm_valid), .dm_data(log_dm_data),
+        .dm_rec(log_dm_rec), .dm_pop(log_dm_pop));
     // the tap pushes its record the cycle after the grant: it needs 2 free entries (room2)
     assign tap_room = lroom2[0];
     assign rx_room = lroom[2:1];  assign mg_room = lroom[3];  assign rg_room = lroom[5];

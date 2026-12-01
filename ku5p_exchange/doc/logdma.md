@@ -23,16 +23,16 @@ split LO/HI.
 | offset | name | access | meaning |
 |---|---|---|---|
 | 0x100 | `LDMA_CTRL` | RW | [0] `EN`; [1] `RESET` (write 1, self-clearing, reads 0): head, reported head, block index, the engine's buffer, the counters and the sticky status bits go to 0. `RESET` is ignored while `BUSY`. [2] `ABORT` (write 1, self-clearing, reads 0): stop at once, see "Abort and keep-alive"; `EN` reads 0 afterwards, whatever the same write's bit 0 says. |
-| 0x104 | `LDMA_STATUS` | R | [0] `EN` as applied; [1] `BUSY`: EN, or records in the engine's buffer, or a TLP being sent, or head not yet written back; [2] bus master enable (PCI command bit 2); [3] waiting for ring space now; [4] `ABORTED`: sticky, an abort (bit 2 or keep-alive) happened since the last `RESET`; [5] `KA_EXPIRED`: sticky, the keep-alive caused it |
+| 0x104 | `LDMA_STATUS` | R | [0] `EN`: `LDMA_CTRL[0]` as applied (0 after an abort until `RESET`; not combined with bus master, that is bit 2); [1] `BUSY`: EN, or records in the engine's buffer, or a TLP being sent, or head not yet written back; [2] bus master enable (PCI command bit 2); [3] waiting for ring space now: records held and no room for them, also while a stop (`EN` = 0) drains (cleared by an abort); [4] `ABORTED`: sticky, an abort (bit 2 or keep-alive) happened since the last `RESET`; [5] `KA_EXPIRED`: sticky, the keep-alive caused it |
 | 0x108 | `LDMA_KA_MS` | RW | [15:0] keep-alive in ms, reset 200; 0 = off. While `EN` = 1, if no `LDMA_TAIL` write arrives for this long, the card aborts by itself |
 | 0x10C | `LDMA_BLKCFG` | RW | [4:0] `blk_shift` (block size 2^blk_shift bytes), clamped to 12..30; [26:16] `nblocks`, clamped to 1..64 (0 reads 1); reads back the clamped values; reset shift 21, 1 block |
 | 0x110 | `LDMA_TBL_IDX` | RW | [5:0] block table index for the next LO/HI write (no auto-increment) |
 | 0x114 | `LDMA_TBL_LO` | RW | bus address of block IDX, low 32 bits (staged) |
 | 0x118 | `LDMA_TBL_HI` | RW | high 32 bits; the write stores {HI, LO} into table[IDX] |
 | 0x11C | `LDMA_TIMEOUT` | RW | [15:0] idle limit in 4 ns units (0 reads 1; reset 2500 = 10 µs): a partial batch is sent, and an unreported head written back, once it has waited this long |
-| 0x120 / 0x124 | `LDMA_STAT_LO` / `HI` | RW | bus address of the 8-byte head writeback (8-byte aligned) |
+| 0x120 / 0x124 | `LDMA_STAT_LO` / `HI` | RW | bus address of the 8-byte head writeback (8-byte aligned: `STAT_LO` bits [2:0] read 0, writes to them are ignored) |
 | 0x128 | `LDMA_STAT_THR` | RW | write the head back after at most this many new bytes (reset 4096) |
-| 0x12C | `LDMA_TAIL` | RW | host: bytes consumed, low 32 bits (free-running, from 0 after `RESET`) |
+| 0x12C | `LDMA_TAIL` | RW | host: bytes consumed, low 32 bits (free-running; `RESET` sets it to 0) |
 | 0x130 / 0x134 | `LDMA_HEAD_LO` / `HI` | R | bytes written to the ring since `RESET` (64-bit); reading LO latches HI |
 | 0x138 | `LDMA_RECORDS` | R | records handed to the ring since `RESET` (low 32 bits) |
 | 0x13C | `LDMA_TLPS` | R | memory write TLPs sent, data and head writebacks (low 32 bits) |
