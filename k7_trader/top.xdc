@@ -94,6 +94,9 @@ set_bus_skew -from [get_cells trader/u_eseq_g_reg[*]] -to [get_cells trader/eg_s
 set_bus_skew -from [get_cells {trader/u_lost_reg[*] trader/u_lost_a_reg[*] trader/u_lost_v_reg[*]}] -to [get_cells trader/m_rec_reg[*]] 6.000
 
 # HLS strategy core: its one-hot FSM state bits each drive ~270 CE/D loads (5.3 ns of route at 347b26c);
-# replicate in synthesis. Matches only with the HLS core (HLS_CORE=1); with the stub read_xdc warns
-# that no cells matched and nothing else changes. hls, 347b26c: core worst +0.126 -> +0.402.
+# replicate in synthesis. hls, 347b26c: core worst +0.126 -> +0.402. It matches only with the HLS core
+# (tr_shell HLS_CORE=1, what build.tcl always builds). With the stub core (HLS_CORE=0) no cell matches and
+# set_property raises CRITICAL WARNING [Common 17-55]: delete this line for a stub build. (A guarded
+# "-unmanaged" Tcl version was tried: Vivado then treats the property as implementation-only, so it
+# would not replicate in synthesis.)
 set_property MAX_FANOUT 48 [get_cells -hier -filter {NAME =~ *g_core.u_core/core/ap_CS_fsm_reg*}]
