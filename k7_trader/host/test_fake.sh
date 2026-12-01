@@ -147,6 +147,34 @@ if [ $rc = 1 ] && cmp -s expect3 raw4d && ! grep -q 'dropped before this drainer
   pass "pre-start boundary: LOG_SEQ at start 99, seq 100 dropped while draining = loss (rc 1, nothing pre-start)"
 else fail "pre-start boundary" "rc $rc: $(grep -E 'before this|records in' <<< "$out")"; fi
 
+# 4e. The start-up window: records that arrive between the tool's start and EN (--fake-arrive-at-en)
+#     and are dropped there (FIFO still full) are reported apart, like the backlog: rc 0, rc 1 with
+#     --strict. Drops after EN are loss (rc 1).
+python3 - <<'PY'
+d = open('recs', 'rb').read()
+open('r100', 'wb').write(d[:64 * 100])
+open('e100', 'wb').write(b''.join(d[64 * i:64 * (i + 1)] for i in range(100) if (i + 1) % 10 != 0))
+PY
+mkbar wbar1 $ID $(printf '0x%04x0003' $MAJOR)
+out=$(timeout 10 "$TOOL" --fake-bar wbar1 --fake-dma --fake-fifo r100 --fake-drop-every 10 --fake-arrive-at-en 100 -o w1 2>&1); rc=$?
+mkbar wbar2 $ID $(printf '0x%04x0003' $MAJOR)
+out2=$(timeout 10 "$TOOL" --fake-bar wbar2 --fake-dma --fake-fifo r100 --fake-drop-every 10 --fake-arrive-at-en 100 --strict -o /dev/null 2>&1); rc2=$?
+mkbar wbar3 $ID $(printf '0x%04x0003' $MAJOR)
+out3=$(timeout 10 "$TOOL" --fake-bar wbar3 --fake-dma --fake-fifo r100 --fake-drop-every 10 --fake-arrive-at-en 50 --fake-visible 10 --follow --duration 0.5 -o w3 2>&1); rc3=$?
+# both kinds at once: 50 records waiting at the start (5 dropped: backlog), 50 more arriving at EN
+# (5 dropped: window). Each total on its own line; the window's 5 must not be in the backlog's.
+mkbar wbar4 $ID $(printf '0x%04x0003' $MAJOR)
+out4=$(timeout 10 "$TOOL" --fake-bar wbar4 --fake-dma --fake-fifo r100 --fake-drop-every 10 --fake-preload 50 --fake-arrive-at-en 50 -o w4 2>&1); rc4=$?
+if [ $rc = 0 ] && cmp -s e100 w1 && grep -q '10 records were dropped in the start-up window, before the log DMA was on (LOG_DROPS 0 -> 10): not counted' <<< "$out" \
+   && ! grep -q 'WARNING' <<< "$out" && ! grep -q 'dropped before this drainer started' <<< "$out" \
+   && [ $rc4 = 0 ] && cmp -s e100 w4 && grep -q '^.*: 5 records were dropped before this drainer started (idle backlog: FIFO full; LOG_DROPS 5 at start)' <<< "$out4" \
+   && grep -q '5 records were dropped in the start-up window, before the log DMA was on (LOG_DROPS 5 -> 10)' <<< "$out4" \
+   && [ $rc2 = 1 ] && grep -q 'start-up window.*counted as loss (--strict)' <<< "$out2" \
+   && [ $rc3 = 1 ] && cmp -s e100 w3 && grep -q '5 records were dropped in the start-up window' <<< "$out3" \
+   && grep -q 'gaps 4 (4 lost), LOG_CLEAR gaps 0, lost after the last record 1 (LOG_SEQ 100), LOG_DROPS 0 -> 10 (+5)' <<< "$out3"; then
+  pass "start-up window drops: reported apart from the backlog (5 + 5 on two lines), rc 0; rc 1 with --strict; drops after EN still loss"
+else fail "start-up window" "rc $rc/$rc2/$rc3/$rc4: $(grep -E 'window|before this|records in' <<< "$out$out3$out4" | head -6)"; fi
+
 # 5. --batch 1 (one record per LOG_COUNT read).
 run --fake-fifo recs --batch 1 -o raw4 > /dev/null 2>&1
 cmp -s recs raw4 && pass "--batch 1: byte-identical" || fail "--batch 1" "differs"
