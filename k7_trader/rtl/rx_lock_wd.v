@@ -37,6 +37,10 @@
 // not locked since (empty, far end down) never escalates again; nor does one whose restarts come
 // faster than 3 ms (the 2.1 ms PHY-request cadence above), so that is once per outage too. rx_wd_esc (below, one for both cages)
 // turns esc_req into a soft_reset_rx_in pulse, at most once per HOLDOFF_MS.
+// The time without a qualified lock counts only while `held` is set. Otherwise a cage that had no
+// lock for over ESC_MS (a late first lock, or an outage longer than ESC_MS after an escalation) would
+// arm `held` 3 ms after it locks, while the time was still saturated, and escalate before the 10 ms
+// qualified lock cleared it.
 `default_nettype none
 module rx_lock_wd #(
     parameter integer FR_HZ       = 100_000_000,   // freerun (eth10g clk, the wizard's sysclk_in)
@@ -111,7 +115,7 @@ module rx_lock_wd #(
         end
         if (!alive) stable <= 0;
         else if (stable != SLIM[SW-1:0]) stable <= stable + 1'b1;
-        if (esc_ack || stable == SLIM[SW-1:0]) noq <= 0;
+        if (esc_ack || stable == SLIM[SW-1:0] || !held) noq <= 0;   // counts only while armed (PR #77 review)
         else if (noq != ELIM[EW-1:0]) noq <= noq + 1'b1;
         if (gt_restart || soft_rx) since <= 0;
         else if (since != ALIM[AW-1:0]) since <= since + 1'b1;

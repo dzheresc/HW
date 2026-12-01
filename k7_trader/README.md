@@ -88,6 +88,9 @@ SFP A TX <- MAC <- TX mux (orders first, whole frames) <- tr_tx <- kill gate <- 
     start. A cage that has not locked since its last escalation (empty, or the far end down) does not
     escalate again. Neither does one whose restarts come less than 3 ms apart (the 2.1 ms PHY
     requests), so it is once per outage.
+  - The 0.75 s are counted only while the hold is armed. Before PR #77's review fix, the time saturated
+    during a long outage (or before a late first lock), and the hold arming 3 ms into the relock
+    escalated before the 10 ms qualified lock cleared it.
   - `rx_wd_esc` pulses `soft_reset_rx_in` for 1 us. Both RX FSMs restart from INIT and clear their holds.
     TX and the QPLL stay on POR / VIO only (`soft_reset_tx_in`).
   - The other cage's RX drops for about 40 us (simulated) and comes back on its own.
@@ -105,18 +108,22 @@ SFP A TX <- MAC <- TX mux (orders first, whole frames) <- tr_tx <- kill gate <- 
   - That plain FSM never recovers from a wedged RX (lock toggling every 20 us with bad blocks) or from a
     frozen PCS clock. With the watchdog, each recovers with exactly one restart and no escalation.
   - Signal loss recovers in both. No RX FSM ever asserts a PLL reset.
-  - A second watched cage shares the escalation, with the time constants scaled down: 1 ms backstop,
+  - A second watched cage (B) shares the escalation, with the time constants scaled down: 1 ms backstop,
     escalation after 40 ms instead of 750, and a 20 ms holdoff. These stay real time: the PHY watchdog's
     2 ms, the 10 ms qualified lock (it must stay above the 2.1 ms PHY cadence) and the 3 ms / 3.6 ms hold
     timings.
+  - B's far end appears only at 45 ms, past the escalation time (a late first lock): no escalation.
   - A's far end then behaves like the CX3 above: block lock, but no control blocks.
     - 25 ms of it (about 11 PHY-request firings; the 0.2 s bounce, scaled) do not escalate, and A's AGC
       hold stays set.
-    - 60 ms of it (the 3 s outage) escalate exactly once, 40-45 ms after it started. That clears the
-      hold, which stays clear (the restarts come every 2.1 ms).
-    - There are no further escalations.
+    - 100 ms of it (a long outage, running on well past the escalation time) escalate exactly once,
+      40-45 ms after it started. That clears the hold, which stays clear (the restarts come every
+      2.1 ms).
+    - There are no further escalations, also not when A relocks.
     - B gets one RX restart, is down for at most 40 us, and its watchdog does not fire.
-  - `tb_rxwd` covers the holdoff and the hold gate in detail.
+  - `tb_rxwd` covers the holdoff and the hold gate in detail, with the real 10 ms qualified lock (above
+    the 3 ms gate). That includes a late first lock and a relock after an outage longer than the
+    escalation time past an escalation.
 - **Not covered.** A moderate error rate with lock held (fewer than 1023 bad blocks per 125 us) triggers
   nothing, as on the KU5P.
 
