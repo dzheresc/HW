@@ -145,7 +145,8 @@ module tb_logdma;
   end
 
   // ---------------- record source (core clock) ----------------
-  // Record k: ts = k, kind 0x01, aux = k, msg = 8 copies of ~k. tr_log fills component and seq.
+  // Record k: ts = k, kind 0x01, aux = k, msg word i = ~k ^ (i * 0x11111111) (distinct words, so a swap
+  // of tr_log's FIFO quarters or of words within one shows). tr_log fills component and seq.
   int gen_target = 0, gen_n = 0, gen_gap = 0, gap_cnt = 0;
   always @(posedge tx_clk) begin
     push <= 0;
@@ -154,7 +155,7 @@ module tb_logdma;
       reg [511:0] r;
       r = 0;
       r[63:0] = gen_n;  r[79:72] = 8'h01;  r[255:224] = gen_n;
-      for (int i = 0; i < 8; i++) r[256 + 32 * i +: 32] = ~gen_n;
+      for (int i = 0; i < 8; i++) r[256 + 32 * i +: 32] = ~gen_n ^ (i * 32'h11111111);
       rec[512:0] <= {1'b0, r};
       push <= 2'b01;
       gen_n <= gen_n + 1;
@@ -197,7 +198,7 @@ module tb_logdma;
     if (r[79:72] != 8'h01) begin fail($sformatf("%s: kind %h", src, r[79:72])); return; end
     if (r[255:224] != k) fail($sformatf("%s: record %0d aux %0d", src, k, r[255:224]));
     for (int i = 0; i < 8; i++)
-      if (r[256 + 32 * i +: 32] != ~k) begin fail($sformatf("%s: record %0d payload word %0d", src, k, i)); break; end
+      if (r[256 + 32 * i +: 32] != (~k ^ (i * 32'h11111111))) begin fail($sformatf("%s: record %0d payload word %0d", src, k, i)); break; end
     if (last_k >= 0 && k <= last_k) fail($sformatf("%s: record %0d after %0d (duplicate / out of order)", src, k, last_k));
     if (last_seq >= 0 && seq != last_seq + 1) begin
       if (seq <= last_seq) fail($sformatf("%s: seq %0d after %0d", src, seq, last_seq));
