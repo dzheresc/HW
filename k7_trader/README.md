@@ -4,7 +4,11 @@ Fair-value arbitrage market taker on the K7 card, event log over PCIe. Part of t
 
 Status: phase 4, the RTL shell with the HLS `strategy` core (`rtl/tr_strat_hls.v`, `HLS_CORE=1`, the
 default); `rtl/tr_strat_stub.v` stays as the `HLS_CORE=0` alternative. Simulation PASS in both modes
-(`sim/run_sim.sh`). Not loaded on hardware.
+(`sim/run_sim.sh`). Accepted on hardware 2026-12-01 with ku5p_exchange 8fe46a0 (TRADER_PORT=A, the K7 on
+KU5P lane 1): tick-to-trade 230 / 243 / 346 / 352 ns min / p50 / p99 / max in the 10-minute 20k msg/s soak. **In
+the K7 flash since 2026-12-01** (8b68e01, VERSION 0x00110001), so `fpgaflash -b k7 reboot` brings back a freshly
+reset trader. The previous flash (k7_link heartbeat, 0x00050001) is backed up on oldgamer in `~/flash_backups/`.
+The build notes below are history from the bring-up.
 
 Build 2026-11-30 of main 99323a3 + this branch, core 241e503 (Vivado 2024.2, agentic VM, node 0, 36 min):
 WNS +0.063 ns, WHS +0.013 ns, 0 critical warnings, all bus-skew constraints met (worst 3.2 ns slack);

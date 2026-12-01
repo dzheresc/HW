@@ -72,21 +72,30 @@ Kintex-7 xc7k325t:
 - `k7_cap_ab/` - k7_cap with both SFP+ cages captured into one hugepage ring (port in every record, one pcapng
   interface per cage); flash programmer and REBOOT kept (2024.2; verified on hardware by JTAG load)
 - `k7_link/` - dual-port 10G test: replies to ARP, ping and UDP echo on both SFP+ ports, port A also sends a
-  1/s ARP heartbeat to the KU5P (2024.2; in the K7 flash since 2026-11-29; both ports verified on hardware)
+  1/s ARP heartbeat to the KU5P (2024.2; in the K7 flash 2026-11-29 to 2026-12-01; both ports verified on hardware)
 - `k7_echo/` - cut-through 10G echo on SFP A with per-frame latency over PCIe (`k7echo`); 40-50 ns
   first byte in to first byte out, requests from `ku5p_10g`
 - `k7_hls/` - Vitis HLS test kernel behind BAR0 (AXI-Lite bridge), checked from the host with `hlstest`
 
 Lab wiring (hosts, cards, 10G ports, addresses): `docs/10g-lab-map.html` (open in a browser).
 Echo-latency findings, KU5P end 2 to K7 SFP A: `docs/echo-latency.md`.
+Trading sim for newcomers (components, topology, a first live session): `docs/exchange-guide.md`.
 
 Kintex UltraScale+ KU5P:
 - `ku5p_pcie/` - x8 card: PCIe endpoint, flash programming and reload over PCIe, `fpgaflash` host tool
 - `ku5p_ddr/` - x8 card: DDR4 memory test and host DMA over PCIe, C++ test tool (status in its README)
 - `ku5p_10g/` - x8 card: QSFP28 as 4 x 10GBASE-R (40G-to-4x10G breakout), a MAC with an ARP / ping / UDP-echo
-  responder on each port, `qsfp10g` host tool (2024.2; in flash; all 4 ports verified on hardware)
+  responder on each port, `qsfp10g` host tool (2024.2; in flash until 2026-12-01; all 4 ports verified on hardware)
 - `ku5pf_ddr/` - RK-XCKU5P-F: DDR4 test over JTAG
-- `ku5p_hls/` - x8 card: the same Vitis HLS test kernel on the KU5P (flash-only load, no JTAG)
+- `ku5p_hls/` - x8 card: the same Vitis HLS test kernel on the KU5P (was flash-loaded; load over JTAG now, since the flash holds ku5p_exchange)
+
+Trading sim (both cards plus zlab; spec and architecture in `ku5p_exchange/doc/`):
+- `ku5p_exchange/` - KU5P: exchange with 4 order books, an HLS matching engine, market data over 10G, and an event log
+  by PCIe DMA; `exlog` / `exctl` host tools (in the KU5P flash since 2026-12-01)
+- `k7_trader/` - K7: fair-value arbitrage trader with an HLS strategy core, kill switch and rate limit, and log DMA;
+  `trlog` / `trctl` (in the K7 flash since 2026-12-01)
+- `order_client/` - `oec` on zlab: single orders, liquidity flow, market-data listener, log decode; bench runbook `BENCH.md`
+- `trading_sim/` - the whole system in software (exsim, trsim, oec) and `simcheck`, the log checker for software and card runs
 
 Host tools (no FPGA design):
 - `rdma-rtt/` - TCP/UDP/RDMA RTT benchmark, overload and tuning tests on the zlab-oldgamer 25G links; `echo10g` for

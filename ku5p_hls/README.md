@@ -25,7 +25,7 @@ Run `gen_ip.tcl` once before `build.tcl`. `build.tcl` sets `generate_synth_check
 
 ## Load
 
-No JTAG cable on this card: flash it (`fpgaflash -b ku5p write`, `verify`, `reboot`) and put `ku5p_10g` back afterwards. All four QSFP links are down while it runs.
+Originally the card had no JTAG cable and this design went into flash (`fpgaflash -b ku5p write`, `verify`, `reboot`), with `ku5p_10g` put back afterwards. Since 2026-11-30 the KU5P has a JTAG cable, so load this design over JTAG instead. The flash has held ku5p_exchange since 2026-12-01; don't overwrite it. All four QSFP links are down while it runs.
 
 ## Results (2026-11-29, Vivado/Vitis 2024.2)
 
