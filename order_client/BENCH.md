@@ -4,6 +4,17 @@ The first live session runs oec on zlab against `ku5p_exchange` on the KU5P card
 
 Sections 1-5 cover the client side and log capture; sections 6-8 add exchange control, the K7 trader and a first trading session. Loading or flashing the KU5P is a separate step with its own gates (architecture.md "Bench"). **Sections 1-5 change nothing on the FPGAs; sections 6-8 change FPGA state** (exchange and trader registers): see the ⚠ marks.
 
+**Lab state on 2026-12-01 (read this first):**
+- Both cards boot the accepted images from flash: ku5p_exchange 8fe46a0 (0x00100001) and k7_trader 8b68e01
+  (0x00110001). The JTAG load in 7.1 is only needed for a different build. `sudo ~/ku5p_pcie/bin/fpgaflash -b k7 reboot`
+  gives a freshly reset trader; tell R3 first, as for any load.
+- After an `fpgaflash ... reboot`, PCIe memory decode is off and BAR reads return all-ones. Turn it back on with
+  `sudo setpci -s 02:00.0 COMMAND=0002:0002` (K7) or `01:00.0` (KU5P). A host reboot needs nothing extra.
+- The flashed K7 has the HLS strategy core and #31's kill-release fix, so the stub-core caveats in 7.2 and 8 don't apply.
+- On zlab the deployed client is `~/oec/bin-perf/oec` (e08eda9); `~/oec/bin` doesn't exist right now. Either use
+  `OEC=~/oec/bin-perf/oec` or deploy to `~/oec/bin` as in section 1. The checker R3 uses is `~/r3_k7trader/bin/simcheck2`
+  (built from main c73dd25).
+
 **Session name:** pick it **once**, on the VM, and set the same value in every shell you use, including each zlab/oldgamer login:
 
     export S=2026-11-30-1400        # the session name; the same in every shell

@@ -44,8 +44,10 @@ Three new projects, each a self-contained folder in HW (protocol: `doc/protocol.
   sees a 4-bit session index in the input tag and returns it on OE outputs.
 - PCIe registers: per-symbol band base / halt, `CLEAR`, MD destinations (ip/mac/port per lane),
   counters, log FIFO / DMA, VERSION, FEAT.
-- Must keep ku5p_pcie's PCIe endpoint, flash SPI and REBOOT working: the KU5P has **no JTAG**, so a
-  bad image can only be recovered with a cable on J4. Gates before any exchange image is flashed:
+- Must keep ku5p_pcie's PCIe endpoint, flash SPI and REBOOT working. (Update 2026-12-01: the KU5P has had a JTAG
+  cable since 2026-11-30, so a bad image is recovered over JTAG. MultiBoot was shelved, and the exchange is in flash
+  as a single image at 0. The gates below are the original plan.) Originally the KU5P had **no JTAG**, so a
+  bad image could only be recovered with a cable on J4. Gates before any exchange image is flashed:
   1. **Bitstream compression + MultiBoot layout** (golden ku5p_10g/ku5p_pcie image at 0, the exchange
      in the upper half, fallback to golden on a configuration error): the 16 MB flash cannot hold two
      uncompressed images. This is its own task, done and tested with known images first.
