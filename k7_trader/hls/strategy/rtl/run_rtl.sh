@@ -11,7 +11,7 @@ fail=0
 for mode in isolated stress; do
   args="-testplusarg vec=vectors.txt"; [ $mode = stress ] && args="-testplusarg stress -testplusarg seed=${SEED:-7} -testplusarg vec=vectors_stress.txt"
   rc=0; $V/xsim tb_rtl -R $args > xsim_$mode.out 2>&1 || rc=$?
-  grep -E "MISMATCH|PASS|FAIL|input:" xsim_$mode.out | head -12 || true
+  grep -E "MISMATCH|PASS|FAIL|input:|^LAT|^OCC" xsim_$mode.out | head -12 || true
   if [ $rc -eq 0 ] && grep -q "^PASS" xsim_$mode.out && ! grep -q "MISMATCH\|^FAIL" xsim_$mode.out; then echo "rtl $mode: PASS"
   else echo "rtl $mode: FAIL"; fail=1; fi
 done

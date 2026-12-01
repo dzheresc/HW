@@ -1,23 +1,20 @@
 # strategy (HLS): design note
 
-Status (2026-11-30): v0.3 on tx-hls-ooc. This header is the current state; the sections further down
-are history, and their numbers are those of their own version.
+Status (2026-11-30): v0.4 on tx-hls-timing (timing margin and latency, see "v0.4" at the end). This
+header is the current state; the sections further down are history, and their numbers are those of
+their own version.
 - Bit-exact against `tr::Strategy` in C-sim, co-sim (`ap_ctrl_hs` variant) and the deployed
   `ap_ctrl_none` RTL (`./run.sh rtl`: isolated and stress, 20000 events each).
-- A firing `'Q'` event takes **16 cycles** (co-sim).
-- Input read → order TVALID: **11-15 cycles, mean 12.3**. Measured by review over the 295 orders of
-  the 20k isolated RTL run. The order write is issued 6 FSM states after the read, but the states
-  are not single cycles.
-- R3's in-shell t2t: **29/41/31.5 cycles** min/max/mean on 37f45ac, and the same on R3's 241e503
-  integration. c684da2's whole-state snapshot gave 43/56/45.3.
-- Resources (csynth at 6f64db1): 20.2k LUT, about 19.9k FF, 4 DSP, 0 BRAM. Estimated slack
-  +0.09 ns at 6.2 ns with 22 % uncertainty.
-- OOC post-route **WNS +0.253 ns, WHS +0.024 ns** (241e503, prm as ap_fifo; boundary-flop wrapper,
-  0.15 ns uncertainty). 6f64db1 gave +0.208. With the wrapper flops: 20.7k LUT, 22.0k FF.
-  - The worst path is the replicated symbol-index register into the offset register of the packed
-    position/edge slice, with 0 logic levels, i.e. routing.
-  - This does not include the combinational paths at the shell boundary (see v0.3 below); R3's full
-    build is the timing gate.
+- Input read → order TVALID (`./run.sh rtl` isolated, `LAT` line): **6-10 cycles, mean 7.28**
+  (v0.3: 10-14, mean 11.28, same harness). It depends on the symbol: each lower-numbered symbol
+  costs one skip state.
+- Shell sim (`sim/run_sim.sh hls`) t2t: **25/37/27.5** cycles min/max/mean (v0.3: 29/41/31.5).
+- Resources (csynth): 20.7k LUT, 18.0k FF, 4 DSP, 0 BRAM; estimated slack +0.04 ns at 6.2 ns with
+  22 % uncertainty.
+- OOC post-route **WNS +0.512 ns, WHS +0.020 ns** (v0.3: +0.253). The worst paths are logic (the
+  evaluation compares, the log record mux behind the stream regslices), not FSM fanout.
+  - This does not include the combinational paths at the shell boundary (see v0.3 below); the full
+    shell build is the timing gate.
 
 The design note below predates the interface decisions; the "v0 as built" and later sections are
 authoritative for their versions, this header for the current one.
@@ -357,3 +354,58 @@ both ports as ap_fifo, the core sees both in the same cycle and takes the parame
   - an FV write and an EDGE write that make a resting top cross;
   - RATE 3, then KILL 0 with 4 crossing symbols: 3 orders with consecutive tokens, plus one D_RATE;
   - fill → MAXPOS → `'Q'` (room after a fill).
+
+## v0.4 (tx-hls-timing): timing margin and latency
+
+The full K7 build of 2da708f (tx-logdma) met timing with the core's worst txclk2 path at +0.058 ns.
+All of the core's worst paths had the same shape: an FSM state bit, ANDed with the log regslice
+ready, drives the D mux or the CE of HLS **branch copies** of state registers. These were
+`eb_pk_loc_3` / `es_pk_loc_3` (256 bits each), `es_pk_load` / `eb_pk_load` (256-bit CE from state
+1), and `room_b/s_*_loc` (64 bits each). The fill ran at 3 call sites in the OE branches, on packed
+256-bit registers. For every branch HLS kept SSA copies of each register the branch writes, and
+merged them at the join.
+
+A second finding: HLS 2024.2 gives every arm of an if/else the length of the longest arm before
+the join, and every per-symbol `if (k == s)` branch its own FSM state. The `'Q'` path therefore
+waited for the OE arm (3 log writes plus the fill multiply) and for the 4 per-symbol top-store
+states.
+
+Changes (behaviour unchanged, bit-exact):
+- pos / eb / es are per-symbol `ap_int<64>` registers (`pos64`, `eb`, `es`). The status ports are
+  their concatenation.
+- An OE response only decides inside its branches (`oe_resp` returns `OeAct`). The records
+  (pre / position / S_DONE, in the model's order) and the single fill are written once,
+  straight-line, with select updates per symbol.
+- The OE handling runs after the evaluations. An OE event requests none, and `if (evmask != 0)`
+  skips the evaluation block in one state.
+- MD: no per-symbol branch. `known[]` is a select. The new top is stored by `evaluate()` itself
+  (`tp = auxv ? tq : top[s]`), so there are no `top_load` / `tp` copies (4 × 200 bits each).
+- `evaluate()` builds the order message unconditionally, and the record's msg is a select, so the
+  `rec_msg` copies (4 × 256 bits) are gone.
+- Registers ≥ 64 bits in the generated RTL: 17.9k bits → 12.6k bits.
+
+Results, v0.3 → v0.4:
+
+| | v0.3 (52997ae) | v0.4 |
+|---|---|---|
+| OOC post-route WNS / WHS | +0.253 / +0.024 ns | **+0.512 / +0.020 ns** |
+| csynth LUT / FF | 20.2k / 19.9k | 20.7k / 18.0k |
+| read → order TVALID (RTL isolated) | 10-14, mean 11.28 | **6-10, mean 7.28** |
+| shell sim t2t (`run_sim.sh hls`) | 29 / 41 / 31.5 | **25 / 37 / 27.5** |
+| occupancy, firing `'Q'` | 15 | 12 |
+| occupancy, non-firing `'Q'` (mean) | 14.98 | 11.04 |
+| occupancy, MD `'A'`/`'X'`/`'E'` | 10 | 5 |
+| occupancy, OE response (mean) | 9.16 | 10.03 |
+| occupancy, parameter write (mean) | 14.18 | 13.23 |
+
+The occupancy is measured from the read edge to the FSM's return to state 1. The next read can
+come one cycle later. `tb_rtl.sv` prints these numbers in isolated mode as `LAT` / `OCC` lines; they
+are reported, not checked.
+
+Checks: `./run.sh regress` PASS (3 × 300k C-sim, now at 2^60, co-sim 3k, latency co-sim, RTL
+isolated and stress at 20k each). `sim/run_sim.sh` PASS with the HLS core. `model/` `make test`
+PASS.
+
+The full shell build is the real gate. OOC does not see the shell's placement: v0.3 was +0.253 in
+OOC and +0.058 in the full build.
+
