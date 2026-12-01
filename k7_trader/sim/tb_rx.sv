@@ -5,8 +5,8 @@
 //     a snapshot (does not advance the seq);
 //   - OE: first, in order, ahead (OE gap record), behind (duplicate: dropped, its record, no id taken),
 //     seq 1 with another ts48 (restart record), an epoch change with a gap (expectation back at 1);
-//   - cut frames: a 1-beat bad frame 20 cycles after a datagram and one right after a datagram that logs
-//     a gap record (both: no effect, no record); a datagram cut to 5 beats with bad and with good FCS
+//   - cut frames: a 1-beat bad frame as the first frame after reset, 20 cycles after a datagram and right
+//     after a datagram that logs a gap record (all: no effect, no record); 2, 3 and 4 beats (ignored); a datagram cut to 5 beats with bad and with good FCS
 //     (no slot leaked, E_BAD_FCS / E_LENGTH record, header all zero), to 6 beats (no header byte yet:
 //     zero) and 7 beats (header word 0, so the seq); a bad magic (E_MAGIC); a frame to another port
 //     (ignored).
@@ -130,6 +130,8 @@ module tb_rx;
     int ul;
     initial begin
         repeat (5) @(negedge clk); rst = 0; repeat (3) @(negedge clk);
+        // a 1-beat bad frame as the very first frame after reset: no effect, no record
+        mk(MDP, 0, 96, 1, 960, 1, 0, 48'h0);  send(1, 1, 0, 20);
         // ---- MD ----
         // A: first datagram: epoch record (old epoch 0 -> 1), header flags: epoch change
         mk(MDP, 0, 1, 1, 100, 1, 0, 48'h1);  xhdr(1, 1, mdflags(1, 0, 1, 0), id, PEER, 1);  xmsg(100);
@@ -141,6 +143,8 @@ module tb_rx;
         // C, D: delivered intact
         mk(MDP, 0, 3, 1, 300, 1, 0, 48'h3);  xhdr(3, 1, mdflags(1, 0, 0, 0), id++, PEER, 1);  xmsg(300);  send(0, 0, 0, 20);
         mk(MDP, 0, 4, 2, 400, 1, 0, 48'h4);  xhdr(4, 1, mdflags(1, 0, 0, 0), id++, PEER, 2);  xmsg(400);  xmsg(401);  send(0, 0, 0, 20);
+        // cut to 2, 3 and 4 beats (bad FCS): ended before the address was complete, not to us: ignored
+        mk(MDP, 0, 5, 1, 940, 1, 0, 48'h0);  send(2, 1, 0, 20);  send(3, 1, 0, 20);  send(4, 1, 0, 20);
         // a datagram cut to 5 beats, bad FCS: no slot leaked (bug b), E_BAD_FCS record (header not received: zeros)
         mk(MDP, 0, 5, 1, 950, 1, 0, 48'h0);  ul = 24 + 32;
         xrec(K_ERROR, E_BAD_FCS, 0, 32'h0A140002, PEER, ul, 0, 1);  send(5, 1, 0, 20);
