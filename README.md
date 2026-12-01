@@ -87,7 +87,7 @@ Kintex UltraScale+ KU5P:
 - `ku5p_10g/` - x8 card: QSFP28 as 4 x 10GBASE-R (40G-to-4x10G breakout), a MAC with an ARP / ping / UDP-echo
   responder on each port, `qsfp10g` host tool (2024.2; in flash until 2026-12-01; all 4 ports verified on hardware)
 - `ku5pf_ddr/` - RK-XCKU5P-F: DDR4 test over JTAG
-- `ku5p_hls/` - x8 card: the same Vitis HLS test kernel on the KU5P (flash-only load, no JTAG)
+- `ku5p_hls/` - x8 card: the same Vitis HLS test kernel on the KU5P (was flash-loaded; load over JTAG now, since the flash holds ku5p_exchange)
 
 Trading sim (both cards plus zlab; spec and architecture in `ku5p_exchange/doc/`):
 - `ku5p_exchange/` - KU5P: exchange with 4 order books, an HLS matching engine, market data over 10G, and an event log

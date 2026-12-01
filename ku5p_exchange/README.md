@@ -5,7 +5,7 @@ Exchange on the KU5P card: order ingestion, order books, matching engine, market
 Status: phase 4, the RTL shell. `model/` holds the C++ reference model and `exsim` (see `model/README.md`),
 `hls/match_engine` the HLS core. The FPGA design (`rtl/`, `build.tcl`) wraps the core; simulations pass
 (see "RTL shell" below). Accepted on hardware 2026-12-01 with k7_trader 8b68e01: 10-minute soak at 20k msg/s,
-simcheck 0 violations, 138 M log records with 0 lost. **In the KU5P flash since 2026-12-01** (8fe46a0, VERSION
+simcheck 0 violations, 138 M log records from both cards with 0 lost. **In the KU5P flash since 2026-12-01** (8fe46a0, VERSION
 0x00100001, single image at 0; MultiBoot was shelved once the KU5P got a JTAG cable). The previous flash
 (ku5p_10g v3, 0x000A0003) is backed up on oldgamer in `~/flash_backups/`.
 

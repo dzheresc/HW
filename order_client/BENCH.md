@@ -10,7 +10,7 @@ Sections 1-5 cover the client side and log capture; sections 6-8 add exchange co
   gives a freshly reset trader; tell R3 first, as for any load.
 - After an `fpgaflash ... reboot`, PCIe memory decode is off and BAR reads return all-ones. Turn it back on with
   `sudo setpci -s 02:00.0 COMMAND=0002:0002` (K7) or `01:00.0` (KU5P). A host reboot needs nothing extra.
-- The flashed K7 has the HLS strategy core and #31's kill-release fix, so the stub-core caveats in 7.2 and 8 don't apply.
+- The flashed K7 has the HLS strategy core and #31's kill-release fix, so the kill-off caveat in 7.2 and the stub-core caveat in 8 don't apply.
 - On zlab the deployed client is `~/oec/bin-perf/oec` (e08eda9); `~/oec/bin` doesn't exist right now. Either use
   `OEC=~/oec/bin-perf/oec` or deploy to `~/oec/bin` as in section 1. The checker R3 uses is `~/r3_k7trader/bin/simcheck2`
   (built from main c73dd25).
@@ -256,7 +256,7 @@ Run the trader's drainer next to exlog. The two use separate per-card locks, so 
 - **Verify:** `trctl kill on` exits 0 only once KILL reads back 1. The trader then sends no more orders: in `trlog --stats`, `ORDERS` stops growing and `KILL_DROPS` counts the orders the gate dropped.
 - **If trctl fails** (exit 1 or 2):
   1. `sudo ~/hwtools/bin/exctl halt SYM on` for each symbol. The exchange then rejects every new order with `'H'`, and cancels still work.
-  2. Last resort: `sudo ~/ku5p_pcie/bin/fpgaflash -b k7 reboot` returns the K7 to its flash image, which isn't a trader. This needs R3's OK, as for any load.
+  2. Last resort: `sudo ~/ku5p_pcie/bin/fpgaflash -b k7 reboot` reloads the K7 from flash. Since 2026-12-01 that image is the trader (8b68e01), so the card comes back with every symbol disabled. Then run `sudo setpci -s 02:00.0 COMMAND=0002:0002`. This needs R3's OK, as for any load.
 - **Afterwards:** kill stays on until the bring-up order of 7.2 is run again, ending with `kill off`.
 
 ## 8. First trading session (outline)

@@ -12,7 +12,7 @@ K7 k7_trader 8b68e01, VERSION 0x00110001).
 | Trader tick-to-trade | 243 ns median, 346 ns p99 |
 | Exchange, order in → first response out | 236 ns median |
 | Client order flow in the 10-minute soak | 20k msg/s |
-| Log records in that soak | 138 M, 0 lost; simcheck 0 violations |
+| Log records in that soak (both cards) | 138 M, 0 lost; simcheck 0 violations |
 
 ## What it does, in plain words
 
@@ -188,9 +188,12 @@ it in every shell:
 
    Each drainer prints its record count and any gaps, and exits 1 if anything was lost.
 
-10. **Let the referee check everything** (zlab).
+10. **Let the referee check everything.** zlab can't reach oldgamer by name, so copy the card logs over through
+    the VM:
 
-        scp oldgamer:$R/ex.log oldgamer:$R/tr.log ~/$R/
+        # on the VM (same $S and $R as above)
+        D=$(mktemp -d); scp oldgamer:$R/ex.log oldgamer:$R/tr.log $D/ && scp $D/ex.log $D/tr.log zlab:$R/
+        # on zlab
         cd ~/$R && ~/r3_k7trader/bin/simcheck2 --t2t-scale k7 --stall-ms 0 \
             ex.log tr.log flow.log md.log > summary.txt; echo rc=$?
 
