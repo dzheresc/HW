@@ -219,6 +219,7 @@ module top (
   wire [63:0]  xgmii_rxd_a, xgmii_rxd_b;
   wire [7:0]   xgmii_rxc_a, xgmii_rxc_b;
   wire [31:0]  spi_rdata;
+  wire [47:0]  eth_rxwd;      // GT RX restart counts (eth10g clk, Gray), ETH_RXWD 0x044, ETH_RXESC 0x048
 
   // Both cages only receive: their transmitters send XGMII idle (keeps the links up)
   eth10g eth (
@@ -235,7 +236,7 @@ module top (
     .xgmii_rxd_a(xgmii_rxd_a), .xgmii_rxc_a(xgmii_rxc_a),
     .xgmii_txd_b({8{8'h07}}), .xgmii_txc_b(8'hFF),
     .rx_pcs_clk_b(rx_pcs_clk_b), .rx_pcs_rst_b(rx_pcs_rst_b),
-    .xgmii_rxd_b(xgmii_rxd_b), .xgmii_rxc_b(xgmii_rxc_b), .link()
+    .xgmii_rxd_b(xgmii_rxd_b), .xgmii_rxc_b(xgmii_rxc_b), .link(), .rxwd(eth_rxwd)
   );
 
   // ---------------- packet capture on SFP A and SFP B ----------------
@@ -277,7 +278,7 @@ module top (
     .clk(user_clk), .rst(por),
     .req(r_req), .we(r_we), .addr(r_addr), .wdata(r_wdata), .ack(bus_ack), .rdata(spi_rdata),
     .link_status(link_status),
-    .eth_stat(eth_stat_s2), .eth_rates(eth_rates_u),
+    .eth_stat(eth_stat_s2), .eth_rates(eth_rates_u), .eth_rxwd(eth_rxwd),
     .spi_sck(spi_sck), .spi_cs_n(spi_cs_n), .spi_mosi(spi_mosi), .spi_miso(spi_miso), .busy_o(spi_busy),
     .reboot_go(reboot_go)
   );
