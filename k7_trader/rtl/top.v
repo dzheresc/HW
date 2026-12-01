@@ -224,8 +224,10 @@ module top #(
   // The trader's reset (trader_port's TX side and tr_shell): eth's TX PCS reset, piped two stages
   // in the TX PCS clock. That net drives ~500 loads across the chip, and its route to tr_shell's
   // reset replicas was a txclk2 worst path (+0.138 ns, 5.6 ns of route). Both trader blocks get
-  // the same delayed reset, so they leave it in the same cycle (two cycles after the rest of the
-  // TX PCS domain: eth10g, link_port); nothing crosses between them and those blocks in reset.
+  // this delayed reset: trader_port leaves it two cycles after the rest of the TX PCS domain
+  // (eth10g, link_port), and tr_shell, which registers it once more (its replicated rst), one
+  // cycle after trader_port. Nothing reaches the shell in that cycle: trader_port's RX FIFO starts
+  // empty (a frame takes many cycles to arrive) and the shell's order stream is idle in reset.
   // p2 is the one with the loads (~235 in trader_port, plus tr_shell's rst replicas): it is replicated
   // (max_fanout) so each copy can sit near its loads; p1 feeds only the p2 copies. (#84 review: with
   // max_fanout on p1, p2 stayed one flop driving 309 loads and the path kept its 6 ns route.)
