@@ -115,7 +115,19 @@ the same way.
 Built on ku5p_10g (`rtl/top.v`, `qsfp10g.v`, `link_port.v`): PCIe endpoint, flash SPI and REBOOT
 unchanged (pcie_cq_pio.v, spi_regs.v, fpga_reboot.v are byte-identical to ku5p_pcie's), the 4 QSFP lanes
 with their MAC + ARP/ping/UDP-7 responders, the BAR0 map below 0xE00. ku5p_10g's latency generator is
-removed; 0xE00..0xFFC is the trading map above. VERSION 0x00100000, MAGIC "EXCH".
+removed; 0xE00..0xFFC is the trading map above. VERSION 0x00100001 (0x00100000 before the log DMA),
+MAGIC "EXCH".
+
+**Log DMA (v2 log transport, `rtl/ex_logdma.v`, BAR0 0x100..0x17F).** The register block, ring and host
+contract are in [doc/logdma.md](doc/logdma.md) (shared with k7_trader). ex_logdma runs on the PCIe user
+clock and takes whole records from ex_log's user-clock FIFO (the one the PIO reads drain) into an
+8-record buffer, then writes them to the host ring as RQ memory writes of up to min(MPS, 256 B) (4
+records at MPS 256, 2 at 128), never across an MPS-aligned boundary, followed by an 8-byte head
+writeback. With EN = 0 (reset) the card is v1 PIO; while EN or BUSY, `LOG_DATA` reads 0. STALLS counts
+episodes (the writer starting to wait for ring space). ABORT (CTRL[2]) and the keep-alive (KA_MS,
+default 200 ms, restarted by TAIL writes and by setting EN) finish a TLP already on the stream, discard
+the rest of the buffer into ABORT_RECS (0x144), send nothing more and lock EN off until RESET. The
+engine resets with the register block and on a PCIe link reset (`user_reset`). The RQ interface is otherwise unused; RC stays tied off.
 
 ```
 lane RX (MAC, frame FIFO) -> lane->core FIFO -> ex_rx (lanes 1, 2) -> ex_merge (sessions, CTRL) -> ex_tap
@@ -208,11 +220,38 @@ header; needs the packaged HLS IP for tb_ex and tb_model):
   delays: 8 errors, e.g. seq 45 count 1 before seq 43 count 2 on both lanes). PASS (5 seeds, ~1600 MD and ~10700 OE frames
   each). The pre-fix ex_tx (o_old / m_old a cycle late) FAILs every seed with MD reorders like R3's
   e8c3925 capture (seq 257 sent before 253 on both lanes).
+- `tb_logdma`: ex_log + ex_logdma against an RQ sink and a host model (3 scrambled 4 KB blocks, one
+  above 4 GB), MPS 256 and 128: every TLP's address, size, MPS boundary and no-overwrite against TAIL,
+  head writebacks (= data bytes sent before them), ring records byte-identical to what was pushed with
+  log_seq gaps = LOG_DROPS, many ring passes with random RQ backpressure, a stalled host (ring full,
+  STATUS[3], STALLS, FIFO drops), LOG_DATA 0 while EN and while BUSY after EN = 0, EN toggled every 80
+  cycles under traffic (no loss, no duplicate), EN = 0 drain / final head / HEAD register, PIO continuing
+  at the next log_seq, two back-to-back LOG_CLEARs in PIO and in DMA mode (the second marker is dropped,
+  never read or sent). Since the PR #68 review it also has the reviewer's cases R1-R10: every register's
+  read-back, clamps and read-only behaviour; a dead host (stop on a full ring, RESET refused while BUSY,
+  ABORT with EN = 0); a session with no TAIL write after RESET; bus master off, dropped and restored
+  mid-run; keep-alive off, restarted by EN, idle with EN = 0; head across 2^32 and the HEAD_LO / HI latch;
+  64 x 4 KB blocks; 64 x 1 GB (flow control on 1 GB); 8 link resets during a data TLP, each next session
+  byte-identical; LOG_CLEAR with a 400-record FIFO backlog; per TLP the STAT_THR bound and per session
+  RECORDS / TLPS against the sink. PASS. Mutants that each FAIL it (checked on this RTL, 2026-12-01): no
+  flow control, no MPS boundary, no block wrap, PIO not gated, PIO gated by EN only, stray marker not
+  dropped, DMA port open during a LOG_CLEAR drain (R10: the session never drains), RESET accepted while
+  BUSY, records taken / TLPs started with bus master off, no threshold writeback, HEAD_HI read live, wrong
+  RECORDS, no 1 GB flow-control clamp, keep-alive counting with EN = 0, BLKCFG not clamped, TIMEOUT 0
+  stored, STATUS[0] = EN and bus master, payload word index not cleared by a link reset (R9), TAIL kept
+  over RESET, STATUS[3] only while EN, STAT_LO bits [2:0] kept.
+  Abort cases: ABORT (with EN in the same write) while a data TLP is on the stream (that TLP completes,
+  nothing after it, HEAD = bytes sent, ABORT_RECS > 0, EN locked, the next PIO record's seq gap = the
+  discarded count), RESET then restart, keep-alive kept up by TAIL writes for 3 ms at KA_MS 1, then
+  expiring 1.0..1.1 ms after the last TAIL write (KA_EXPIRED), restart and full drain: seq gaps = the
+  discarded records, records + discarded + drops = pushed. Mutants (TLPs not stopped by an abort, no
+  keep-alive, EN not locked, buffer not discarded) each FAIL.
 - `tb_front`: ex_rx x2 + ex_merge with frames at the MAC tap: every drop code (0x0110..0x0116) and its
   record, sessions (heartbeat creation, reuse, the 17th key), the whole-datagram FIFO-full drop, CTRL, the
   CLEAR hold and the renumbering at the epoch beat, the RX timestamp. PASS.
 - `tb_pcie`, `tb_reboot`: gate 2 of architecture.md: ku5p_pcie's tb.v against this BAR0 decode (spi_regs
-  ORed with ex_regs; all ku5p_pcie checks plus VERSION, FEAT, REBOOT signature, MAGIC, a reserved offset)
+  ORed with ex_regs and ex_logdma; all ku5p_pcie checks plus VERSION, FEAT, REBOOT signature, MAGIC, a
+  reserved offset, LDMA_ID, an LDMA register write / read back)
   and ku5p_pcie's tb_reboot on this fpga_reboot.v. PASS.
 - `tb_ex`: ex_core with the HLS match_engine RTL, the MMCM, and a real link_port MAC per lane against a
   verilog-ethernet peer MAC: an order and a crossing IOC (every OE response frame and both MD copies byte

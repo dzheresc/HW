@@ -188,12 +188,20 @@ module tr_rx #(
                     if (mac_ok & type_ok & ihl_ok & udp_ok &
                         {dst_ip_hi, B(s_data,0), B(s_data,1)} == LOCAL_IP &&
                         ({B(s_data,4), B(s_data,5)} == MD_PORT || {B(s_data,4), B(s_data,5)} == OE_PORT)) begin
-                        cand  <= 1'b1;
-                        is_md <= {B(s_data,4), B(s_data,5)} == MD_PORT;
-                        if (frag) err <= E_IP_HDR;
-                        // reserve the header slot
-                        hp <= wp;
-                        if (used == D) ovf <= 1'b1; else wp <= wp + 1'b1;
+                        if (s_last) begin
+                            // a frame to us cut at 5 beats (33-40 bytes): rejected here, no header slot
+                            // reserved (the frame-end code below only sees cand from the next cycle on, so
+                            // a slot reserved now would never be rolled back and would reach the core)
+                            ev_drop <= 1'b1;
+                            fe_v <= 1'b1;  fe_code <= s_user ? E_BAD_FCS : E_LENGTH;  fe_hdr <= 128'd0;
+                        end else begin
+                            cand  <= 1'b1;
+                            is_md <= {B(s_data,4), B(s_data,5)} == MD_PORT;
+                            if (frag) err <= E_IP_HDR;
+                            // reserve the header slot
+                            hp <= wp;
+                            if (used == D) ovf <= 1'b1; else wp <= wp + 1'b1;
+                        end
                     end
                 end
                 11'd5: begin need <= 16'd34 + ulen;  tl_ok <= totlen == ulen + 16'd20; end
@@ -226,8 +234,10 @@ module tr_rx #(
                 end
             end
 
-            // frame end: commit or roll back
-            if (s_last && cand) begin : fin
+            // frame end: commit or roll back. cand is this frame's only from beat 5 on: on a 1-beat frame
+            // it still belongs to the previous datagram (cleared at beat 0, registered), which rolled wp back
+            // to that datagram's header slot (the next datagram lost, or delivered without its header)
+            if (s_last && cand && b != 11'd0) begin : fin
                 reg [15:0] e;
                 e = err;
                 if (s_user)                                           e = E_BAD_FCS;
@@ -238,7 +248,9 @@ module tr_rx #(
                     wp <= hp;
                     ev_drop <= 1'b1;
                     fe_v <= 1'b1;  fe_code <= e;
-                    fe_hdr <= (b == 11'd7) ? {aw, hdr[63:0]} : hdr;
+                    // the header bytes this frame carried (word k on beat 6 + k), zeros for the rest:
+                    // hdr still holds the previous datagram's header before beat 6 / 7
+                    fe_hdr <= (b >= 11'd8) ? hdr : (b == 11'd7) ? {aw, hdr[63:0]} : (b == 11'd6) ? {64'd0, aw} : 128'd0;
                 end else begin
                     cm <= 1'b1;  cm_md <= is_md;
                     cm_wp <= wp + mw_now;
@@ -264,7 +276,9 @@ module tr_rx #(
         // record reaches tr_log one cycle later (its ts is stamped there). The lq case below must never
         // share a cycle with the fe_v record (the later block would win and the fe record be lost): it
         // can't, since lq follows a commit and fe_v a rejected frame end, and frame ends are always
-        // more than one cycle apart.
+        // more than one cycle apart: a frame that logs a frame-end record is a candidate, i.e. at least 5
+        // beats long (a 1-beat frame is never one, a 5-beat one ends on its 5th beat), so it ends at least 5
+        // cycles after the previous frame's end.
         lq_kind <= LQ_NONE;
         if (cm) begin
             lq_seq <= c_seq;  lq_oexp <= o_exp;  lq_odiff <= o_diff;  lq_cexp <= c_exp;  lq_cdiff <= c_seq - c_exp;
