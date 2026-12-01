@@ -92,3 +92,8 @@ set_bus_skew -from [get_cells trader/u_eseq_g_reg[*]] -to [get_cells trader/eg_s
 ## The lost-write capture (offset / value / count for the 0x30/0x0120 record) is read in the TX PCS
 ## clock after a toggle sync; bound its skew the same way.
 set_bus_skew -from [get_cells {trader/u_lost_reg[*] trader/u_lost_a_reg[*] trader/u_lost_v_reg[*]}] -to [get_cells trader/m_rec_reg[*]] 6.000
+
+# HLS strategy core: its one-hot FSM state bits each drive ~270 CE/D loads (5.3 ns of route at 347b26c);
+# replicate in synthesis. Matches only with the HLS core (HLS_CORE=1); with the stub read_xdc warns
+# that no cells matched and nothing else changes. hls, 347b26c: core worst +0.126 -> +0.402.
+set_property MAX_FANOUT 48 [get_cells -hier -filter {NAME =~ *g_core.u_core/core/ap_CS_fsm_reg*}]
