@@ -13,6 +13,15 @@
 //   - LOG_DATA reads return 0 while EN; EN = 0 drains, writes the final head back, clears BUSY;
 //     HEAD reads the last written-back head; then PIO reads continue at the next log_seq;
 //   - LOG_CLEAR while DMA runs: the marker never reaches the ring, the LOG_CLEAR record does.
+// Review additions (PR #68 review, its tb_ldma2.sv, merged here as tb_logdma): every register's read-back,
+// clamps and read-only behaviour (R1); a dead host's stop on a full ring, RESET refused while BUSY, ABORT
+// with EN = 0 (R2); a session without a TAIL write after RESET (R3, TAIL is 0 after RESET); bus master
+// off, dropped and restored mid-run, keep-alive with bus master off (R4); keep-alive off, restarted by
+// setting EN, not running with EN = 0 (R5); head across 2^32 and the HEAD_LO / HEAD_HI latch (R6); 64
+// blocks of 4 KB (R7); 64 x 1 GB, flow control on 1 GB and a 1 GB block end (R8); a link reset during a
+// data TLP, 8 times, the next session byte-identical (R9); LOG_CLEAR with a FIFO backlog (R10). Per data
+// TLP: unreported bytes <= STAT_THR - 64 + MPS; per session: RECORDS and TLPS = the sink's counts. The
+// status bits are tr_logdma's (K7): STATUS[0] = EN, STATUS[3] also while a stop drains.
 `timescale 1ns/1ps
 module tb_logdma;
     `include "ex_defs.vh"
@@ -40,10 +49,11 @@ module tb_logdma;
     reg          req = 0, we = 0;  reg [11:2] addr = 0;  reg [31:0] wdata = 0;
     wire [31:0]  rdata;
     reg  [1:0]   mps = 2'd1;
+    reg          lrst = 0;
     reg          bme = 1;
     wire [255:0] rq_tdata;  wire [7:0] rq_tkeep;  wire rq_tlast, rq_tvalid;  wire [61:0] rq_tuser;
     reg          rq_tready = 0;
-    ex_logdma dma (.clk(uclk), .rst(rst), .req(req), .we(we), .addr(addr), .wdata(wdata), .rdata(rdata),
+    ex_logdma dma (.clk(uclk), .rst(rst | lrst), .req(req), .we(we), .addr(addr), .wdata(wdata), .rdata(rdata),
         .max_payload(mps), .bme(bme), .s_valid(dm_valid), .s_data(dm_data), .s_rec(dm_rec), .s_pop(dm_pop),
         .pio_off(pio_off), .rq_tdata(rq_tdata), .rq_tkeep(rq_tkeep), .rq_tlast(rq_tlast), .rq_tvalid(rq_tvalid),
         .rq_tuser(rq_tuser), .rq_tready(rq_tready));
@@ -60,12 +70,13 @@ module tb_logdma;
     endtask
 
     // ---------------- ring geometry (TB copy) ----------------
-    localparam integer SHIFT = 12, NBLK = 3;
-    localparam longint R = NBLK << SHIFT;                 // 12 KB = 192 records
-    longint tbl [0:NBLK-1] = '{64'h0000_0001_0000_3000, 64'h0000_0000_0008_0000, 64'h0000_0002_0000_7000};
+    integer SHIFT = 12, NBLK = 3;  integer n_tlp0 = 0, r10_np = 0, r10_pre = 0, r10_post = 0, r10_tx = 0;  bit cnt_chk = 1, thr_chk = 1;
+    longint R = 12288;
+    longint tbl [0:63];
+    initial begin tbl[0] = 64'h0000_0001_0000_3000; tbl[1] = 64'h0000_0000_0008_0000; tbl[2] = 64'h0000_0002_0000_7000; end
     localparam longint STAT = 64'h0000_0000_9000_0040;
     function longint ring_addr(input longint pos);
-        longint p; begin p = pos % R; ring_addr = tbl[p >> SHIFT] + (p & ((1 << SHIFT) - 1)); end
+        longint p; begin p = pos % R; ring_addr = tbl[p >> SHIFT] + (p & ((64'd1 << SHIFT) - 1)); end
     endfunction
 
     // ---------------- RQ sink and host memory ----------------
@@ -76,6 +87,7 @@ module tb_logdma;
     integer n_tlp = 0, n_stat = 0, rq_bp = 30;   // rq_bp: % of cycles with tready low
     reg [31:0] dws [0:127];  integer ndw = 0, nbeat = 0;  reg [127:0] dsc;
     always @(posedge uclk) rq_tready <= ($urandom % 100) >= rq_bp;
+    always @(posedge uclk) if (lrst) begin ndw = 0; nbeat = 0; end
     always @(posedge uclk) if (rq_tvalid && rq_tready) begin : sink
         integer k, kmax;  longint a;  integer dwc, bytes, mpsb;
         kmax = 0;  for (k = 0; k < 8; k = k + 1) if (rq_tkeep[k]) kmax = k + 1;
@@ -104,6 +116,7 @@ module tb_logdma;
                 if (data_tx + bytes - tail_w > R) fail($sformatf("overwrite: head %0d + %0d, tail %0d", data_tx, bytes, tail_w));
                 for (k = 0; k < bytes; k = k + 1) mem[a + k] = dws[k / 4][8 * (k % 4) +: 8];
                 data_tx = data_tx + bytes;
+                if (thr_chk && !dma.aborted && data_tx - stat_h > 1024 - 64 + mpsb) fail($sformatf("review: %0d bytes unreported after a data TLP (STAT_THR 1024, MPS %0d)", data_tx - stat_h, mpsb));
             end
             ndw = 0;  nbeat = 0;
         end
@@ -146,6 +159,7 @@ module tb_logdma;
             if (r[79:72] == K_STATE && r[111:96] == S_PCIE_WRITE) begin n_clr = n_clr + 1; last_seq = sq; nrec = nrec + 1; end
             else begin
                 tag = r[255:224];
+                if (tag < r10_np) r10_pre = r10_pre + 1; else r10_post = r10_post + 1;
                 e = mkrec(tag);
                 if (r[511:160] != e[511:160] || r[127:80] != e[127:80]) fail($sformatf("record at %0d: content differs (tag %0d)", pos, tag));
                 if (!clr_mode) begin
@@ -177,7 +191,7 @@ module tb_logdma;
             for (i = 0; i < NBLK; i = i + 1) begin wr(12'h110, i); wr(12'h114, tbl[i][31:0]); wr(12'h118, tbl[i][63:32]); end
             wr(12'h120, STAT[31:0]);  wr(12'h124, STAT[63:32]);
             wr(12'h128, 32'd1024);  wr(12'h11C, 32'd50);  wr(12'h12C, 32'd0);
-            T = 0; T_w = 0; tail_w = 0; data_tx = 0; stat_h = 0;
+            T = 0; T_w = 0; tail_w = 0; data_tx = 0; stat_h = 0;  n_tlp0 = n_tlp;
             wr(12'h100, 32'd1);
         end
     endtask
@@ -198,6 +212,10 @@ module tb_logdma;
             rd(12'h130, v);  if (v != stat_h[31:0]) fail($sformatf("HEAD_LO %0d != last writeback %0d", v, stat_h));
             rd(12'h134, v);  if (v != stat_h[63:32]) fail("HEAD_HI");
             if (T != stat_h) fail("host did not reach the final head");
+            if (cnt_chk) begin
+                rd(12'h138, v);  if (v != data_tx / 64) fail($sformatf("review: RECORDS %0d, data sent %0d records", v, data_tx / 64));
+                rd(12'h13C, v);  if (v != n_tlp - n_tlp0) fail($sformatf("review: TLPS %0d, counted %0d", v, n_tlp - n_tlp0));
+            end
         end
     endtask
 
@@ -289,6 +307,235 @@ module tb_logdma;
         for (k = 0; k < 16; k = k + 1) begin
             @(negedge uclk); rd_data = 1; @(negedge uclk); rd_data = 0; @(negedge uclk); r[32*k +: 32] = log_rdata;
             repeat (3) @(negedge uclk);       // >= 5 cycles between register accesses, as on the bus
+        end
+    endtask
+
+    // ======================= review additions =======================
+    task fresh; begin clr_mode = 0; nrec = 0; have_off = 0; gaps = 0; last_tag = npush - 1; end endtask
+    task setup2(input bit tailw, input bit en1);
+        begin
+            wr(12'h100, 32'd0);  wr(12'h100, 32'd2);
+            wr(12'h10C, (NBLK << 16) | SHIFT);
+            for (i = 0; i < NBLK; i = i + 1) begin wr(12'h110, i); wr(12'h114, tbl[i][31:0]); wr(12'h118, tbl[i][63:32]); end
+            wr(12'h120, STAT[31:0]);  wr(12'h124, STAT[63:32]);
+            wr(12'h128, 32'd1024);  wr(12'h11C, 32'd50);
+            if (tailw) wr(12'h12C, 32'd0);
+            T = 0; T_w = 0; tail_w = 0; data_tx = 0; stat_h = 0;  n_tlp0 = n_tlp;
+            if (en1) wr(12'h100, 32'd1);
+        end
+    endtask
+    task finish_session(input integer tmo_us);
+        begin
+            t0 = $time;
+            while (npush < ptarget || lg.n_wr_u != lg.n_rd || T < stat_h) begin
+                consume(16); repeat (8) @(negedge uclk); if ($time - t0 > tmo_us * 1000) begin fail("review: session did not drain"); break; end
+            end
+            stop_and_check;
+        end
+    endtask
+    task expect_rd(input [11:0] a, input [31:0] want, input string what);
+        begin rd(a, v);  if (v !== want) fail($sformatf("review: %s: %h reads %h, want %h", what, a, v, want)); end
+    endtask
+    integer rw, rn0, rd0, ra;  reg [31:0] rx, ry;  longint h0;  integer ri;
+    task review_tests;
+        begin
+            // ---- R1: registers ----
+            wr(12'h100, 32'd2);
+            expect_rd(12'h104, 32'h4, "STATUS after RESET (bus master only)");
+            wr(12'h10C, (0 << 16) | 5);        expect_rd(12'h10C, (1 << 16) | 12, "BLKCFG clamp low");
+            wr(12'h10C, (100 << 16) | 31);     expect_rd(12'h10C, (64 << 16) | 30, "BLKCFG clamp high");
+            wr(12'h10C, (65 << 16) | 11);      expect_rd(12'h10C, (64 << 16) | 12, "BLKCFG clamp 65 / 11");
+            wr(12'h10C, 32'hFFFF_FFFF);        expect_rd(12'h10C, (64 << 16) | 30, "BLKCFG all ones");
+            wr(12'h10C, (64 << 16) | 30);      expect_rd(12'h10C, (64 << 16) | 30, "BLKCFG 64 x 1 GB");
+            wr(12'h11C, 32'd0);                expect_rd(12'h11C, 32'd1, "TIMEOUT 0 reads 1");
+            wr(12'h11C, 32'hABCD_1234);        expect_rd(12'h11C, 32'h1234, "TIMEOUT 16 bits");
+            wr(12'h108, 32'hFFFF_4321);        expect_rd(12'h108, 32'h4321, "KA_MS 16 bits");
+            wr(12'h110, 32'hFFFF_FFFF);        expect_rd(12'h110, 32'd63, "TBL_IDX 6 bits");
+            wr(12'h114, 32'h1357_9000);        expect_rd(12'h114, 32'h1357_9000, "TBL_LO");
+            wr(12'h118, 32'h0000_00A5);        expect_rd(12'h118, 32'h0000_00A5, "TBL_HI");
+            wr(12'h128, 32'hDEAD_BEEF);        expect_rd(12'h128, 32'hDEAD_BEEF, "STAT_THR");
+            wr(12'h12C, 32'h0BAD_F00D);        expect_rd(12'h12C, 32'h0BAD_F00D, "TAIL");
+            wr(12'h120, 32'h9000_0047);        expect_rd(12'h120, 32'h9000_0040, "STAT_LO (bits [2:0] read 0)");
+            wr(12'h124, 32'h0000_0003);        expect_rd(12'h124, 32'h0000_0003, "STAT_HI");
+            for (ri = 12'h148; ri < 12'h17C; ri = ri + 4) begin wr(ri, 32'hFFFF_FFFF); expect_rd(ri, 32'd0, "unused offset"); end
+            wr(12'h130, 32'hFFFF_FFFF);  wr(12'h134, 32'hFFFF_FFFF);  wr(12'h138, 32'hFFFF_FFFF);  wr(12'h13C, 32'hFFFF_FFFF);
+            wr(12'h140, 32'hFFFF_FFFF);  wr(12'h144, 32'hFFFF_FFFF);  wr(12'h17C, 32'd0);  wr(12'h104, 32'hFFFF_FFFF);
+            expect_rd(12'h130, 32'd0, "HEAD_LO read only");   expect_rd(12'h134, 32'd0, "HEAD_HI read only");
+            expect_rd(12'h138, 32'd0, "RECORDS read only");   expect_rd(12'h13C, 32'd0, "TLPS read only");
+            expect_rd(12'h140, 32'd0, "STALLS read only");    expect_rd(12'h144, 32'd0, "ABORT_RECS read only");
+            expect_rd(12'h17C, 32'h4C444D41, "LDMA_ID read only");
+            expect_rd(12'h104, 32'h4, "STATUS read only");
+            expect_rd(12'h180, 32'd0, "0x180 (outside the block)");  expect_rd(12'h0FC, 32'd0, "0x0FC (outside the block)");
+            wr(12'h108, 32'd200);
+            $display("review R1 registers done, %0d errors so far", err);
+
+            // ---- R2: dead host: stop on a full ring, RESET refused while BUSY, ABORT frees it ----
+            fresh;  rd0 = drops;  setup;  rq_bp = 30;  pgap = 1;  ptarget = npush + 400;
+            repeat (8000) @(negedge uclk);                        // nobody consumes: 192 records fill the ring
+            rd(12'h104, v);  if (v[3:0] != 4'b1111) fail($sformatf("review R2: STATUS %h with a full ring (want waiting, BME, BUSY, EN)", v));
+            wr(12'h100, 32'd0);  repeat (400) @(negedge uclk);
+            rd(12'h104, v);  if (v[1:0] != 2'b10) fail($sformatf("review R2: STATUS %h after EN = 0 on a full ring (want BUSY, EN 0)", v));
+            if (!v[3]) fail($sformatf("review R2: STATUS %h: a stop waiting on a full ring must show STATUS[3]", v));
+            rd(12'h130, rx);
+            wr(12'h100, 32'd2);                                   // RESET while BUSY: ignored
+            rd(12'h130, ry);  if (ry != rx || ry == 0) fail($sformatf("review R2: RESET while BUSY changed HEAD %0d -> %0d", rx, ry));
+            rd(12'h104, v);  if (!v[1]) fail("review R2: RESET while BUSY cleared BUSY");
+            nt0 = n_tlp;
+            wr(12'h100, 32'd4);                                   // ABORT with EN = 0, BUSY = 1
+            wait_idle("review R2: ABORT after a stuck stop");
+            if (v[5:0] != 6'b010_100) fail($sformatf("review R2: STATUS %h after ABORT (want ABORTED, BME)", v));
+            repeat (1000) @(negedge uclk);
+            if (n_tlp > nt0 + 1) fail($sformatf("review R2: %0d TLPs after ABORT", n_tlp - nt0));
+            rd(12'h144, v);  ra = v;  if (ra == 0 || ra > 8) fail($sformatf("review R2: ABORT_RECS %0d (the engine holds 1..8)", ra));
+            rd(12'h130, v);  if (v != data_tx[31:0]) fail($sformatf("review R2: HEAD %0d, data sent %0d", v, data_tx));
+            stat_h = data_tx;  consume(100000);
+            wr(12'h100, 32'd2);
+            expect_rd(12'h130, 32'd0, "R2 HEAD after RESET");  expect_rd(12'h104, 32'h4, "R2 STATUS after RESET");
+            @(negedge uclk); rd_count = 1; @(negedge uclk); rd_count = 0; repeat (4) @(negedge uclk);
+            pio_rec(pr);
+            if (pr[159:128] != last_seq + ra + 1) fail($sformatf("review R2: PIO seq %0d after abort, want %0d", pr[159:128], last_seq + ra + 1));
+            gaps = gaps + (pr[159:128] - last_seq - 1);  last_seq = pr[159:128];  last_tag = pr[255:224];  nrec = nrec + 1;
+            // ---- R3: RESET, then a session that does not write TAIL (it still holds the old value) ----
+            wr(12'h12C, 32'h0001_0000);                           // a previous session's tail
+            wr(12'h100, 32'd2);
+            expect_rd(12'h12C, 32'd0, "R3 TAIL after RESET");
+            setup2(0, 1);  nt0 = n_tlp;
+            repeat (4000) @(negedge uclk);
+            rd(12'h104, v);
+            if (n_tlp == nt0) fail($sformatf("review R3: no TLP in 16 us without a TAIL write after RESET (STATUS %h)", v));
+            wr(12'h12C, 32'd0);
+            finish_session(4000);
+            if (gaps != ra + (drops - rd0)) fail($sformatf("review R2/R3: seq gaps %0d != ABORT_RECS %0d + drops %0d", gaps, ra, drops - rd0));
+            $display("review R2/R3 done: ABORT_RECS %0d, seq gaps %0d, %0d errors so far", ra, gaps, err);
+
+            // ---- R4: bus master off ----
+            fresh;  rd0 = drops;  bme = 0;  setup;  nt0 = n_tlp;
+            rd(12'h104, v);
+            if (v[2:0] != 3'b011) fail($sformatf("review R4: STATUS %h with EN = 1 and bus master off (want EN, BUSY, BME 0)", v));
+            pgap = 3;  ptarget = npush + 50;  repeat (4000) @(negedge uclk);
+            if (n_tlp != nt0) fail("review R4: TLPs with bus master off");
+            if (((lg.n_wr_u - lg.n_rd) & 16'hFFFF) != 50) fail($sformatf("review R4: %0d records in the FIFO with bus master off, want 50", (lg.n_wr_u - lg.n_rd) & 16'hFFFF));
+            bme = 1;  pgap = 1;  ptarget = npush + 2000;
+            repeat (1500) begin consume(4); @(negedge uclk); end
+            bme = 0;  repeat (60) @(negedge uclk);  nt0 = n_tlp;
+            repeat (1500) @(negedge uclk);
+            if (n_tlp != nt0) fail($sformatf("review R4: %0d TLPs started after bus master went off", n_tlp - nt0));
+            bme = 1;
+            finish_session(4000);
+            if (gaps != drops - rd0) fail($sformatf("review R4: seq gaps %0d, drops %0d", gaps, drops - rd0));
+            // keep-alive still stops the card with bus master off
+            fresh;  bme = 0;  setup;  wr(12'h108, 32'd1);  ka_t = $time;
+            do begin repeat (250) @(negedge uclk); rd(12'h104, v); end while (!v[4] && $time - ka_t < 2000000);
+            if (v[5:4] != 2'b11) fail($sformatf("review R4: STATUS %h, no keep-alive abort with bus master off", v));
+            wait_idle("review R4: keep-alive abort with bus master off");
+            bme = 1;  wr(12'h100, 32'd2);  wr(12'h108, 32'd200);
+            $display("review R4 done, %0d errors so far", err);
+
+            // ---- R5: keep-alive off; restart by setting EN ----
+            fresh;  setup;  wr(12'h108, 32'd0);  ptarget = npush + 20;
+            repeat (700000) @(negedge uclk);                      // 2.8 ms of silence
+            rd(12'h104, v);  if (v[5:4] != 0) fail($sformatf("review R5: STATUS %h, abort with KA_MS = 0", v));
+            finish_session(2000);
+            setup;  wr(12'h108, 32'd1);  ka_t = $time;            // EN at ka_t (about); KA 1 ms written right after
+            repeat (150000) @(negedge uclk);                      // 0.6 ms
+            wr(12'h100, 32'd0);  wait_idle("review R5: stop");  wr(12'h100, 32'd1);  ka_t = $time;
+            repeat (225000) @(negedge uclk);                      // 0.9 ms after the restart, 1.5 ms after the first EN
+            rd(12'h104, v);  if (v[4]) fail("review R5: keep-alive not restarted by setting EN");
+            do begin repeat (250) @(negedge uclk); rd(12'h104, v); end while (!v[4] && $time - ka_t < 2000000);
+            if ($time - ka_t < 1000000 || $time - ka_t > 1100000) fail($sformatf("review R5: keep-alive %0d ns after EN was set again, want 1..1.1 ms", $time - ka_t));
+            wait_idle("review R5");  wr(12'h100, 32'd2);  wr(12'h108, 32'd1);
+            repeat (400000) @(negedge uclk);                      // 1.6 ms with EN = 0
+            rd(12'h104, v);  if (v[5:4] != 0) fail($sformatf("review R5: STATUS %h: keep-alive abort with EN = 0", v));
+            wr(12'h100, 32'd2);  wr(12'h108, 32'd200);
+            $display("review R5 done, %0d errors so far", err);
+
+            // ---- R6: head across 2^32 (preloaded), HEAD_LO latches HEAD_HI ----
+            fresh;  rd0 = drops;  cnt_chk = 0;  setup;
+            h0 = (64'h1_0000_0000 / R - 1) * R;                   // a multiple of R: block 0, offset 0
+            @(negedge uclk);  dma.head = h0;  dma.rep = h0;  T = h0;  T_w = h0;  tail_w = h0;  data_tx = h0;  stat_h = h0;
+            wr(12'h12C, h0[31:0]);
+            rd(12'h130, rx);  if (rx != h0[31:0]) fail("review R6: preload");
+            pgap = 1;  ptarget = npush + 700;                     // 44.8 KB: across 2^32 after 16 KB
+            t0 = $time;
+            while (npush < ptarget || lg.n_wr_u != lg.n_rd || T < stat_h) begin
+                consume(16); repeat (8) @(negedge uclk); if ($time - t0 > 4000000) begin fail("review R6: did not drain"); break; end
+            end
+            rd(12'h134, ry);  if (ry != 0) fail($sformatf("review R6: HEAD_HI %0d without a new HEAD_LO read (latched 0 before the wrap)", ry));
+            stop_and_check;                                       // HEAD_LO / HI = the final head (HI = 1)
+            if (stat_h <= 64'h1_0000_0000) fail("review R6: head did not cross 2^32");
+            if (gaps != drops - rd0) fail("review R6: gaps");
+            cnt_chk = 1;
+            $display("review R6 done: head %0d, %0d errors so far", stat_h, err);
+
+            // ---- R7: 64 blocks of 4 KB (block index wraps 63 -> 0) ----
+            fresh;  rd0 = drops;  NBLK = 64;  SHIFT = 12;  R = 64 * 4096;
+            for (ri = 0; ri < 64; ri = ri + 1) tbl[ri] = (64'h1_0000_0000 * (ri % 3)) + 64'h4000_0000 + ((ri * 37) % 64) * 8192;
+            setup;  pgap = 1;  ptarget = npush + 9000;            // 576 KB: 2.2 passes
+            finish_session(20000);
+            if (gaps != drops - rd0) fail("review R7: gaps");
+            if (data_tx != 64 * (nrec)) fail($sformatf("review R7: %0d records, %0d bytes", nrec, data_tx));
+            $display("review R7 done: %0d records over 64 blocks, drops %0d, %0d errors so far", nrec, drops - rd0, err);
+
+            // ---- R8: a geometry above 1 GB is flow-controlled on 1 GB; block change at a 1 GB block end ----
+            fresh;  rd0 = drops;  cnt_chk = 0;  NBLK = 64;  SHIFT = 30;  R = 64'd64 << 30;
+            for (ri = 0; ri < 64; ri = ri + 1) tbl[ri] = 64'h10_0000_0000 + (64'd63 - ri) * 64'h4000_0000;
+            setup;
+            h0 = 64'h4000_0000 - 128;
+            @(negedge uclk);  dma.head = h0;  dma.rep = h0;  dma.boff = h0[30:0];  T = h0;  T_w = h0;  data_tx = h0;  stat_h = h0;  tail_w = 0;
+            pgap = 1;  ptarget = npush + 10;
+            repeat (3000) @(negedge uclk);
+            if (data_tx != 64'h4000_0000) fail($sformatf("review R8: %0d bytes written with H - T at 1 GB - 128 (want exactly 128 more)", data_tx - h0));
+            rd(12'h104, v);  if (!v[3]) fail("review R8: not waiting for ring space at H - T = 1 GB");
+            wr(12'h12C, 32'd64);  repeat (2000) @(negedge uclk);
+            $display("NOTE R8: with 64 bytes of ring space and 4+ records waiting, %0d bytes were written (the engine waits for room for its whole batch)", data_tx - 64'h4000_0000);
+            if (data_tx > 64'h4000_0040) fail($sformatf("review R8: overwrite: %0d bytes written with 64 bytes of space", data_tx - 64'h4000_0000));
+            wr(12'h12C, 32'd256);  repeat (2000) @(negedge uclk);
+            if (data_tx != 64'h4000_0100) fail($sformatf("review R8: %0d bytes written with TAIL = 256 (want 256)", data_tx - 64'h4000_0000));
+            finish_session(4000);                                 // consume() returns the tail: the rest flows
+            if (nrec != 10) fail($sformatf("review R8: %0d records, want 10", nrec));
+            cnt_chk = 1;  NBLK = 3;  SHIFT = 12;  R = 12288;
+            tbl[0] = 64'h0000_0001_0000_3000; tbl[1] = 64'h0000_0000_0008_0000; tbl[2] = 64'h0000_0002_0000_7000;
+            $display("review R8 done, %0d errors so far", err);
+
+            // ---- R9: link reset (user_reset) in the middle of a data TLP, several times ----
+            for (rw = 0; rw < 8; rw = rw + 1) begin
+                fresh;  rd0 = drops;  setup;  rq_bp = 85;  pgap = 1;  ptarget = npush + 700;
+                repeat (1500) begin consume(4); @(negedge uclk); end
+                @(posedge uclk); while (!(dma.st == 3'd3 && dma.t_n >= 2 && dma.wi[0] == rw[0])) @(posedge uclk);
+                @(negedge uclk); lrst = 1;  repeat (3) @(negedge uclk);  lrst = 0;  @(negedge uclk);
+                rn0 = dma.wi;
+                if (rq_tvalid) fail("review R9: rq_tvalid after the link reset");
+                expect_rd(12'h104, 32'h4, "R9 STATUS after a link reset");
+                expect_rd(12'h130, 32'd0, "R9 HEAD after a link reset");
+                expect_rd(12'h100, 32'd0, "R9 CTRL after a link reset");
+                expect_rd(12'h10C, (1 << 16) | 21, "R9 BLKCFG after a link reset (reset value)");
+                repeat (500) @(negedge uclk);  if (rq_tvalid) fail("review R9: a TLP after the link reset");
+                consume(100000);                                  // the host has what was written back before the reset
+                rq_bp = 30;  ri = err;
+                setup;
+                finish_session(8000);
+                if (last_tag != npush - 1) fail("review R9: records after the link reset missing");
+                $display("review R9 pass %0d: payload word index left at %0d by the reset; next session: %0d records, %0d new errors", rw, rn0, nrec, err - ri);
+            end
+            // ---- R10: LOG_CLEAR with a backlog in the FIFO while the host resumes ----
+            fresh;  clr_mode = 1;  n_clr = 0;  setup;  rq_bp = 30;  pgap = 1;  ptarget = npush + 600;
+            r10_np = ptarget;  r10_pre = 0;  r10_post = 0;
+            ri = 0;  while (npush < ptarget && ri < 40000) begin @(negedge uclk); ri = ri + 1; end
+            repeat (3000) @(negedge uclk);                        // host stalled: ring full, engine full, the rest in the FIFO
+            if (npush != ptarget) fail("review R10: TB could not push the backlog");
+            r10_tx = data_tx / 64;
+            @(negedge uclk); clear = 1; @(negedge uclk); clear = 0;
+            repeat (20) @(negedge clk);
+            @(negedge clk); clr_v = 1; clr_rec = lrec(K_STATE, 2'd0, S_PCIE_WRITE, 16'd0, 32'hE0C, 16'd0, 32'h80000000 | 32'h1FF, 256'd0);
+            @(negedge clk); clr_v = 0;  repeat (10) @(negedge clk);
+            ptarget = npush + 100;                                // records after the clear
+            finish_session(8000);
+            $display("review R10: %0d records were in the ring at the clear; %0d pre-clear records delivered in all, %0d LOG_CLEAR record(s), %0d post-clear records, LOG_DROPS %0d",
+                     r10_tx, r10_pre, n_clr, r10_post, drops);
+            if (n_clr != 1) fail($sformatf("review R10: %0d LOG_CLEAR records", n_clr));
+            if (r10_post != 100) fail($sformatf("review R10: %0d of the 100 records after the clear delivered", r10_post));
+            if (r10_pre < r10_tx || r10_pre > r10_tx + 8) fail($sformatf("review R10: %0d pre-clear records delivered; %0d were in the ring and the engine holds at most 8", r10_pre, r10_tx));
+            clr_mode = 0;  r10_np = 0;
         end
     endtask
     initial begin
@@ -389,8 +636,9 @@ module tb_logdma;
         $display("phase 2 (two LOG_CLEARs during DMA): %0d records incl. the LOG_CLEAR records, last tag %0d of %0d", nrec, last_tag, npush - 1);
         if (last_tag != npush - 1) fail("records after the clear missing");
         abort_tests;
-        if (!err) $display("PASS logdma: MPS 256 and 128, wrap, EN stop/restart every 80 cycles, backpressure drops, PIO off while BUSY, drain/stop, PIO fallback, back-to-back LOG_CLEARs, ABORT mid-TLP, keep-alive, restart after abort");
+        review_tests;
+        if (!err) $display("PASS logdma: MPS 256 and 128, wrap, EN stop/restart every 80 cycles, backpressure drops, PIO off while BUSY, drain/stop, PIO fallback, back-to-back LOG_CLEARs, ABORT mid-TLP, keep-alive, restart after abort, review R1-R10");
         $finish;
     end
-    initial begin #20ms; $display("FAIL timeout"); $finish; end
+    initial begin #120ms; $display("FAIL timeout"); $finish; end
 endmodule

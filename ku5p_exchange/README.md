@@ -227,8 +227,19 @@ header; needs the packaged HLS IP for tb_ex and tb_model):
   STATUS[3], STALLS, FIFO drops), LOG_DATA 0 while EN and while BUSY after EN = 0, EN toggled every 80
   cycles under traffic (no loss, no duplicate), EN = 0 drain / final head / HEAD register, PIO continuing
   at the next log_seq, two back-to-back LOG_CLEARs in PIO and in DMA mode (the second marker is dropped,
-  never read or sent). PASS; mutants (no flow control, no MPS boundary, DMA port open during a LOG_CLEAR
-  drain, PIO not gated, PIO gated by EN only, stray marker not dropped, no block wrap) each FAIL.
+  never read or sent). Since the PR #68 review it also has the reviewer's cases R1-R10: every register's
+  read-back, clamps and read-only behaviour; a dead host (stop on a full ring, RESET refused while BUSY,
+  ABORT with EN = 0); a session with no TAIL write after RESET; bus master off, dropped and restored
+  mid-run; keep-alive off, restarted by EN, idle with EN = 0; head across 2^32 and the HEAD_LO / HI latch;
+  64 x 4 KB blocks; 64 x 1 GB (flow control on 1 GB); 8 link resets during a data TLP, each next session
+  byte-identical; LOG_CLEAR with a 400-record FIFO backlog; per TLP the STAT_THR bound and per session
+  RECORDS / TLPS against the sink. PASS. Mutants that each FAIL it (checked on this RTL, 2026-12-01): no
+  flow control, no MPS boundary, no block wrap, PIO not gated, PIO gated by EN only, stray marker not
+  dropped, DMA port open during a LOG_CLEAR drain (R10: the session never drains), RESET accepted while
+  BUSY, records taken / TLPs started with bus master off, no threshold writeback, HEAD_HI read live, wrong
+  RECORDS, no 1 GB flow-control clamp, keep-alive counting with EN = 0, BLKCFG not clamped, TIMEOUT 0
+  stored, STATUS[0] = EN and bus master, payload word index not cleared by a link reset (R9), TAIL kept
+  over RESET, STATUS[3] only while EN, STAT_LO bits [2:0] kept.
   Abort cases: ABORT (with EN in the same write) while a data TLP is on the stream (that TLP completes,
   nothing after it, HEAD = bytes sent, ABORT_RECS > 0, EN locked, the next PIO record's seq gap = the
   discarded count), RESET then restart, keep-alive kept up by TAIL writes for 3 ms at KA_MS 1, then
