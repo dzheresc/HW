@@ -122,7 +122,7 @@ While the DMA is on or still busy, LOG_DATA reads return 0 and pop nothing. Rese
 ABORT (LDMA_CTRL[2]) and the keep-alive (LDMA_KA_MS, default 200 ms) stop the engine without a live
 ring host (logdma.md "Abort and keep-alive").
 
-Records follow `protocol.md` "Logging", with component 2 and port 0. Input message copies
+Records follow `protocol.md` "Logging", with component 2 and port 0. tr_rx's seq / epoch event records (0x30/0x0118, 0x0119, 0x011A, 0x011F; 0x20/0x0101) are stamped 2 cycles after their datagram's commit, still ahead of the datagram's own records (port 0, commit + 4 at the earliest). Input message copies
 (0x04 MD in, 0x01 OE in) are taken when the core accepts the message. A datagram's header
 record (0x05 code 1) immediately precedes the record of its first message. Records of a kind
 disabled in LOG_CTRL are not generated and take no log seq (register writes always are). A shell

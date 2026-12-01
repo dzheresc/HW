@@ -261,7 +261,10 @@ module tr_rx #(
         // the commit from registered operands (lq_*): only the 3-bit kind depends on the seq checks in
         // the commit cycle, not the 512-bit record (cm_hdr -> o_diff / o_dup -> lg_rec was a 17-level
         // path). The commit itself (drop, header write, seq state) is unchanged, so t2t is too; the
-        // record reaches tr_log one cycle later (its ts is stamped there).
+        // record reaches tr_log one cycle later (its ts is stamped there). The lq case below must never
+        // share a cycle with the fe_v record (the later block would win and the fe record be lost): it
+        // can't, since lq follows a commit and fe_v a rejected frame end, and frame ends are always
+        // more than one cycle apart.
         lq_kind <= LQ_NONE;
         if (cm) begin
             lq_seq <= c_seq;  lq_oexp <= o_exp;  lq_odiff <= o_diff;  lq_cexp <= c_exp;  lq_cdiff <= c_seq - c_exp;
