@@ -114,8 +114,11 @@ module tb_rxdif;
         @(negedge clk); xv = 0; yv = 0; xl = 0; yl = 0; repeat (40) @(negedge clk);
         $display("DIF seed %0d: %0d datagrams, %0d entries; cut frames of 1..5 beats: %0d %0d %0d %0d %0d (%0d five-beat ones to us)", `SEED, `N, nent, ncut[1], ncut[2], ncut[3], ncut[4], ncut[5], ncut5_us);
         $display("DIF    entry diffs %0d, event diffs %0d; records X %0d, Y %0d, Y records without a match in X %0d; extra X drops %0d, extra X records %0d (not a zero-header frame-end record: %0d)", bad_ent, bad_ev, nrecx, nrecy, q.size(), xdrop, xrec_extra, bad_extra);
-        if (bad_ent == 0 && bad_ev == 0 && q.size() == 0 && bad_extra == 0 && xdrop == ncut5_us && xrec_extra == ncut5_us)
+        // ncut5_us > 0: a run with no 5-beat cut frame to us (too few datagrams) does not pass vacuously
+        if (bad_ent == 0 && bad_ev == 0 && q.size() == 0 && bad_extra == 0 && xdrop == ncut5_us && xrec_extra == ncut5_us &&
+            ncut5_us > 0 && ncut[1] > 0)
             $display("PASS");
+        else if (ncut5_us == 0 || ncut[1] == 0) $display("FAIL: no 5-beat cut frame to us or no 1-beat cut frame (run more datagrams)");
         else $display("FAIL: differences between X (cut frames) and Y (idle)");
         $finish;
     end
