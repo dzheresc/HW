@@ -203,14 +203,19 @@ module tr_logdma (
   assign rec_take = r_en && rec_ready && sn == 4'd0 && pf_room && !erst;
   always @(posedge clk) begin
     pf_we <= 1'b0;
+    // sr follows the FIFO head on every idle cycle (sn == 0) and shifts while a record is written
+    // out; rec_take only starts the count. So the 512 sr flops are loaded on sn alone, not on
+    // rec_take (FIFO head -> dma_ready -> take: the c9d3e40 build's worst userclk path, +0.035 ns).
+    if (sn == 4'd0) sr <= rec_data;
+    else            sr <= sr >> 64;
     if (erst || ab_flush) begin
       sn <= 4'd0;
     end else if (rec_take) begin
-      sr <= rec_data;  sn <= 4'd8;
+      sn <= 4'd8;
       c_records <= c_records + 1'b1;
     end else if (sn != 4'd0) begin
       pf_we <= 1'b1;  pf_wdata <= sr[63:0];
-      sr <= sr >> 64;  sn <= sn - 1'b1;
+      sn <= sn - 1'b1;
     end
     // abort: the records taken but not sent are discarded; RECORDS then counts the records written
     if (ab_flush) c_records <= {6'd0, head_r[63:6]};
@@ -287,7 +292,13 @@ module tr_logdma (
   wire [63:0] head_n = t_stat ? head_r : head_r + {t_words, 3'b000};
   wire [63:0] rep_n  = t_stat ? head_r : reported;
   reg         idle_inc = 1'b0;
-  always @(posedge clk) idle_inc <= (pf_avail != 0 || unrep) && wait_cnt != 16'hFFFE;
+  // "prefetch FIFO not empty", registered: pf_avail is a pointer subtraction (3 carry chains), and
+  // pf_avail != 0 -> idle_inc was 3c7262e's second-worst userclk path (+0.118 ns). One cycle late
+  // here only delays the idle count (TIMEOUT) and BUSY's release by a cycle; BUSY rises with
+  // sn / pf_we before the FIFO level does.
+  reg pf_ne = 1'b0;
+  always @(posedge clk) pf_ne <= erst ? 1'b0 : (pf_avail != 0);
+  always @(posedge clk) idle_inc <= (pf_ne || unrep) && wait_cnt != 16'hFFFE;
 
   reg  [31:0] p_blk_off_n = 0;
   reg         p_cross = 1'b0;
@@ -433,7 +444,7 @@ module tr_logdma (
 
   // BUSY: EN, a record in the serializer or the prefetch FIFO, a TLP in progress, a head not yet
   // written back, or an abort not yet done. Stretched over 4 cycles to cover the pipeline between those.
-  wire busy_raw = r_en | ab_req | ab_flush | (sn != 4'd0) | pf_we | (pf_avail != 0) | unrep |
+  wire busy_raw = r_en | ab_req | ab_flush | (sn != 4'd0) | pf_we | pf_ne | (pf_avail != 0) | unrep |
                   (ws == W_HDR1) | (ws == W_DATA) | (ws == W_LAST) | (ws == W_END);
   reg  [3:0] busy_sh = 4'd0;
   always @(posedge clk) busy_sh <= erst ? 4'd0 : {busy_sh[2:0], busy_raw};
