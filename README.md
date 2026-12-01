@@ -79,6 +79,7 @@ Kintex-7 xc7k325t:
 
 Lab wiring (hosts, cards, 10G ports, addresses): `docs/10g-lab-map.html` (open in a browser).
 Echo-latency findings, KU5P end 2 to K7 SFP A: `docs/echo-latency.md`.
+Trading sim for newcomers (components, topology, a first live session): `docs/exchange-guide.md`.
 
 Kintex UltraScale+ KU5P:
 - `ku5p_pcie/` - x8 card: PCIe endpoint, flash programming and reload over PCIe, `fpgaflash` host tool
