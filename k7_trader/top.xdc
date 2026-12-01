@@ -95,3 +95,8 @@ set_bus_skew -from [get_cells {trader/u_lost_reg[*] trader/u_lost_a_reg[*] trade
 ## GT RX restart counts (eth10g.v rx_lock_wd, ETH_RXWD 0x044 / ETH_RXESC 0x048 in spi_regs): six Gray-coded
 ## bytes, sys_clk -> user_clk, 2-flop sync. Bound the skew to min(source 10 ns, destination 4 ns).
 set_bus_skew -from [get_cells eth/rxwd_reg[*]] -to [get_cells regs/rxwd_s1_reg[*]] 4.000
+
+# HLS strategy core: its one-hot FSM state bits each drive ~270 CE/D loads (5.3 ns of route at 347b26c);
+# replicate in synthesis. Matches only with the HLS core (HLS_CORE=1); with the stub read_xdc warns
+# that no cells matched and nothing else changes. hls, 347b26c: core worst +0.126 -> +0.402.
+set_property MAX_FANOUT 48 [get_cells -hier -filter {NAME =~ *g_core.u_core/core/ap_CS_fsm_reg*}]

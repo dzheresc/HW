@@ -32,7 +32,12 @@ module tr_shell #(
     input  wire         req, we,
     input  wire [11:2]  addr,
     input  wire [31:0]  wdata,
-    output wire [31:0]  rdata                // valid the cycle after req
+    output wire [31:0]  rdata,               // valid the cycle after req
+    // uclk: tr_log's records for the log DMA (tr_logdma)
+    input  wire         log_dma_mode,
+    output wire         log_dma_ready,
+    output wire [511:0] log_dma_data,
+    input  wire         log_dma_take
 );
     `include "tr_defs.vh"
 
@@ -409,7 +414,8 @@ module tr_shell #(
         .kind_en(p_kind_en), .clr_v(clr_v), .clr_rec(clr_rec), .clr_busy(clr_busy), .drops(log_drops), .seq_last(log_seq),
         .uclk(uclk), .urst(urst),
         .rd_count(u_rd & (addr[8:2] == 7'h00)), .rd_data(u_rd & (addr[8:2] == 7'h01)),
-        .clear(u_clear), .rdata(log_rdata), .u_seq(u_seq), .u_drops(u_drops)
+        .clear(u_clear), .rdata(log_rdata), .u_seq(u_seq), .u_drops(u_drops),
+        .dma_mode(log_dma_mode), .dma_ready(log_dma_ready), .dma_data(log_dma_data), .dma_take(log_dma_take)
     );
 
     // counters -> uclk (snapshot)
@@ -463,37 +469,39 @@ module tr_shell #(
     function [31:0] pw(input integer n); pw = pv_u[32*n +: 32]; endfunction
     wire [31:0] u_seq, u_drops;
 
+    // Register read mux. Every word of 0xE00..0xFFC is wired to its source in a 128-entry table at
+    // elaboration time (no address arithmetic in the read path), so the read is a plain 128:1 mux on
+    // addr[8:2]: this was the design's worst userclk path (7 LUT levels with the pidx / sw index
+    // adders, +0.022 ns at 555d02b). The table is the same map as before:
+    //   0x02 LOG_DROPS, 0x03..0x08 pw 0..5, 0x0A "TRDR", 0x0B STATUS, 0x0C T2T_SUM_HI, 0x0D LOG_SEQ,
+    //   0x0E/0x0F pw 6/7, 0x10 + 8 s + f (f 0..4) per-symbol pw 8 + 5 s + f, 0x30..0x3B sw 1..12,
+    //   0x3C..0x3F sw 15..18, 0x60..0x73 sw 20..39, 0x74 WR_LOST; 0x00/0x01 (log) and 0x40..0x5F
+    //   (histogram) come from their own blocks below; everything else reads 0.
     reg [31:0] r_q = 32'd0;
     wire [6:0] ua = addr[8:2];
-    wire [4:0] pidx = ua - 7'h10;
     reg        r_log = 1'b0, r_hist = 1'b0;
+    wire [31:0] rtab [0:127];
+    genvar gi;
+    generate for (gi = 0; gi < 128; gi = gi + 1) begin : g_rtab
+        if (gi == 2)                                      assign rtab[gi] = u_drops;
+        else if (gi >= 3 && gi <= 8)                      assign rtab[gi] = pv_u[32*(gi - 3) +: 32];
+        else if (gi == 10)                                assign rtab[gi] = 32'h54524452;   // "TRDR"
+        else if (gi == 11)                                assign rtab[gi] = {30'd0, u_lost != 32'd0, link_s[1]};
+        else if (gi == 12)                                assign rtab[gi] = snap_u[32*19 +: 32];
+        else if (gi == 13)                                assign rtab[gi] = u_seq;
+        else if (gi == 14 || gi == 15)                    assign rtab[gi] = pv_u[32*(gi - 8) +: 32];
+        else if (gi >= 16 && gi < 48 && (gi % 8) <= 4)    assign rtab[gi] = pv_u[32*(8 + 5*((gi - 16) / 8) + (gi % 8)) +: 32];
+        else if (gi >= 48 && gi <= 59)                    assign rtab[gi] = snap_u[32*(gi - 47) +: 32];
+        else if (gi >= 60 && gi <= 63)                    assign rtab[gi] = snap_u[32*(gi - 45) +: 32];
+        else if (gi >= 96 && gi < 116)                    assign rtab[gi] = snap_u[32*(gi - 76) +: 32];
+        else if (gi == 116)                               assign rtab[gi] = u_lost;           // 0xFD0 WR_LOST
+        else                                              assign rtab[gi] = 32'd0;
+    end endgenerate
     always @(posedge uclk) begin
         if (req) begin
             r_log  <= addr[8:2] == 7'h00 || addr[8:2] == 7'h01;
             r_hist <= addr[8] & ~addr[7];
-            case (addr[8:2])
-                7'h02: r_q <= u_drops;
-                7'h03: r_q <= pw(0);
-                7'h04: r_q <= pw(1);
-                7'h05: r_q <= pw(2);
-                7'h06: r_q <= pw(3);
-                7'h07: r_q <= pw(4);
-                7'h08: r_q <= pw(5);
-                7'h0A: r_q <= 32'h54524452;           // "TRDR"
-                7'h0B: r_q <= {30'd0, u_lost != 32'd0, link_s[1]};
-                7'h0C: r_q <= sw(19);
-                7'h0D: r_q <= u_seq;
-                7'h0E: r_q <= pw(6);
-                7'h0F: r_q <= pw(7);
-                7'h74: r_q <= u_lost;                 // 0xFD0 WR_LOST
-                7'h30: r_q <= sw(1);   7'h31: r_q <= sw(2);   7'h32: r_q <= sw(3);   7'h33: r_q <= sw(4);
-                7'h34: r_q <= sw(5);   7'h35: r_q <= sw(6);   7'h36: r_q <= sw(7);   7'h37: r_q <= sw(8);
-                7'h38: r_q <= sw(9);   7'h39: r_q <= sw(10);  7'h3A: r_q <= sw(11);  7'h3B: r_q <= sw(12);
-                7'h3C: r_q <= sw(15);  7'h3D: r_q <= sw(16);  7'h3E: r_q <= sw(17);  7'h3F: r_q <= sw(18);
-                default: r_q <= (addr[8:2] >= 7'h10 && addr[8:2] < 7'h30) ?
-                                    ((pidx[2:0] <= 3'd4) ? pw(8 + 5 * pidx[4:3] + pidx[2:0]) : 32'd0) :
-                                (addr[8:7] == 2'b11 && addr[6:2] < 5'd20) ? sw(20 + addr[6:2]) : 32'd0;
-            endcase
+            r_q    <= rtab[ua];
         end
     end
     assign rdata = r_log ? log_rdata : r_hist ? hist_q : r_q;

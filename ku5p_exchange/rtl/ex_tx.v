@@ -73,6 +73,15 @@ module ex_tx (
     wire       f_done_o, f_done_m;  wire f_buf;
     reg        oe_ep_ack = 1'b0;      // the emitter applied an OE epoch beat
 
+    // Which full buffer is older, kept at the same clock edge as the full flags (o_first / m_first,
+    // meaningful when both are full). A datagram closes when its last word arrives (`last` / 40
+    // messages: the target buffer) or when the next datagram's first word or an epoch beat arrives
+    // while it is open (the open buffer); both can close in the same cycle, the open one first.
+    // (Was: o_old / m_old, derived a cycle later from the full flags' rising edges. In the cycle
+    // both buffers first became full it was stale, and for two closes in one cycle it named the
+    // wrong one, so the emitter could send the newer datagram first: R3, e8c3925, MD seq 159512
+    // before 159510 on both lanes; tb_txorder.)
+    reg        o_first = 1'b0, m_first = 1'b0;
     // target buffer of a word: a new datagram while one is open goes to the other buffer
     wire o_tb = (bo_dg[16] & o_open) ? ~o_wb : o_wb;
     wire m_tb = (bm_dg[16] & m_open) ? ~m_wb : m_wb;
@@ -149,6 +158,22 @@ module ex_tx (
                 end
             end
         end
+        // ---- which full buffer is older (see o_first / m_first) ----
+        begin : ord
+            reg c_old, c_new;  reg [5:0] nn;
+            nn    = bo_dg[16] ? 6'd0 : o_n;
+            c_old = bo_valid & bo_ready & o_open & (bo_data[261] | bo_dg[16]);
+            c_new = bo_valid & bo_ready & ~bo_data[261] & (bo_data[260] | nn == 6'd39);
+            if (c_old & c_new) o_first <= o_wb;
+            else if (c_old) o_first <= (o_full[~o_wb] & ~(f_done_o & f_buf == ~o_wb)) ? ~o_wb : o_wb;
+            else if (c_new) o_first <= (o_full[~o_tb] & ~(f_done_o & f_buf == ~o_tb)) ? ~o_tb : o_tb;
+            nn    = bm_dg[16] ? 6'd0 : m_n;
+            c_old = bm_valid & bm_ready & m_open & (bm_data[258] | bm_dg[16]);
+            c_new = bm_valid & bm_ready & ~bm_data[258] & (bm_data[256] | nn == 6'd39);
+            if (c_old & c_new) m_first <= m_wb;
+            else if (c_old) m_first <= (m_full[~m_wb] & ~(f_done_m & f_buf == ~m_wb)) ? ~m_wb : m_wb;
+            else if (c_new) m_first <= (m_full[~m_tb] & ~(f_done_m & f_buf == ~m_tb)) ? ~m_tb : m_tb;
+        end
         // ---- send side releases ----
         if (f_done_o) o_full[f_buf] <= 1'b0;
         if (f_done_m) begin
@@ -193,23 +218,14 @@ module ex_tx (
     integer q;
     initial for (q = 0; q < 16; q = q + 1) sseq[q] = 32'd1;
 
-    // the older full buffer goes first (tracked explicitly: the fill pointer alone can't tell once
-    // both are full), and an MD buffer stays the job until all its copies are sent (tb_model found
-    // a datagram's later copies taken from the next buffer: lost and duplicated MD)
-    reg  [1:0] o_full_q = 2'b00, m_full_q = 2'b00;
-    reg        o_old = 1'b0, m_old = 1'b0;
+    // the older full buffer goes first (o_first / m_first, kept with the full flags in the assembly
+    // block), and an MD buffer stays the job until all its copies are sent (tb_model found a
+    // datagram's later copies taken from the next buffer: lost and duplicated MD)
     reg        m_lock = 1'b0, m_cb = 1'b0;     // MD copies in progress for buffer m_cb
-    always @(posedge clk) begin
-        o_full_q <= o_full;  m_full_q <= m_full;
-        if (o_full[0] & ~o_full_q[0]) o_old <= o_full_q[1] ? 1'b1 : 1'b0;
-        if (o_full[1] & ~o_full_q[1]) o_old <= o_full_q[0] ? 1'b0 : 1'b1;
-        if (m_full[0] & ~m_full_q[0]) m_old <= m_full_q[1] ? 1'b1 : 1'b0;
-        if (m_full[1] & ~m_full_q[1]) m_old <= m_full_q[0] ? 1'b0 : 1'b1;
-    end
     wire       jo_v = o_full[0] | o_full[1];
-    wire       jo_b = (o_full == 2'b11) ? o_old : o_full[1];
+    wire       jo_b = (o_full == 2'b11) ? o_first : o_full[1];
     wire       jm_v = m_full[0] | m_full[1];
-    wire       jm_b = m_lock ? m_cb : (m_full == 2'b11) ? m_old : m_full[1];
+    wire       jm_b = m_lock ? m_cb : (m_full == 2'b11) ? m_first : m_full[1];
     assign s_idx = o_ss[jo_b];
     assign t_idx = o_e[jo_b][7:0];
 

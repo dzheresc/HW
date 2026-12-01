@@ -390,7 +390,8 @@ int main(int argc, char** argv) {
         // else this copy. lo = its trigger 'Q' record (stamped when the core was handed that message), else the
         // rx of the trigger's datagram = this ts - t2t (on the K7 the copy is stamped one cycle after its t2t is
         // taken and both ns values are floors, hence + 1 cycle + 1 ns). With no t2t (fired by a parameter
-        // write): its register-write record, else the previous order's lo (decisions come in order).
+        // write): its register-write record and its trigger record if found, else the previous order's lo
+        // (decisions come in order).
         uint64_t hi = r.ts, trig = 0, ptrig = 0;
         auto fr = fired.find(o.enter.token);
         if (fr != fired.end() && fired_used[o.enter.token] < fr->second.size()) {
@@ -411,6 +412,7 @@ int main(int argc, char** argv) {
         } else {
           lo = std::min(hi, ords.empty() ? 0 : ords.back().lo);
           if (ptrig >= lo && ptrig <= hi) lo = std::max(lo, ptrig - std::min(ptrig, kLatchSlack));
+          if (trig >= lo && trig <= hi) lo = std::max(lo, trig - std::min(trig, kLatchSlack));  // whatever fired it
         }
         ords.push_back({lo, hi, rate, o.enter.token});
         if (r.aux) t2t.add(double(r.aux) * t2t_scale);

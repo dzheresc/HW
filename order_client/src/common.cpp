@@ -7,10 +7,14 @@
 #include <cmath>
 #include <cstring>
 #include <ctime>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <linux/sock_diag.h>
 #include <unistd.h>
 
 namespace oec {
@@ -39,29 +43,108 @@ std::string default_log_path() {
   return b;
 }
 
-bool Log::open(const std::string& path) {
-  f_ = fopen(path.c_str(), "ab");
-  if (!f_) {
+bool Log::open(const std::string& path, bool async) {
+  fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+  if (fd_ < 0) {
     fprintf(stderr, "oec: cannot open log %s: %s\n", path.c_str(), strerror(errno));
     return false;
   }
-  setvbuf(f_, nullptr, _IOFBF, 1 << 20);
   path_ = path;
+  static bool at_exit = (atexit([] { g_log.close(); }), true);  // exit() from option errors
+  (void)at_exit;
+  if (!async) return true;
+  // 2^19 records = 32 MB: ~9 s of a 20k msg/s flow (~55k records/s) if the disk stops dead.
+  // Allocated (and so faulted in) here, not on the hot path; that costs ~30 ms, which is why the
+  // one-shot commands log synchronously. OEC_LOG_RING (records, a power of 2 >= 16) is a test hook.
+  size_t n = size_t(1) << 19;
+  if (const char* e = getenv("OEC_LOG_RING")) {
+    unsigned long v = strtoul(e, nullptr, 10);
+    if (v >= 16 && (v & (v - 1)) == 0) n = v;
+    else fprintf(stderr, "oec: OEC_LOG_RING=%s ignored (a power of 2 >= 16)\n", e);
+  }
+  ring_.assign(n, tp::LogRecord{});
+  head_ = tail_ = tail_seen_ = 0;
+  stop_ = false;
+  writer_ = std::thread([this] { write_loop(); });
   return true;
 }
-void Log::close() {
-  if (f_) fclose(f_);
-  f_ = nullptr;
+bool Log::close() {
+  bool ok = true;
+  if (writer_.joinable()) {
+    stop_.store(true, std::memory_order_release);
+    writer_.join();
+  }
+  if (fd_ >= 0) {
+    if (::close(fd_) != 0 && !lost_errno_) lost_errno_ = errno;
+    if (lost_ || lost_errno_) {
+      fprintf(stderr, "oec: log %s: write error (%s): %llu records not written\n", path_.c_str(),
+              strerror(lost_errno_), (unsigned long long)lost_);
+      ok = false;
+    }
+  }
+  fd_ = -1;
+  ring_.clear();
+  return ok;
+}
+void Log::avoid_cpu(int cpu) {
+  if (writer_.joinable()) oec::avoid_cpu(&writer_, cpu);
+}
+void Log::write(const tp::LogRecord* r, size_t n) {
+  const char* p = reinterpret_cast<const char*>(r);
+  size_t left = n * sizeof *r;
+  while (left) {
+    ssize_t w = ::write(fd_, p, left);
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) {  // disk full, I/O error: said at once, counted, reported at close, exit code 1
+      if (!lost_errno_) {
+        lost_errno_ = w < 0 ? errno : EIO;
+        fprintf(stderr, "oec: log %s: write error (%s): records are being lost\n", path_.c_str(),
+                strerror(lost_errno_));
+      }
+      lost_ += (left + sizeof *r - 1) / sizeof *r;  // a partly written record counts as lost
+      return;
+    }
+    p += w, left -= size_t(w);
+  }
+}
+void Log::write_loop() {
+  const uint64_t mask = ring_.size() - 1;
+  uint64_t t = tail_.load(std::memory_order_relaxed);
+  for (;;) {
+    uint64_t h = head_.load(std::memory_order_acquire);
+    if (h == t) {
+      if (stop_.load(std::memory_order_acquire)) {
+        if (head_.load(std::memory_order_acquire) == t) break;
+        continue;
+      }
+      timespec ts{0, 500000};  // idle: 0.5 ms (~30 records at 55k/s; the ring holds seconds)
+      nanosleep(&ts, nullptr);
+      continue;
+    }
+    while (t != h) {
+      size_t i = size_t(t & mask), n = size_t(std::min<uint64_t>(h - t, ring_.size() - i));
+      write(&ring_[i], n);
+      t += n;
+    }
+    tail_.store(t, std::memory_order_release);  // only now may the logging thread reuse the slots
+  }
 }
 void Log::put(tp::LogRecord& r) {
-  if (!f_) return;
+  if (fd_ < 0) return;
   r.component = tp::kCompClient;
   r.port = 0;
   r.log_seq = ++seq_;
-  fwrite(&r, sizeof r, 1, f_);
+  if (ring_.empty()) return write(&r, 1);
+  const uint64_t h = head_.load(std::memory_order_relaxed);
+  if (h - tail_seen_ >= ring_.size()) {
+    // Full: the writer is behind (disk stalled). Wait for it; never drop a record.
+    while (h - (tail_seen_ = tail_.load(std::memory_order_acquire)) >= ring_.size()) std::this_thread::yield();
+  }
+  ring_[size_t(h & (ring_.size() - 1))] = r;
+  head_.store(h + 1, std::memory_order_release);
 }
 void Log::msg(uint8_t kind, uint64_t ts, uint32_t ip, uint16_t port, const tp::Msg& m, uint32_t aux) {
-  if (!f_) return;
+  if (fd_ < 0) return;
   tp::LogRecord r{};
   r.ts = ts;
   r.kind = kind;
@@ -73,7 +156,7 @@ void Log::msg(uint8_t kind, uint64_t ts, uint32_t ip, uint16_t port, const tp::M
   put(r);
 }
 void Log::hdr(bool out, uint64_t ts, uint32_t ip, uint16_t port, const tp::Header& h) {
-  if (!f_) return;
+  if (fd_ < 0) return;
   tp::LogRecord r{};
   r.ts = ts;
   r.kind = tp::kLogHdr;
@@ -87,9 +170,13 @@ void Log::hdr(bool out, uint64_t ts, uint32_t ip, uint16_t port, const tp::Heade
 }
 void Log::event(uint8_t kind, uint16_t code, uint32_t w20, uint16_t w24, uint32_t aux,
                 const uint32_t* words, int nwords) {
-  if (!f_) return;
+  if (fd_ >= 0) event_at(now_ns(), kind, code, w20, w24, aux, words, nwords);
+}
+void Log::event_at(uint64_t ts, uint8_t kind, uint16_t code, uint32_t w20, uint16_t w24, uint32_t aux,
+                   const uint32_t* words, int nwords) {
+  if (fd_ < 0) return;
   tp::LogRecord r{};
-  r.ts = now_ns();
+  r.ts = ts;
   r.kind = kind;
   r.code = code;
   r.peer_ip = w20;
@@ -135,10 +222,10 @@ bool OeSession::open(const Common& c) {
   }
   fd_ = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd_ < 0) return false;
-  int sz = 4 << 20;
-  setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
-  setsockopt(fd_, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+  set_sock_buf(fd_, 4 << 20, true, "oe");
   enable_drop_count(fd_);
+  spin_ = c.spin;
+  rx_buf_.assign(size_t(kBatch) * kRxBytes, 0);
   // Fixed source port = session key at the exchange. No SO_REUSEADDR: on Linux it would let a
   // second oec bind the same UDP port silently and steal half of the responses.
   if ((!c.bind_ip.empty() || c.src_port > 0) && !bind_local(fd_, c.bind_ip, uint16_t(c.src_port > 0 ? c.src_port : 0))) {
@@ -189,28 +276,72 @@ bool OeSession::send(const tp::Msg* msgs, int n) {
   return true;
 }
 
+int OeSession::read_batch(uint32_t* lens, uint32_t* drops) {
+  mmsghdr mh[kBatch];
+  iovec iov[kBatch];
+  char ctl[kBatch][CMSG_SPACE(sizeof(uint32_t))];
+  for (int i = 0; i < kBatch; i++) {
+    iov[i] = {rx_buf_.data() + size_t(i) * kRxBytes, kRxBytes};
+    mh[i].msg_hdr = msghdr{};
+    mh[i].msg_hdr.msg_iov = &iov[i];
+    mh[i].msg_hdr.msg_iovlen = 1;
+    mh[i].msg_hdr.msg_control = ctl[i];
+    mh[i].msg_hdr.msg_controllen = sizeof ctl[i];
+  }
+  int n = recvmmsg(fd_, mh, kBatch, MSG_DONTWAIT, nullptr);
+  uint32_t d = sock_drops;
+  for (int i = 0; i < n; i++) {
+    lens[i] = mh[i].msg_len;
+    for (cmsghdr* cm = CMSG_FIRSTHDR(&mh[i].msg_hdr); cm; cm = CMSG_NXTHDR(&mh[i].msg_hdr, cm))
+      if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SO_RXQ_OVFL) memcpy(&d, CMSG_DATA(cm), sizeof d);
+    drops[i] = d;  // the kernel's running count, as of this datagram (unchanged if not reported)
+  }
+  return n;
+}
+
 int OeSession::recv(std::vector<tp::Msg>& out, int64_t timeout_ns) {
   if (timeout_ns < 0) timeout_ns = 0;
-  timespec ts{time_t(timeout_ns / 1000000000), long(timeout_ns % 1000000000)};
-  pollfd p{fd_, POLLIN, 0};
-  int pr = ppoll(&p, 1, &ts, nullptr);
-  if (pr <= 0) return pr < 0 && errno != EINTR ? -1 : 0;
-  uint8_t buf[2048];
-  uint32_t drops = sock_drops;
-  ssize_t r = recv_counted(fd_, buf, sizeof buf, nullptr, &drops);
-  uint64_t t = now_ns();
-  if (drops != sock_drops) {  // responses lost in the kernel before we could read them
-    g_log.event(tp::kLogError, kErrSockDrop, drops - sock_drops, 0, drops);
-    fprintf(stderr, "oec: receive socket dropped %u datagrams (buffer full; total %u)\n", drops - sock_drops, drops);
-    sock_drops = drops;
+  batch_n_ = 0;
+  uint32_t lens[kBatch], drops[kBatch];
+  int n;
+  if (timeout_ns == 0) {
+    n = read_batch(lens, drops);  // whatever is queued, no wait
+  } else if (spin_) {             // --spin: no sleep, no wake-up latency; burns this thread's CPU
+    const uint64_t dl = mono_ns() + uint64_t(timeout_ns);
+    while ((n = read_batch(lens, drops)) < 0 && errno == EAGAIN && !g_stop && mono_ns() < dl) {
+    }
+  } else {
+    timespec ts{time_t(timeout_ns / 1000000000), long(timeout_ns % 1000000000)};
+    pollfd p{fd_, POLLIN, 0};
+    int pr = ppoll(&p, 1, &ts, nullptr);
+    if (pr < 0 && errno != EINTR) return -1;
+    if (pr > 0) n = read_batch(lens, drops);
+    else n = -1, errno = EAGAIN;  // timeout or signal
   }
-  if (r < 0) {
+  const uint64_t t = now_ns();  // one receive time for the batch: when oec read it
+  if (n < 0) {
     if (errno == EINTR || errno == EAGAIN) return 0;
     // ECONNREFUSED: nothing listens at the exchange port (localhost exsim not running).
     fprintf(stderr, "oec: recv: %s\n", strerror(errno));
     g_log.event(tp::kLogError, kErrSocket, uint32_t(errno), 1, 0);
     return -1;
   }
+  batch_n_ = n;
+  int msgs = 0;
+  for (int i = 0; i < n; i++) {
+    if (drops[i] != sock_drops) {  // responses lost in the kernel before we could read them
+      g_log.event(tp::kLogError, kErrSockDrop, drops[i] - sock_drops, 0, drops[i]);
+      fprintf(stderr, "oec: receive socket dropped %u datagrams (buffer full; total %u)\n", drops[i] - sock_drops,
+              drops[i]);
+      sock_drops = drops[i];
+    }
+    msgs += process(rx_buf_.data() + size_t(i) * kRxBytes, ssize_t(lens[i]), t, out);
+  }
+  return msgs;
+}
+
+// One response datagram: checks, seq tracking, logging; appends its messages to out.
+int OeSession::process(const uint8_t* buf, ssize_t r, uint64_t t, std::vector<tp::Msg>& out) {
   tp::Header h;
   if (r < tp::kHdrBytes) {
     rx_bad++;
@@ -288,34 +419,58 @@ int OeSession::recv(std::vector<tp::Msg>& out, int64_t timeout_ns) {
   return h.count;
 }
 
+int set_sock_buf(int fd, int bytes, bool snd, const char* who) {
+  if (snd) setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof bytes);
+  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof bytes);
+  int v = 0;
+  socklen_t l = sizeof v;
+  getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &v, &l);  // Linux reports twice the size granted (bookkeeping)
+  if (v < 2 * bytes)
+    fprintf(stderr, "oec %s: receive buffer %d KB, asked for %d KB: capped by net.core.rmem_max "
+                    "(README \"Performance\")\n", who, v / 2 / 1024, bytes / 1024);
+  return v;
+}
+
+bool pin_this_thread(int cpu) {
+  cpu_set_t m;
+  CPU_ZERO(&m);
+  CPU_SET(cpu, &m);
+  int e = pthread_setaffinity_np(pthread_self(), sizeof m, &m);
+  if (e) fprintf(stderr, "oec: --cpu %d: %s\n", cpu, strerror(e));
+  return e == 0;
+}
+void avoid_cpu(std::thread* t, int cpu) {
+  cpu_set_t m;
+  if (sched_getaffinity(0, sizeof m, &m) != 0) return;  // the calling thread's mask (call before pinning it)
+  CPU_CLR(cpu, &m);
+  if (CPU_COUNT(&m) > 0) pthread_setaffinity_np(t ? t->native_handle() : pthread_self(), sizeof m, &m);
+}
+
+uint32_t socket_drops_total(int fd, uint32_t known) {
+  uint32_t mi[SK_MEMINFO_VARS] = {};
+  socklen_t l = sizeof mi;
+  if (getsockopt(fd, SOL_SOCKET, SO_MEMINFO, mi, &l) != 0 || l <= SK_MEMINFO_DROPS * sizeof(uint32_t)) return known;
+  return std::max(known, mi[SK_MEMINFO_DROPS]);
+}
+
+void OeSession::sync_drops() {
+  uint32_t total = socket_drops_total(fd_, sock_drops);
+  if (total == sock_drops) return;
+  g_log.event(tp::kLogError, kErrSockDrop, total - sock_drops, 0, total);
+  fprintf(stderr, "oec: receive socket dropped %u datagrams (buffer full; total %u)\n", total - sock_drops, total);
+  sock_drops = total;
+}
+
 void enable_drop_count(int fd) {
   int one = 1;
   setsockopt(fd, SOL_SOCKET, SO_RXQ_OVFL, &one, sizeof one);
 }
-ssize_t recv_counted(int fd, void* buf, size_t n, sockaddr_in* src, uint32_t* drops) {
-  iovec iov{buf, n};
-  char ctl[CMSG_SPACE(sizeof(uint32_t))];
-  msghdr mh{};
-  mh.msg_name = src;
-  mh.msg_namelen = src ? sizeof *src : 0;
-  mh.msg_iov = &iov;
-  mh.msg_iovlen = 1;
-  mh.msg_control = ctl;
-  mh.msg_controllen = sizeof ctl;
-  ssize_t r = recvmsg(fd, &mh, 0);
-  if (r >= 0 && drops)
-    for (cmsghdr* cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm))
-      if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SO_RXQ_OVFL) memcpy(drops, CMSG_DATA(cm), sizeof *drops);
-  return r;
-}
-
 int open_md_socket(const Common& c) {
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) return -1;
   // No SO_REUSEADDR: a second listener on the MD port would bind silently and the unicast
   // datagrams would go to only one of them.
-  int sz = 8 << 20;
-  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+  set_sock_buf(fd, 8 << 20, false, "md");
   enable_drop_count(fd);
   if (!bind_local(fd, c.bind_ip, c.md_port)) {
     if (errno == EADDRINUSE)

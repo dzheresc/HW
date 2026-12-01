@@ -354,7 +354,8 @@ After any processed datagram the expected value is `seq + count`.
 The existing BAR0 map of ku5p_pcie / ku5p_10g (KU5P) and k7_link (K7) stays **unchanged**: VERSION,
 FEAT, SPI flash, REBOOT, TX/RX buffers, per-port registers (KU5P 0xC00–0xDFC). The exchange does
 **not** include ku5p_10g's latency generator (its 0xE00–0xE7C registers), and the trader does not
-include k7_echo's latency registers. New trading registers go in **0xE00–0xFFC**; each component's README has the map. The BAR0 decode must not
+include k7_echo's latency registers. New trading registers go in **0xE00–0xFFC**; each component's README has the map. The log DMA
+block (v2) is at **0x100–0x17F** on both cards ([logdma.md](logdma.md)). The BAR0 decode must not
 depend on the HLS cores (a hung core must never stall a BAR0 read, so `fpgaflash` always works);
 reads that reach into a core time out and return `0xDEADBEEF`.
 
@@ -438,10 +439,12 @@ Required coverage, all enabled by default:
   popped when its 16th word is read; a single reader is assumed; reading `LOG_COUNT` restarts a
   partial record at word 0). Full FIFO: the
   record is dropped and `LOG_DROPS` counts it; the log sequence gap shows where.
-- **v2 (DMA)**: bus-master DMA of records into a host ring buffer in hugepages (same mechanism as
-  k7_cap capture / ku5p_ddr DMA). The host writes ring base and size; the FPGA writes records and
-  a head pointer to host memory; the host advances the tail in BAR0. v2 is needed before the flow
-  mode runs at full rate with full logging.
+- **v2 (DMA)**: the card writes the records into a ring of host memory blocks (2 MB hugepages)
+  with posted writes and writes its byte head back to host memory; the host polls that memory and
+  returns space through `LDMA_TAIL` in BAR0. No interrupts. Registers at BAR0 0x100..0x17F, the
+  same on both cards; with DMA off (reset) the card is v1. The contract (registers, ring layout,
+  framing, `LOG_*` semantics, polling) is **[logdma.md](logdma.md)**. v2 is needed before the flow
+  mode runs at full rate with full logging (v1 tops out at about 35k records/s).
 - Log registers (BAR0, same offsets on both FPGAs):
 
   | offset | name | access | meaning |

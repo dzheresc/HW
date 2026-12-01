@@ -1,8 +1,9 @@
 // ku5p_exchange gate 2 (architecture.md): ku5p_pcie's sim/tb.v run against the exchange's BAR0
 // decode: pcie_cq_pio + spi_regs (byte-identical copies) with ex_regs ORed onto the read data as
-// in ku5p_exchange/rtl/top.v, VERSION 0x00100000 and ku5p_10g's FEAT. Every ku5p_pcie check is
-// kept (ID, CTRL, SCRATCH, multi-DW UR, SPI JEDEC and a 4-byte read through the flash model),
-// plus: VERSION, FEAT, the REBOOT signature, MAGIC at 0xE28, a reserved trading offset reads 0.
+// in ku5p_exchange/rtl/top.v (and ex_logdma's 0x100..0x17F block), VERSION 0x00100001 and ku5p_10g's
+// FEAT. Every ku5p_pcie check is kept (ID, CTRL, SCRATCH, multi-DW UR, SPI JEDEC and a 4-byte read
+// through the flash model), plus: VERSION, FEAT, the REBOOT signature, MAGIC at 0xE28, a reserved
+// trading offset reads 0, LDMA_ID at 0x17C, an LDMA register write / read back, 0x180 reads 0.
 // Testbench: pcie_cq_pio + spi_regs + a tiny SPI flash model.
 // iverilog -g2005 -DDW=256 -o tb sim/tb.v rtl/pcie_cq_pio.v rtl/spi_regs.v && vvp tb
 `timescale 1ns/1ps
@@ -44,8 +45,11 @@ module tb;
     .cq_tdata(cq_tdata), .cq_tlast(cq_tlast), .cq_tvalid(cq_tvalid), .cq_tready(cq_tready), .cq_tuser(cq_tuser),
     .cc_tdata(cc_tdata), .cc_tkeep(cc_tkeep), .cc_tlast(cc_tlast), .cc_tvalid(cc_tvalid), .cc_tready(cc_tready),
     .bus_req(req), .bus_we(we), .bus_addr(addr), .bus_wdata(wdata), .bus_ack(ack), .bus_rdata(rdata), .dbg_state(pst), .dbg_dw0(pd0), .dbg_dw2(pd2));
-  wire [31:0] spi_rdata, ex_rdata;
-  assign rdata = spi_rdata | ex_rdata;
+  wire [31:0] spi_rdata, ex_rdata, ldma_rdata;
+  assign rdata = spi_rdata | ex_rdata | ldma_rdata;
+  ex_logdma ldma (.clk(clk), .rst(rst), .req(req), .we(we), .addr(addr), .wdata(wdata), .rdata(ldma_rdata),
+    .max_payload(2'd1), .bme(1'b0), .s_valid(1'b0), .s_data(512'd0), .s_rec(1'b1), .s_pop(), .pio_off(),
+    .rq_tdata(), .rq_tkeep(), .rq_tlast(), .rq_tvalid(), .rq_tuser(), .rq_tready(1'b1));
   reg cclk = 0; always #3.2 cclk = ~cclk;
   ex_regs exr (.uclk(clk), .urst(rst), .req(req), .we(we), .addr(addr), .wdata(wdata), .rdata(ex_rdata),
     .log_rd_count(), .log_rd_data(), .log_rdata(32'd0), .log_clear_u(), .port_st(1024'd0),
@@ -56,7 +60,7 @@ module tb;
     .c_rest_inc(1'b0), .c_rest_dec(1'b0), .c_rej_i(4'd0), .c_in_drop(1'b0),
     .c_lane_rx(4'd0), .c_lane_tx(4'd0), .c_lane_drop(4'd0), .c_dg_in(1'b0), .c_dg_out(1'b0),
     .sessions(5'd0), .md_seq(32'd0), .epoch(8'd1));
-  spi_regs #(.ID(32'h4B555043), .VERSION(32'h00100000), .FEAT(32'hA), .HALF_RESET(8'd8)) regs(
+  spi_regs #(.ID(32'h4B555043), .VERSION(32'h00100001), .FEAT(32'hA), .HALF_RESET(8'd8)) regs(
     .clk(clk), .rst(rst), .req(req), .we(we), .addr(addr), .wdata(wdata), .ack(ack), .rdata(spi_rdata),
     .link_status(32'h0000B21A), .spi_sck(sck), .spi_cs_n(cs_n), .spi_mosi(mosi), .spi_miso(miso),
     .spi_sel(sel), .busy_o(busy), .dbg0(32'd0), .dbg1(32'd0), .dbg2(32'd0));
@@ -116,13 +120,25 @@ module tb;
     repeat (300) @(posedge clk); rst = 0;
     repeat (600) @(posedge clk);   // init dummy clocks
     mrd(32'h000, v); chk(v, 32'h4B555043, "ID");
-    mrd(32'h004, v); chk(v, 32'h00100000, "VERSION");
+    mrd(32'h004, v); chk(v, 32'h00100001, "VERSION");
     mrd(32'h00C, v); chk(v, 32'h00000008, "CTRL reset");
     mrd(32'h020, v); chk(v, 32'h0000000A, "FEAT");
     mrd(32'h0FC, v); chk(v, 32'h52425431, "REBOOT signature");
     mrd(32'hE28, v); chk(v, 32'h45584348, "MAGIC (ex_regs)");
     mrd(32'hE18, v); chk(v, 32'h00000000, "reserved 0xE18");
     mrd(32'h018, v); chk(v, 32'h0000B21A, "LINK");
+    mrd(32'h17C, v); chk(v, 32'h4C444D41, "LDMA_ID");
+    mwr(32'h128, 32'h00002000);
+    mrd(32'h128, v); chk(v, 32'h00002000, "LDMA_STAT_THR");
+    mrd(32'h104, v); chk(v, 32'h00000000, "LDMA_STATUS (no BME)");
+    mrd(32'h10C, v); chk(v, 32'h00010015, "LDMA_BLKCFG reset");
+    mwr(32'h10C, 32'h00000005);
+    mrd(32'h10C, v); chk(v, 32'h0001000C, "LDMA_BLKCFG clamped");
+    mwr(32'h10C, 32'h0050001F);
+    mrd(32'h10C, v); chk(v, 32'h0040001E, "LDMA_BLKCFG clamped hi");
+    mwr(32'h11C, 32'h00000000);
+    mrd(32'h11C, v); chk(v, 32'h00000001, "LDMA_TIMEOUT 0 -> 1");
+    mrd(32'h180, v); chk(v, 32'h00000000, "0x180 (outside LDMA)");
     mwr(32'h014, 32'hDEADBEEF);
     mrd(32'h014, v); chk(v, 32'hDEADBEEF, "SCRATCH");
     mwr(32'h00C, 32'h00000104);

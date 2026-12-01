@@ -24,7 +24,7 @@ module tb_logdrop;
         .rec({{K_STATE, 504'd0} >> 0, rx_rec, 512'd0 | {8'd0, 8'h20, 8'd1, 64'd0}}),
         .room(room), .room2(room2), .kind_en(9'h1FF), .clr_v(1'b0), .clr_rec(512'd0), .clr_busy(),
         .drops(drops), .seq_last(seq), .uclk(uclk), .urst(rst), .rd_count(1'b0), .rd_data(1'b0),
-        .clear(1'b0), .rdata());
+        .clear(1'b0), .rdata(), .pio_off(1'b0), .dm_valid(), .dm_data(), .dm_rec(), .dm_pop(1'b0));
     integer npush = 0, nref = 0, nrx = 0, ndrop = 0, i, j, k, err = 0;
     always @(posedge clk) if (!rst) begin
         for (k = 0; k < 3; k = k + 1) if (push[k]) begin npush = npush + 1; if (!room[k]) nref = nref + 1; end

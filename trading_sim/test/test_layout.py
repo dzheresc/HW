@@ -112,11 +112,18 @@ def stall_case(d):
 # W + 60 ns, 0x10 at W + 80, copy at W + 87. Rate 2, two more orders decided at 38330.3 and .4 ms. W 10 ns before the
 # 38330 ms edge: it may belong to 38329: pass (pinning it to its 0x10 stamp was a false alarm). W 10 ns after the
 # edge: three in 38330: fail.
-def param_case(d, w):
-    recs = [rec(2, 0x20, 1, peer_ip=18, aux=2, ts=38000000000),
-            rec(2, 0x20, 0x0100, peer_ip=0xE50, aux=1, ts=w), rec(2, 0x20, 1, peer_ip=5, peer_port=0, aux=1, ts=w + 60)]
+# early: the same parameter was also written at 38329 ms (its own core record then): the bound is the LATEST write
+# at or before the 0x10 record, so W 10 ns after the edge still fails. trig: no register-write record, but the
+# 0x10 record names a datagram whose 'Q' for the symbol is at W: that trigger bounds it too (W after the edge: fail).
+def param_case(d, w, early=False, trig=False):
+    def tagged(r, did): b = bytearray(r); struct.pack_into('<H', b, 14, did); return bytes(b)
+    recs = [rec(2, 0x20, 1, peer_ip=18, aux=2, ts=38000000000)]
+    if early: recs += [rec(2, 0x20, 0x0100, peer_ip=0xE50, aux=1, ts=38329000000), rec(2, 0x20, 1, peer_ip=5, aux=1, ts=38329000060)]
+    if trig: recs += [tagged(rec(2, 0x04, msg=struct.pack('<BBHHH', ord('Q'), 0, 0, 0, 0) + b'\0' * 24, ts=w), 9)]
+    else: recs += [rec(2, 0x20, 0x0100, peer_ip=0xE50, aux=1, ts=w), rec(2, 0x20, 1, peer_ip=5, peer_port=0, aux=1, ts=w + 60)]
     o = order('B', 0, 1, 12050, 1)
-    recs += [rec(2, 0x10, 1, peer_ip=12060, peer_port=(ord('B') << 8) | 0, aux=1, msg=o, ts=w + 80), rec(2, 0x02, aux=0, msg=o, ts=w + 87)]
+    recs += [tagged(rec(2, 0x10, 1, peer_ip=12060, peer_port=(ord('B') << 8) | 0, aux=1, msg=o, ts=w + 80), 9 if trig else 0),
+             rec(2, 0x02, aux=0, msg=o, ts=w + 87)]
     for fired, tok in ((38330300000, 2), (38330400000, 3)):
         o = order('B', 0, tok, 12050, 1)
         recs += [rec(2, 0x10, 1, peer_ip=12060, peer_port=(ord('B') << 8) | 0, aux=1, msg=o, ts=fired),
@@ -160,6 +167,8 @@ with tempfile.TemporaryDirectory() as d:
                             ('stalled TX', stall_case(d), (1, 1)),
                             ('param write 10 ns before the edge', param_case(d, 38329999990), (0, 0)),
                             ('param write 10 ns after the edge', param_case(d, 38330000010), (1, 1)),
+                            ('param written twice, latest 10 ns after the edge', param_case(d, 38330000010, early=True), (1, 1)),
+                            ('aux 0, no register write, trigger after the edge', param_case(d, 38330000010, trig=True), (1, 1)),
                             ('trsim, trigger by dgram id', trsim_case(d, True), (1, 1)),
                             ('trsim, no dgram ids (frame bound)', trsim_case(d, False), (0, 0))):
         if got != want: print(f'FAIL rate: {name}: exit {got[0]}, {got[1]} violations (want {want})'); rok = False

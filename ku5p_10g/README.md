@@ -48,6 +48,20 @@ responder (as in k7_link). License-free: GT wizard + open-source PCS and MAC (ve
   LEDs: LED6 = QPLL0 lock, LED7 = any lane with block lock.
 - `clock_groups.tcl`: the asynchronous clock groups, sourced after `synth_design` (the GT user
   clocks don't exist while the XDC is read during synthesis, so groups set there come out empty).
+- `eth_cdc.tcl`: the shared verilog-ethernet CDC constraints (byte-identical to ku5p_exchange's and
+  k7_trader's, sha256 c249a81f...): set_bus_skew on every axis_async_fifo pointer crossing, found by
+  its synchronizer registers, sourced after `clock_groups.tcl`. build.tcl writes `bus_skew.rpt`,
+  `cdc.rpt` and `exceptions_ignored.rpt` and fails on a violated bus skew, on a constraint without
+  paths, or when no bus skew constraint is met at all.
+- `rate_cdc.tcl`: set_bus_skew (min source / destination period, 4 ns) on qsfp10g's 25 rate_meter Gray
+  counters (4 lanes x 6 + the TX clock meter) into the register clock, through eth_cdc.tcl's
+  `ethcdc_skew` (fails on a missing path); fails unless it finds exactly 25. Byte-identical copy in
+  ku5p_exchange.
+- Build gates and outputs: no bitstream unless every timing constraint is met (report_timing_summary's
+  verdict, so pulse width and recovery / removal count too) and WNS / WHS are numbers;
+  `ALLOW_TIMING_FAIL=1` (bring-up only) writes it anyway and BUILD DONE says "TIMING FAILED
+  (overridden)". The old top.bit / ltx / bin / prm are deleted at the start, so a failed build leaves
+  none behind. `build/routed.dcp` lets constraint changes be checked without a rebuild.
 - `host/qsfp10g.cpp`: `status [-w N]`, `reset [lane mask]`, `rxpol`, `txpol`, `loopback`, `diff`,
   `lpmode`, `modreset`, `ip LANE A.B.C.D`, `mac LANE XX:..`, `lat [-n N] [-l LEN] [-g GAP_NS] [-t TIMEOUT_US]`,
   `lat show|stop`, `raw`.
@@ -61,7 +75,7 @@ responder (as in k7_link). License-free: GT wizard + open-source PCS and MAC (ve
 | 0xC04 QSTAT | RO | [0] QPLL0 lock, [1] ModPrsL, [2] IntL, [7:4] gtpowergood, [11:8] tx reset done, [15:12] rx reset done, [19:16] tx usrclk active, [23:20] rx usrclk active, [27:24] CDR lock, [31:28] rx datavalid dropped (sticky) |
 | 0xC08 TXHZ | RO | TX PCS clock in Hz (expect 156250000) |
 | 0xC0C QID | RO | 0x51534650 "QSFP" |
-| 0xC20 + 0x20*n | RO | lane n: +0 [0] block lock [1] high BER [2] rx_status; +4 RX clock Hz; +8 idle words/s; +0xC local fault/s; +0x10 remote fault/s; +0x14 bad blocks/s; +0x18 frame starts/s |
+| 0xC20 + 0x20*n | RO | lane n: +0 [0] block lock [1] high BER [2] rx_status [15:8] lock-loss episodes after a 10 ms qualified lock (bring-up and lock blips during an outage count 0; a link that never holds lock 10 ms counts 0 episodes: check [23:16] retries and the port's RX_BAD_FCS, 0xD04 + 0x40 n) [23:16] all RX resets by the lock watchdog (`rtl/rx_lock_wd.v`, same as ku5p_exchange: PHY reset request ~every 2 ms or 100 ms without lock; both saturate at 255); +4 RX clock Hz; +8 idle words/s; +0xC local fault/s; +0x10 remote fault/s; +0x14 bad blocks/s; +0x18 frame starts/s |
 | 0xD00 + 0x40*n | RO | port n counters: +00 rx good, +04 bad FCS, +08 bad frames, +0C RX FIFO overflow, +10 ARP replies, +14 ping replies, +18 UDP replies, +1C TX frames |
 | 0xE00..0xE1C | RW | latency generator: +00 CTRL [0] run (0->1 clears stats), +04 LEN (incl. FCS, 64..9000), +08 GAP cycles, +0C COUNT (0 = until stopped), +10/+14 DMAC, +18 EtherType, +1C timeout cycles |
 | 0xE40..0xE7C | RO | sent, good, lost, bad; A last/min/max/sum[47:0]; B last/min/max/sum[47:0]; TX duration; [0] running [1] done [2] waiting |

@@ -28,13 +28,13 @@ This produces `build/oec` and `build/oec-stub`, both static, so they run on zlab
 
   On SIGTERM the stub prints `resting N` and `rx_dropped N` (kernel drops on its OE socket).
 - **Socket buffers:** `net.core.rmem_max` on the build VM is 212992, which caps `SO_RCVBUF` for oec and the stub (both ask for 4-8 MB). On loopback under load the kernel can drop datagrams; oec counts them per socket (`SO_RXQ_OVFL`), logs them (0x30 code 12) and prints them in the batch and md summaries.
-- `test/regress.sh [build dir]`: regression tests against the stub. Each case uses its own port pair; the exit code is the number of failures. Run it on node 0: `numactl --cpunodebind=0 --membind=0 test/regress.sh`. `make asan` builds `build/oec-asan` (ASan + UBSan, dynamic); inside `hw-cxx:1`, `OEC_MD=/w/build/oec-asan test/regress.sh /w/build` runs the md cases under the sanitizers.
+- `test/regress.sh [build dir]`: regression tests against the stub. Each case uses its own port pair; the exit code is the number of failures. Run it on node 0: `numactl --cpunodebind=0 --membind=0 test/regress.sh`. `make asan` builds `build/oec-asan` (ASan + UBSan, dynamic); inside `hw-cxx:1`, `OEC_MD=/w/build/oec-asan test/regress.sh /w/build` runs the md cases under the sanitizers. Case 22 compares a seeded flow's decisions with `test/flow-seed11.dec`; when flow's decision logic changes on purpose, regenerate that file (the command is in the case) and review the diff. `OEC_LOG_RING=N` (records, a power of 2 ≥ 16) shrinks the log ring for case 20.
 
 ## Usage
 
     oec [common options] COMMAND ...
 
-Common options: `--host IP` (the target exchange; **required for sending commands**, see below), `--port N` (9000), `--md-port N` (9100), `--bind IP` (local address, e.g. 10.30.0.2 on zlab), `--src-port N` (9000 + user), `--user N` (1; flow 2), `--tick T` (0.01), `--log FILE` (`oec-<date>.log`, appended), `--no-log`, `--wait MS` (200), `--timeout MS` (1000), `--quiet` (`-q`). `oec COMMAND --help` prints that command's options without running it.
+Common options: `--host IP` (the target exchange; **required for sending commands**, see below), `--port N` (9000), `--md-port N` (9100), `--bind IP` (local address, e.g. 10.30.0.2 on zlab), `--src-port N` (9000 + user), `--user N` (1; flow 2), `--tick T` (0.01), `--log FILE` (`oec-<date>.log`, appended), `--no-log`, `--wait MS` (200), `--timeout MS` (1000), `--quiet` (`-q`), `--cpu N` and `--spin` (see Performance). `oec COMMAND --help` prints that command's options without running it.
 
 | command | what |
 |---|---|
@@ -111,6 +111,19 @@ Binds `--md-port` and decodes every MD datagram. It prints one line per message,
 - Snapshots arrive every 1 ms even under traffic. Anything on the MD port that isn't `magic` MD / `version` 2 is dropped with a log record.
 - **`--check`:** keeps an L3 book from `'A'`/`'E'`/`'X'` and checks every `'Q'` against it, and every snapshot `'Q'` against the last sequenced `'Q'`; this second check is skipped when the last sequenced datagram did not end with a `'Q'`, because an event may be split around the snapshot. The L3 check stops after a gap, and when the listener joins mid-stream (its first datagram is not seq 1), since orders added before that are unknown; it resumes at the next epoch. Start `oec md` before the exchange for a full check.
 
+### Performance
+
+What keeps flow at 20k msg/s and md without socket drops (zlab, 2026-11-30 analysis):
+
+- **Threads.** For `flow`, `md` and `batch` the log file is written by a thread of its own: records are built and numbered as before, queued in a 32 MB ring, and copied to the file there, so a `write()` that blocks (page cache, ext4 journal commit) doesn't stall the socket loop. The ring never drops; if it fills, the logging thread waits. A failed write (disk full) is reported when it happens and at exit with the number of records lost, and the exit code is then 1 (the log is written with `write(2)`, so the count is exact). `buy`, `sell` and `cancel` write the log directly: setting up the ring costs ~30 ms, ten times such a command's run time. `md` also reads its socket in a thread of its own (`recvmmsg`, up to 32 datagrams per call, into a 17 MB ring of datagram slots, with the receive time and the drop count); the main thread checks, logs and prints from the ring. The log content is unchanged: the receive ts is still when oec read the datagram (one ts per `recvmmsg` batch), and md's error records about a datagram (gap, malformed, L3 mismatch, socket drop) carry that datagram's receive ts, not the later time the main thread got to it. md's 1 s stats record carries the receive ts of the next queued datagram while one is queued (everything it counts was received before), else the current time.
+- **flow reads every slot.** Each slot reads whatever responses have arrived (`recvmmsg`), also when the send schedule is behind. Before, a flow that fell behind sent without reading: its ladder levels stayed blocked on unread `'A'`s, so it spun for up to 50 ms without sending or reading, and the responses aged in the socket (zlab 20k run: 974 such stalls, client latency p90 0.67 ms, p99 49 ms).
+- **flow's slot is O(open orders).** A slot looks only at the orders not yet finished (about 2 × depth per symbol). Finished ones stay tracked until the 100 ms prune but aren't scanned, and the ladder is arithmetic, with no allocation. Before, each slot scanned every tracked order once per ladder level (~40 µs a slot on the VM): 10-11k msg/s was the ceiling.
+- **`--cpu N`** pins the socket thread (flow's main thread, md's receiver) to CPU N and keeps oec's other threads off it. On zlab (6 cores, CPU n and n+6 are siblings) give flow and md separate physical cores, for example `--cpu 2` and `--cpu 3`, and leave 8 and 9 idle.
+- **`--spin`** busy-polls the socket (non-blocking `recvmmsg` in a loop) instead of sleeping in `ppoll`: no wake-up latency and exact send pacing, at the cost of one core at 100%. Use it with `--cpu`.
+- **Timer slack** is set to 1 µs (default 50 µs), so a `ppoll` timeout ends when asked: a 20k msg/s schedule has 50 µs slots.
+- **Socket buffers.** oec asks for 4 MB (OE) and 8 MB (MD) receive buffers. Unprivileged, Linux silently caps `SO_RCVBUF` at `net.core.rmem_max`, 212992 on Ubuntu: 416 KB of kernel accounting. On zlab's CX3 at MTU 9000 each small datagram costs ~4 KB of it, so the MD socket holds ~100 datagrams, ~8 ms of MD at 13k datagrams/s (the 20k run lost 81 in a 14.6 ms stall). oec prints a warning when it got less than it asked for. To get the full size, a root on that host has to raise the cap, for example `sysctl -w net.core.rmem_max=16777216` (not persistent; ask the host's owner first).
+- **md text output.** Without `--quiet` or `--top`, md prints every message (`oec md` at 15k msg/s: ~70 MB in 60 s). The log has every message anyway; use `--quiet` (or `--top`) above ~1k msg/s.
+
 ### log-dump
 
 Reads 64-byte records from any component (oec, exlog, trlog) and merges them by timestamp; the sort is stable, so equal timestamps keep file and log order. `--offset NS` applies to the next file, because the component clocks are not synchronised. `--rel` prints seconds from the first record. With several files, each line is prefixed with `[file index]`. Each file's `log_seq` gaps are reported on stderr, since a gap means replay is not exact. A log appended by several runs restarts `log_seq` at 1 at each run; that is not counted as a gap. Give processes that run **at the same time** separate `--log` files: their record streams would interleave in a shared file and look like gaps.
@@ -143,7 +156,7 @@ Event codes:
 | 0x30 | 9 | cancel rejected (not `'R'`), order kept | token / sym / rejects so far / reason, J symbol, ref |
 | 0x30 | 10 | flow cleanup incomplete | open orders / 0 / 0 / never acked, cancel pending, rejected 3x, other |
 | 0x30 | 11 | non-MD datagram on the MD port | bytes / count / src ip / magic, version |
-| 0x30 | 12 | receive socket dropped datagrams (kernel, buffer full) | new drops / 0 / total |
+| 0x30 | 12 | receive socket dropped datagrams (kernel, buffer full): OE session (flow, batch, orders) and md | new drops / 0 / total |
 | 0x30 | 13 | duplicate OE response datagram dropped (1..1024 behind the expected seq) | expected / count / seq / header words |
 | 0x30 | 14 | OE response seq restart (more than 1024 behind): resynced and processed | expected / count / seq / header words |
 | 0x40 | 1 | flow stats (every --stats-ms) | open / 0 / elapsed ms / O, X, A, E, C, J, fill qty, timeouts |
@@ -151,7 +164,7 @@ Event codes:
 
 ## Status
 
-- `test/regress.sh`: 22 cases against `oec-stub` (fault injection), all pass (4 parallel runs on node 0, 2026-11-29).
+- `test/regress.sh`: 30 cases against `oec-stub` (fault injection), all pass (2026-11-30). Cases 20-22 (log ring full, md drop records, seeded flow decisions) catch the five mutants that review of #69 found surviving (L1, L4, M3, F2, F3); case 21's three drop rounds and cases 23-25 (md event ts, log on /dev/full, batch end-of-run drops) catch review of #72's ten (E1-E3, W1/W3/W4, D1-D4); case 26 (flow end-of-run drops) catches review of #76's D5, and case 27 (md stats ts while md stalls in a draw) its stats-ts mutants.
 - `test/e2e-exsim.sh EXSIM [OUT] [SECONDS]`: end to end against `exsim` (ku5p_exchange/model, tx-model e3bc3e6) on localhost ports 29000/29100. All 22 checks pass (2026-11-29, node 0):
   - every command: DAY rest, IOC full fill (no `'C'`), IOC partial (`'E'` then `'C'` `'I'`), rejects P/S/Q/H/W/R, cancel `'C'` `'U'`, halt/resume, batch, replay, and CLEAR (`'C'` `'K'` to the live session, MD epoch change);
   - flow for 60 s at 1000 msg/s on 4 symbols, with an IOC taker (user 3, 20/s): 30168 O and 29716 X at 994 msg/s, 1047 fills, 0 timeouts, nothing open after cleanup, exsim `live 0` and `drops 0`. The 3 `'J'` `'R'` were cancels racing a full fill;

@@ -115,7 +115,19 @@ the same way.
 Built on ku5p_10g (`rtl/top.v`, `qsfp10g.v`, `link_port.v`): PCIe endpoint, flash SPI and REBOOT
 unchanged (pcie_cq_pio.v, spi_regs.v, fpga_reboot.v are byte-identical to ku5p_pcie's), the 4 QSFP lanes
 with their MAC + ARP/ping/UDP-7 responders, the BAR0 map below 0xE00. ku5p_10g's latency generator is
-removed; 0xE00..0xFFC is the trading map above. VERSION 0x00100000, MAGIC "EXCH".
+removed; 0xE00..0xFFC is the trading map above. VERSION 0x00100001 (0x00100000 before the log DMA),
+MAGIC "EXCH".
+
+**Log DMA (v2 log transport, `rtl/ex_logdma.v`, BAR0 0x100..0x17F).** The register block, ring and host
+contract are in [doc/logdma.md](doc/logdma.md) (shared with k7_trader). ex_logdma runs on the PCIe user
+clock and takes whole records from ex_log's user-clock FIFO (the one the PIO reads drain) into an
+8-record buffer, then writes them to the host ring as RQ memory writes of up to min(MPS, 256 B) (4
+records at MPS 256, 2 at 128), never across an MPS-aligned boundary, followed by an 8-byte head
+writeback. With EN = 0 (reset) the card is v1 PIO; while EN or BUSY, `LOG_DATA` reads 0. STALLS counts
+episodes (the writer starting to wait for ring space). ABORT (CTRL[2]) and the keep-alive (KA_MS,
+default 200 ms, restarted by TAIL writes and by setting EN) finish a TLP already on the stream, discard
+the rest of the buffer into ABORT_RECS (0x144), send nothing more and lock EN off until RESET. The
+engine resets with the register block and on a PCIe link reset (`user_reset`). The RQ interface is otherwise unused; RC stays tied off.
 
 ```
 lane RX (MAC, frame FIFO) -> lane->core FIFO -> ex_rx (lanes 1, 2) -> ex_merge (sessions, CTRL) -> ex_tap
@@ -134,6 +146,28 @@ ex_tap / ex_rx / ex_merge / ex_tx / ex_regs records -> ex_log (URAM) -> BAR0 (ex
 | `rtl/ex_regs.v` | BAR0 0xE00..0xFFC, CTRL messages, SNAP_MS timer, stats record, counters |
 | `rtl/ex_defs.vh` | log record builder, event codes |
 | `rtl/verilog-ethernet/ptp_clock_cdc.v` | local replacement (core cycle counter Gray-crossed into the lane RX clock) |
+
+**GT RX lock recovery (`rtl/rx_lock_wd.v`).** Each lane's GT RX datapath reset (gtwiz_reset_rx_datapath_in,
+i.e. GTRXRESET: PMA, CDR, DFE, PCS) is pulsed by eth_phy_10g's own RX watchdog (`serdes_rx_reset_req`: no
+block lock or saturated bad blocks for 16 x 125 us, so a retry about every 2 ms), as in Corundum, and by a
+backstop in the free-running clock when no block-lock heartbeat (an rxclk toggle every 256 cycles while
+locked, so a stopped rxclk counts as no lock) has arrived for 100 ms; QCTRL[7:4] still
+resets a lane by hand. No PLL reset: QPLL0 is shared by all four lanes. The lane status register
+(0xC20 + 0x20 n) counts, saturating at 255: [15:8] lock-loss episodes (a watchdog reset after the lane had
+held a qualified lock, block lock with uninterrupted heartbeats for 10 ms; bring-up before the first lock
+counts 0, and one outage counts 1 however many retries and short lock blips it has: with a 256-cycle
+qualification one 2 s zlab ens6 bounce counted 27, as the CX3's laser came up). Episodes are distinct
+outages of a stable link: **a link that never holds lock for 10 ms counts 0 episodes** (a lane flapping
+every few ms, or one whose lock drops for more than ~3.4 us more often than every 10 ms, stays at its
+count, and so does a 9 ms working link between two losses); check [23:16] retries and LANE_FCS
+(0xF4C + 0x10 l) for those. [23:16] counts all watchdog resets (bring-up included: a ConnectX-3 partner that needs 0.5 s to
+restart its TX after a load saturates it, as R3 saw on lanes 2 and 3). Before this a lane that came out
+of its one reset unlocked stayed down until the next load (lane 2 after one JTAG load of b226b23: hiBER,
+RX clock +1870 ppm). `tb_rxwd` covers it (requests during PCS reset ignored, one 16-cycle pulse per
+request, backstop every 100 ms without lock, also with rxclk stopped while locked, manual bit,
+episodes once per outage after a qualified lock, not during bring-up nor for 2..100 us lock blips in
+an outage, a 600-rxclk drop without a reset request restarting the qualification and a 200-rxclk one
+not (the HB_GAP threshold), both counts saturating); mutants FAIL, HB_GAP 1000 and 100 included.
 
 **Clocks.** core_clk = 156.25 MHz from an MMCM on the QSFP 100 MHz oscillator (100 x 12.5 / 8), the same
 oscillator as the GTs, so no drift; not a lane's TXUSRCLK2, because the four TX user clocks come from
@@ -175,13 +209,49 @@ RX frame FIFO, its internal clock crossing, the lane->core FIFO, the merge's 2 c
 engine (cosim average 21) and the back end's datagram close + header add up; not yet optimised (v2:
 cut-through RX, a 1-cycle merge). Outputs caused by a CTRL input (CLEAR's 'C' 'K') have aux 0.
 
-**Simulation** (`sim/run_sim.sh [tb_front|tb_pcie|tb_reboot|tb_ex]`, Docker, see its header; needs the
-packaged HLS IP for tb_ex):
+**Simulation** (`sim/run_sim.sh [tb_name]`, one TB per call or all without an argument, Docker, see its
+header; needs the packaged HLS IP for tb_ex and tb_model):
+- `tb_txorder`: ex_tx alone with random OE / MD word streams under the tap's boundary rules (snapshot
+  flips included), random lane TX backpressure and two MD destinations; checks from the output header
+  records that every lane's MD datagrams go out in MD seq order (snapshots carrying the next number)
+  and every session's OE datagrams in session seq order. A directed phase first pins R3's pattern:
+  after a snapshot, a count-2 E + Q waits; one OE frame arrives in the cycle the snapshot buffer is
+  released and a count-1 X refills it 0..80 cycles later (the pre-fix ex_tx sends X first for some
+  delays: 8 errors, e.g. seq 45 count 1 before seq 43 count 2 on both lanes). PASS (5 seeds, ~1600 MD and ~10700 OE frames
+  each). The pre-fix ex_tx (o_old / m_old a cycle late) FAILs every seed with MD reorders like R3's
+  e8c3925 capture (seq 257 sent before 253 on both lanes).
+- `tb_logdma`: ex_log + ex_logdma against an RQ sink and a host model (3 scrambled 4 KB blocks, one
+  above 4 GB), MPS 256 and 128: every TLP's address, size, MPS boundary and no-overwrite against TAIL,
+  head writebacks (= data bytes sent before them), ring records byte-identical to what was pushed with
+  log_seq gaps = LOG_DROPS, many ring passes with random RQ backpressure, a stalled host (ring full,
+  STATUS[3], STALLS, FIFO drops), LOG_DATA 0 while EN and while BUSY after EN = 0, EN toggled every 80
+  cycles under traffic (no loss, no duplicate), EN = 0 drain / final head / HEAD register, PIO continuing
+  at the next log_seq, two back-to-back LOG_CLEARs in PIO and in DMA mode (the second marker is dropped,
+  never read or sent). Since the PR #68 review it also has the reviewer's cases R1-R10: every register's
+  read-back, clamps and read-only behaviour; a dead host (stop on a full ring, RESET refused while BUSY,
+  ABORT with EN = 0); a session with no TAIL write after RESET; bus master off, dropped and restored
+  mid-run; keep-alive off, restarted by EN, idle with EN = 0; head across 2^32 and the HEAD_LO / HI latch;
+  64 x 4 KB blocks; 64 x 1 GB (flow control on 1 GB); 8 link resets during a data TLP, each next session
+  byte-identical; LOG_CLEAR with a 400-record FIFO backlog; per TLP the STAT_THR bound and per session
+  RECORDS / TLPS against the sink. PASS. Mutants that each FAIL it (checked on this RTL, 2026-12-01): no
+  flow control, no MPS boundary, no block wrap, PIO not gated, PIO gated by EN only, stray marker not
+  dropped, DMA port open during a LOG_CLEAR drain (R10: the session never drains), RESET accepted while
+  BUSY, records taken / TLPs started with bus master off, no threshold writeback, HEAD_HI read live, wrong
+  RECORDS, no 1 GB flow-control clamp, keep-alive counting with EN = 0, BLKCFG not clamped, TIMEOUT 0
+  stored, STATUS[0] = EN and bus master, payload word index not cleared by a link reset (R9), TAIL kept
+  over RESET, STATUS[3] only while EN, STAT_LO bits [2:0] kept.
+  Abort cases: ABORT (with EN in the same write) while a data TLP is on the stream (that TLP completes,
+  nothing after it, HEAD = bytes sent, ABORT_RECS > 0, EN locked, the next PIO record's seq gap = the
+  discarded count), RESET then restart, keep-alive kept up by TAIL writes for 3 ms at KA_MS 1, then
+  expiring 1.0..1.1 ms after the last TAIL write (KA_EXPIRED), restart and full drain: seq gaps = the
+  discarded records, records + discarded + drops = pushed. Mutants (TLPs not stopped by an abort, no
+  keep-alive, EN not locked, buffer not discarded) each FAIL.
 - `tb_front`: ex_rx x2 + ex_merge with frames at the MAC tap: every drop code (0x0110..0x0116) and its
   record, sessions (heartbeat creation, reuse, the 17th key), the whole-datagram FIFO-full drop, CTRL, the
   CLEAR hold and the renumbering at the epoch beat, the RX timestamp. PASS.
 - `tb_pcie`, `tb_reboot`: gate 2 of architecture.md: ku5p_pcie's tb.v against this BAR0 decode (spi_regs
-  ORed with ex_regs; all ku5p_pcie checks plus VERSION, FEAT, REBOOT signature, MAGIC, a reserved offset)
+  ORed with ex_regs and ex_logdma; all ku5p_pcie checks plus VERSION, FEAT, REBOOT signature, MAGIC, a
+  reserved offset, LDMA_ID, an LDMA register write / read back)
   and ku5p_pcie's tb_reboot on this fpga_reboot.v. PASS.
 - `tb_ex`: ex_core with the HLS match_engine RTL, the MMCM, and a real link_port MAC per lane against a
   verilog-ethernet peer MAC: an order and a crossing IOC (every OE response frame and both MD copies byte
@@ -206,9 +276,14 @@ image size against the v2 update slot in case it comes back.
 HLS core (`cd hls/match_engine && NODE=0 ./run.sh csynth && NODE=0 ./run.sh package`). build.tcl reads the
 packaged IP (ip_repo_paths, `match_engine_0`) and reports build/top.bin's size against the MultiBoot
 update slot (v2 layout, golden = ku5p_pcie: 0x500000-0xFFFFFF, 11534336 bytes): `SIZE WARNING` if it is
-larger, but the build does not fail (a warning only since #59). The first full build
+larger, but the build does not fail (a warning only since #59). The build does fail, with no bitstream (the previous
+build's top.bit/ltx/bin are deleted at its start), when bus skew or any timing constraint fails: setup, hold,
+recovery/removal or pulse width. `ALLOW_TIMING_FAIL=1` (exactly `1`, bring-up only) writes it anyway and says so
+on a WARNING line and on `BUILD DONE ... TIMING FAILED (overridden)`. The first full build
 (pre-fix, 2026-11-30) was 10094904 B: 66.2k LUT (30.5 %), 106k FF (24.5 %), 110 BRAM, 24 URAM, WNS +0.168 ns;
-it did not fit the v1 slot (9961472 B), which is why the golden moved to ku5p_pcie.
+it did not fit the v1 slot (9961472 B), which is why the golden moved to ku5p_pcie. Besides eth_cdc.tcl, build.tcl sources `rate_cdc.tcl` (byte-identical
+to ku5p_10g's): set_bus_skew (4 ns) on qsfp10g's 25 rate_meter Gray counters; dry run on the dbc0733
+routed checkpoint: 25 constraints, all MET (bus skew 67 MET in total).
 
 ## Build results
 
