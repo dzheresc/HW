@@ -43,7 +43,9 @@ module rx_lock_wd #(
     localparam integer QLIM = FR_HZ / 1000000 * QUAL_US;
     localparam integer QW   = $clog2(QLIM + 1);
     // heartbeat edges come every 256 rxclk (1.64 us at 156.25 MHz, 164 freerun cycles); a gap of more
-    // than HB_GAP freerun cycles means the lock was interrupted
+    // than HB_GAP freerun cycles means the lock was interrupted (a drop of >~525 rxclk always counts as
+    // one, <~270 never). HB_GAP is in freerun cycles: 5 us at FR_HZ = 100 MHz; it must stay above one
+    // heartbeat period (2.6 us) or no lane would ever qualify, so retune it for another FR_HZ.
     localparam [9:0]   HB_GAP = 10'd500;
 
     reg req_t = 1'b0;

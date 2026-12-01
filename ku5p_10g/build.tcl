@@ -9,7 +9,9 @@
 #           boundary, the update must fit 16 MB minus the boundary, and fpgaflash's kUpdate must equal
 #           MB_UPDATE_ADDR.
 # Outputs: build/top.bit, build/top.ltx, and the flash image(s) build/top*.bin
-# (write_cfgmem; with dual, build/top_primary.bin and build/top_secondary.bin).
+# (write_cfgmem; with dual, build/top_primary.bin and build/top_secondary.bin), build/routed.dcp.
+# env: ALLOW_TIMING_FAIL=1 writes the bitstream even if timing fails (bring-up only; BUILD DONE then
+# says TIMING FAILED (overridden)). Earlier outputs are deleted at the start.
 set d [file normalize [file dirname [info script]]]
 cd $d
 set dual [expr {[lsearch $argv dual] >= 0}]
@@ -18,6 +20,8 @@ set mb ""
 foreach a $argv { if {[regexp {^mb=(golden|update)$} $a -> m]} { set mb $m } elseif {[string match mb=* $a]} { error "bad $a" } }
 set b [expr {$mb eq "" ? "build" : "build_$mb"}]
 file mkdir $b
+# no image of an earlier build may survive a failed (or gated) one
+file delete -force {*}[glob -nocomplain $b/top.bit $b/top.ltx $b/top*.bin $b/top*.prm]
 # MultiBoot layout: rtl/mb_layout.vh is the source; fpgaflash must agree (checked before the long build)
 set fh [open $d/rtl/mb_layout.vh]; set lay [read $fh]; close $fh
 if {![regexp {MB_UPDATE_ADDR\s+32'h([0-9A-Fa-f_]+)} $lay -> ua]} { error "MB_UPDATE_ADDR not found in mb_layout.vh" }
@@ -52,10 +56,15 @@ source $d/clock_groups.tcl
 # verilog-ethernet CDC constraints: the shared eth_cdc.tcl (byte-identical copy of ku5p_exchange's / k7_trader's,
 # sha256 c249a81f...), after synth_design, before opt_design
 source $d/eth_cdc.tcl
+# qsfp10g's own Gray crossings (rate_meter), design-owned, in the same style (uses eth_cdc.tcl's ethcdc_skew)
+source $d/rate_cdc.tcl
 opt_design
 place_design
 phys_opt_design
 route_design
+# routed checkpoint: lets constraint changes (eth_cdc.tcl, rate_cdc.tcl) be checked without a rebuild:
+#   open_checkpoint build/routed.dcp; source eth_cdc.tcl; source rate_cdc.tcl; report_bus_skew
+write_checkpoint -force $b/routed.dcp
 report_timing_summary -file $b/timing.rpt
 report_utilization -file $b/util.rpt
 report_clocks -file $b/clocks.rpt
@@ -71,6 +80,25 @@ puts "CDC CHECK: bus skew violations $nviol, report_cdc Critical lines $ncrit ($
 if {$nviol > 0} { error "CDC CHECK: $nviol bus skew violations ($b/bus_skew.rpt)" }
 if {[regexp {No bus skew paths found} $bs]} { error "CDC CHECK: a set_bus_skew constraint has no paths ($b/bus_skew.rpt)" }
 if {[regexp -all {Slack \(MET\)} $bs] == 0} { error "CDC CHECK: no met bus skew constraint at all ($b/bus_skew.rpt)" }
+# Timing gate: no bitstream unless every timing constraint is met (setup, hold, recovery/removal,
+# pulse width: report_timing_summary's own verdict) and WNS/WHS are numbers, unless
+# ALLOW_TIMING_FAIL=1 (exactly "1"; bring-up only: the run then says so, also on BUILD DONE).
+set tsum [report_timing_summary -no_detailed_paths -return_string]
+set wns [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]
+set whs [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -hold]]
+set tmet [regexp {All user specified timing constraints are met} $tsum]
+set tnum [expr {[string is double -strict $wns] && [string is double -strict $whs]}]
+puts "TIMING WNS $wns WHS $whs, constraints [expr {$tmet ? {met} : {NOT met}}]"
+set tnote ""
+if {!$tnum || !$tmet || $wns < 0 || $whs < 0} {
+  set why [expr {$tnum ? "WNS $wns, WHS $whs, constraints [expr {$tmet ? {met} : {NOT met (incl. pulse width)}}]" : "no timing numbers (unconstrained?)"}]
+  if {[info exists env(ALLOW_TIMING_FAIL)] && $env(ALLOW_TIMING_FAIL) eq "1"} {
+    puts "WARNING timing FAILED ($why): bitstream written anyway because ALLOW_TIMING_FAIL=1"
+    set tnote "  TIMING FAILED (overridden)"
+  } else {
+    error "timing FAILED ($why): no bitstream (see $b/timing.rpt; ALLOW_TIMING_FAIL=1 overrides)"
+  }
+}
 set fp [open $b/pins.txt w]
 foreach p [lsort [get_ports]] { puts $fp "$p [get_property PACKAGE_PIN $p]" }
 close $fp
@@ -106,5 +134,4 @@ if {$mb ne ""} {
   }
   puts "MB GATE OK: $mb $sz bytes ([format 0x%06x $sz]), boundary [format 0x%06x $mb_update]"
 }
-set wns [get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]
-puts "BUILD DONE  part $part  dual $dual  mb $mb  WNS $wns"
+puts "BUILD DONE  part $part  dual $dual  mb $mb  WNS $wns  WHS $whs$tnote"

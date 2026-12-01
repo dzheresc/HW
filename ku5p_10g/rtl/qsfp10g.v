@@ -295,7 +295,8 @@ module qsfp10g #(
     // stat: [0] QPLL0 lock  [7:4] gtpowergood  [11:8] tx reset done  [15:12] rx reset done
     //       [19:16] tx usrclk active  [23:20] rx usrclk active  [27:24] CDR lock  [31:28] rx datavalid dropped (sticky)
     // lane_stat[n]: [0] block lock  [1] high BER  [2] rx_status (lock, no high BER)
-    //               [15:8] lock-loss episodes after a 10 ms qualified lock (rx_lock_wd), saturating at 255
+    //               [15:8] lock-loss episodes after a 10 ms qualified lock (rx_lock_wd), saturating at 255;
+    //                      a link that never holds lock 10 ms counts 0 episodes: check [23:16] and the FCS count
     //               [23:16] RX datapath resets by the lock watchdog, bring-up included, saturating at 255
     wire [31:0] stat_raw = {dv_drop, cdrlock, rx_active, tx_active, rx_done, tx_done, pgood, 3'd0, qpll0lock};
     wire [127:0] lane_raw;

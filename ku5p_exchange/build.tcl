@@ -42,6 +42,8 @@ source $d/clock_groups.tcl
 # verilog-ethernet CDC constraints: R3's shared eth_cdc.tcl (byte-identical copy, k7_trader/eth_cdc.tcl on
 # tx-ethcdc-xdc 95bcaa9, sha256 c398b72a...), after synth_design, before opt_design
 source $d/eth_cdc.tcl
+# qsfp10g's own Gray crossings (rate_meter), design-owned, in the same style (uses eth_cdc.tcl's ethcdc_skew)
+source $d/rate_cdc.tcl
 opt_design
 place_design
 phys_opt_design
