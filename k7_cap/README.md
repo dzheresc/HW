@@ -170,3 +170,25 @@ Tested on the flashed 2024.2 image, which is unchanged.
   now consistent and counted as "gaps over 65535 drops". The final line also names the capped records, where it used to
   put all unreported drops "after the last record". In that run: 0 sequence errors, 29 capped gaps, host records ==
   FPGA captured.
+
+## GT RX lock recovery
+
+`rtl/rx_lock_wd.v`, one per cage in `rtl/eth10g.v`, is the same as in k7_trader; see its README.
+- eth_phy_10g's RX reset request (about every 2 ms without a good lock) and a 100 ms no-lock backstop each
+  force the GT wizard's `data_valid` low for 150 us. The wizard's RX FSM then restarts that cage's RX:
+  GTRXRESET and RX MMCM reset, never the shared QPLL.
+- This covers what the wizard's own 100 us no-lock retry misses: a block lock toggling faster than 100 us,
+  lock held with saturated bad blocks, and an RX PCS clock that stopped with lock frozen at 1.
+- Escalation: after 0.75 s without a qualified lock (10 ms of block lock with heartbeats), however many
+  firings came in between, `rx_wd_esc` pulses the wizard's `soft_reset_rx_in`.
+  That restarts both cages' RX and clears the DFE AGC / LF hold, which per-cage restarts keep. It never
+  touches TX or the QPLL. At most one per 10 s; the other cage's RX blips for about 40 us. A cage asks only
+  while its hold may be set (`data_valid` 3 ms after its last RX restart), so an empty or dead cage
+  escalates at most once per outage. The 0.75 s count only while the hold is armed, so a late first lock
+  or a relock after a long outage does not escalate (PR #77 review).
+- Registers (RO), each count saturating at 255:
+  - 0x044 ETH_RXWD: [7:0] A, [15:8] B watchdog firings; [23:16] A, [31:24] B all full RX restarts by the
+    wizard, including bring-up.
+  - 0x048 ETH_RXESC: [7:0] A, [15:8] B escalations requested by that cage.
+- `sim/run_rxwd.sh` runs `tb_rxwd` and `tb_rxwd_fsm`, both PASS. `tb_rxwd_fsm` uses the generated wizard RX
+  FSM; without the generated IP it runs `sim/gen_gtx10g.tcl` first.

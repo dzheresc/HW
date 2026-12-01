@@ -73,3 +73,6 @@ set_property CFGBVS VCCO [current_design]
 set_property CONFIG_VOLTAGE 3.3 [current_design]
 set_property BITSTREAM.CONFIG.SPI_BUSWIDTH 4 [current_design]
 set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]
+## GT RX restart counts (eth10g.v rx_lock_wd, ETH_RXWD 0x044 / ETH_RXESC 0x048 in spi_regs): six Gray-coded
+## bytes, sys_clk -> user_clk (125 MHz), 2-flop sync. Bound the skew to min(source 10 ns, destination 8 ns).
+set_bus_skew -from [get_cells eth/rxwd_reg[*]] -to [get_cells regs/rxwd_s1_reg[*]] 8.000
