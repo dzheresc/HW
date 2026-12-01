@@ -6,7 +6,7 @@
 - It appends the raw 64-byte records to a file and/or decodes them to stdout.
 - It warns on `log_seq` gaps and reports `LOG_DROPS`.
 
-The core is `fpgalog.h` (sha256 prefix `14fd2590513d11da`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `exlog.cpp` only names the target.
+The core is `fpgalog.h` (sha256 prefix `a7d3b234d3839a49`). Byte-identical copies are in `ku5p_exchange/host/` and `k7_trader/host/`, as is `test_fake.sh`; change both copies together. `fpgactl.h` (the shared part of exctl/trctl) is copied the same way. `exlog.cpp` only names the target.
 
 ## Build
 
@@ -37,7 +37,8 @@ Options:
 - `--ka-ms N`: the card's keep-alive (default 200; 0 = off, bring-up only): the card aborts the DMA by itself N ms after the last `LDMA_TAIL` write. A keep-alive thread writes `LDMA_TAIL` (= the position consumed so far) every 1 ms when it moved and at least every N/4 ms, independent of output: a slow `--decode` reader or a blocking file write can't let it run out. The same thread reads `LDMA_STATUS`; if the card aborts anyway (the process was stopped longer than N, or another tool wrote ABORT), the tool takes the records up to `LDMA_HEAD`, reports how many the card discarded (`LDMA_ABORT_RECS`) and exits 2.
 - `--batch N`: PIO only, at most N records per `LOG_COUNT` read (default 256).
 - `--interval-us N`: poll interval while nothing new arrives (default PIO 1000, DMA 100).
-- `--strict`: records dropped before the drainer started (the idle backlog) count as loss too: rc 1.
+- `--strict`: records dropped before the drainer started (the idle backlog), or in its start-up window before the log DMA was on, count as loss too: rc 1.
+- **Start-up window:** LOG_SEQ / LOG_DROPS are read again right after EN. Records the card dropped between the start and EN (its FIFO still full from the backlog, ~0.5 ms) are reported on their own line (`dropped in the start-up window`, with LOG_DROPS before and after) and, like the backlog, are not loss unless `--strict`.
 - `--startup-timing`: print where the time from start to the log DMA's EN went. Under load the card's FIFO (~4k records) covers only ~20 ms, so the engine is turned on right after the ring, the output file and the signal handlers (a bad `-o` stops before EN; only the header text comes after), the ring file is reused without clearing (only its head writeback word is zeroed), pagemap is opened once, and `-d BDF` skips the PCI bus scan. Every DMA run prints `log DMA on N ms after start`.
 - Decoded output goes to stdout without ever blocking a stop: if the reader stops reading, a SIGINT/SIGTERM is still acted on, stdout gets 1 s more, then the decoded output is cut (rc 2; the `-o` file is complete).
 - `--quiet`.

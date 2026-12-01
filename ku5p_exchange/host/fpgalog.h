@@ -313,6 +313,7 @@ class FakeBar : public Bar {
   uint32_t dma_burst = 0;
   uint64_t dma_bad_head_at = 0;
   uint64_t dma_arrive_ns = 0;  // --fake-arrive-us: one record per this many ns (0 = `visible` per step)
+  uint32_t dma_arrive_at_en = 0;  // --fake-arrive-at-en: records that arrive (and may be dropped) as EN is set
   bool fake() const override { return true; }
   void tick() override {
     apply_due();
@@ -440,7 +441,10 @@ class FakeBar : public Bar {
           p_[L_TAIL / 4] = 0;
         }
         if (aborted_) v &= ~kLdmaEn;  // EN only after RESET
-        if ((v & kLdmaEn) && !en_) ka_t_ = now_ns();
+        if ((v & kLdmaEn) && !en_) {
+          ka_t_ = now_ns();
+          arrive(dma_arrive_at_en);  // records that arrived during the tool's start-up (test hook)
+        }
         en_ = v & kLdmaEn;
         p_[off / 4] = v & kLdmaEn;
         return;
@@ -771,7 +775,7 @@ struct Options {
   std::string fake_ring_file;      // test: the fake ring in a kept, never-cleared file
   uint32_t ring_mb = 16, ka_ms = 200;
   bool fake_dma = false;
-  uint32_t fake_dma_burst = 0, fake_ring_shift = 12, fake_ring_blocks = 2, fake_bad_head_at = 0, fake_arrive_us = 0;
+  uint32_t fake_dma_burst = 0, fake_ring_shift = 12, fake_ring_blocks = 2, fake_bad_head_at = 0, fake_arrive_us = 0, fake_arrive_at_en = 0;
 };
 
 inline void usage(const Target& t) {
@@ -796,7 +800,7 @@ inline void usage(const Target& t) {
                "  --enable K,.. set the LOG_CTRL kind enables first (all | none | 0x01,0x02,..,0x40)\n"
                "  --expect-major 0xNNNN  accept another VERSION family (bring-up only)\n"
                "  test: --fake-bar FILE [--fake-fifo RECORDS] [--fake-visible N] [--fake-drop-every N] [--fake-preload N]\n"
-               "        [--fake-dma [--fake-dma-burst N] [--fake-ring-shift S] [--fake-ring-blocks N] [--fake-dma-bad-head-at N] [--fake-arrive-us N] [--fake-ring-file F]]\n",
+               "        [--fake-dma [--fake-dma-burst N] [--fake-ring-shift S] [--fake-ring-blocks N] [--fake-dma-bad-head-at N] [--fake-arrive-us N] [--fake-ring-file F] [--fake-arrive-at-en N]]\n",
                t.tool, t.tool, t.design);
 }
 
@@ -1206,6 +1210,7 @@ inline int run(const Target& t, int argc, char** argv) {
       else if (a == "--ka-ms") o.ka_ms = num("--ka-ms", val());
       else if (a == "--fake-dma-bad-head-at") o.fake_bad_head_at = num("--fake-dma-bad-head-at", val());
       else if (a == "--fake-arrive-us") o.fake_arrive_us = num("--fake-arrive-us", val());
+      else if (a == "--fake-arrive-at-en") o.fake_arrive_at_en = num("--fake-arrive-at-en", val());
       else if (a == "--fake-ring-file") { const char* v = val(); if (!v) die("--fake-ring-file needs a file"); o.fake_ring_file = v; }
       else if (a == "--fake-dma") o.fake_dma = true;
       else if (a == "--fake-dma-burst") o.fake_dma_burst = num("--fake-dma-burst", val());
@@ -1239,6 +1244,7 @@ inline int run(const Target& t, int argc, char** argv) {
       fb->dma_burst = o.fake_dma_burst;
       fb->dma_bad_head_at = o.fake_bad_head_at;
       fb->dma_arrive_ns = uint64_t(o.fake_arrive_us) * 1000;
+      fb->dma_arrive_at_en = o.fake_arrive_at_en;
     }
     bar.reset(new LockedBar(std::move(bar)));  // the DMA keep-alive thread shares it
 
@@ -1314,9 +1320,16 @@ inline int run(const Target& t, int argc, char** argv) {
     // EN as early as possible: under load the card's FIFO covers ~20 ms; only the header text and the
     // rest of the start-up report come after
     std::unique_ptr<DmaSession> sessp;
+    // LOG_SEQ / LOG_DROPS again right after EN: records numbered in between (the start-up window,
+    // ~0.5 ms) the card may still have dropped from a full FIFO; like the backlog they are reported
+    // apart, not counted as loss (unless --strict). SEQ before DROPS, so a drop in between counts as
+    // after EN. PIO has no window.
+    uint32_t seq_en = seq0, drops_en = drops0;
     if (use_dma) {
       sessp.reset(new DmaSession(*bar, *ring, o.ka_ms));
       startup_mark("log DMA enabled (EN)");
+      seq_en = bar->rd(R_LOG_SEQ);
+      drops_en = bar->rd(R_LOG_DROPS);
     }
     if (!o.quiet) {
       std::string en;
@@ -1353,12 +1366,18 @@ inline int run(const Target& t, int argc, char** argv) {
     // reported separately and not a reason for rc 1. Only gaps and drops after the start are.
     uint64_t pre_gaps = 0, pre_lost = 0;
     // splits the missing seqs (a, b) (exclusive) into pre-start and during-drain counts
-    auto split_missing = [&](uint32_t a, uint32_t b, uint64_t& pre) -> uint32_t {
+    // Splits the missing seqs (a, b) (exclusive): up to seq0 = before the start (pre), seq0 < s <= seq_en
+    // = in the start-up window between the start and EN (win: the card dropped them while its FIFO
+    // was still full and the engine not yet on), the rest = lost while draining (returned).
+    auto split_missing = [&](uint32_t a, uint32_t b, uint64_t& pre, uint64_t& win) -> uint32_t {
       if (b <= a + 1) return 0;
-      uint32_t hi_pre = b - 1 <= seq0 ? b - 1 : seq0;  // last missing seq that is pre-start
-      uint32_t npre = hi_pre > a ? hi_pre - a : 0;
-      pre += npre;
-      return (b - a - 1) - npre;
+      uint32_t lo = a + 1, hi = b - 1;
+      uint32_t np = std::min(hi, seq0) >= lo ? std::min(hi, seq0) - lo + 1 : 0;
+      uint32_t wlo = std::max(lo, seq0 + 1), whi = std::min(hi, seq_en);
+      uint32_t nw = whi >= wlo ? whi - wlo + 1 : 0;
+      pre += np;
+      win += nw;
+      return (b - a - 1) - np - nw;
     };
     uint32_t last_seq = 0;
     bool have_seq = false;
@@ -1369,9 +1388,9 @@ inline int run(const Target& t, int argc, char** argv) {
       clock_gettime(CLOCK_MONOTONIC, &t1);
       return double(t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
     };
-    uint64_t tail_lost = 0, tail_pre = 0;
+    uint64_t tail_lost = 0, tail_pre = 0, tail_win = 0, win_lost = 0;
     uint32_t left_in_fifo = 0;
-    uint32_t drops_base = drops0;  // LOG_DROPS value that means "nothing new dropped"
+    uint32_t drops_base = drops_en;  // LOG_DROPS value that means "nothing new dropped" (after the start-up window)
 
     uint64_t markers = 0;
     // One record, from either transport: gap accounting, output.
@@ -1395,12 +1414,15 @@ inline int run(const Target& t, int argc, char** argv) {
                          last_seq, r.log_seq, miss);
         } else {
           uint64_t pre = 0;
-          uint32_t during = r.log_seq > last_seq ? split_missing(last_seq, r.log_seq, pre) : 0;
+          uint64_t win = 0;
+          uint32_t during = r.log_seq > last_seq ? split_missing(last_seq, r.log_seq, pre, win) : 0;
+          win_lost += win;
+          pre += win;  // reported apart below; neither is loss
           if (pre) {
             pre_gaps++;
             pre_lost += pre;
             if (!o.quiet)
-              std::fprintf(stderr, "%s: log_seq gap %u -> %u: %llu records dropped before this drainer started%s\n", t.tool,
+              std::fprintf(stderr, "%s: log_seq gap %u -> %u: %llu records dropped before this drainer's log DMA was on%s\n", t.tool,
                            last_seq, r.log_seq, (unsigned long long)pre, during ? " (and some after, below)" : "");
           }
           if (during || !pre) {
@@ -1417,7 +1439,7 @@ inline int run(const Target& t, int argc, char** argv) {
       last_seq = r.log_seq;
       have_seq = true;
       tail_lost = 0;
-      tail_pre = 0;
+      tail_pre = 0;  tail_win = 0;
       if (out && std::fwrite(&r, sizeof r, 1, out) != 1) out_error = true;
       if (o.decode && !sout.line(fmt_record(r))) out_error = true;
       if (out_error) g_stop = 1;
@@ -1433,8 +1455,8 @@ inline int run(const Target& t, int argc, char** argv) {
         if (cnt == 0) {
           // FIFO empty: everything numbered up to LOG_SEQ that we have not seen was dropped. This also
           // reveals drops after the last record, which no log_seq gap can show.
-          tail_pre = 0;
-          tail_lost = have_seq ? split_missing(last_seq, seqnow + 1, tail_pre) : 0;
+          tail_pre = 0;  tail_win = 0;
+          tail_lost = have_seq ? split_missing(last_seq, seqnow + 1, tail_pre, tail_win) : 0;
           if (!o.follow) break;
           if ((out && std::fflush(out) != 0) || !sout.flush()) { out_error = true; break; }
           usleep(useconds_t(o.interval_us));
@@ -1535,8 +1557,8 @@ inline int run(const Target& t, int argc, char** argv) {
           // Engine empty: a record numbered by LOG_SEQ is consumed, dropped, or still in the FIFO.
           uint32_t seqnow = bar->rd(R_LOG_SEQ);
           uint32_t cnt = bar->rd(R_LOG_COUNT);
-          tail_pre = 0;
-          if (cnt == 0) tail_lost = have_seq ? split_missing(last_seq, seqnow + 1, tail_pre) : 0;
+          tail_pre = 0;  tail_win = 0;
+          if (cnt == 0) tail_lost = have_seq ? split_missing(last_seq, seqnow + 1, tail_pre, tail_win) : 0;
           else left_in_fifo = cnt;
         }
       }
@@ -1547,7 +1569,8 @@ inline int run(const Target& t, int argc, char** argv) {
     uint32_t drops1 = bar->rd(R_LOG_DROPS);
     if (drops1 < drops_base) drops_base = 0;  // zeroed by a LOG_CLEAR whose record we did not see
     uint32_t new_drops = drops1 - drops_base;
-    bool inexact = gaps || tail_lost || new_drops || (o.strict && pre_lost + tail_pre);
+    uint64_t win_all = win_lost + tail_win, pre_all = pre_lost + tail_pre - win_lost;  // (pre_lost includes the window)
+    bool inexact = gaps || tail_lost || new_drops || (o.strict && (pre_all || win_all));
     if (!o.quiet || inexact)
       std::fprintf(stderr,
                    "%s: %llu records in %.2f s, log_seq gaps %llu (%llu lost), LOG_CLEAR gaps %llu, lost after the "
@@ -1556,9 +1579,13 @@ inline int run(const Target& t, int argc, char** argv) {
                    (unsigned long long)clear_gaps, (unsigned long long)tail_lost, bar->rd(R_LOG_SEQ), drops0, drops1,
                    new_drops,
                    other_comp ? ", WARNING records of another component" : "", inexact ? " -- replay is not exact" : "");
-    if (pre_lost + tail_pre)
+    if (pre_all)
       std::fprintf(stderr, "%s: %llu records were dropped before this drainer started (idle backlog: FIFO full; "
-                   "LOG_DROPS %u at start): %s\n", t.tool, (unsigned long long)(pre_lost + tail_pre), drops0,
+                   "LOG_DROPS %u at start): %s\n", t.tool, (unsigned long long)pre_all, drops0,
+                   o.strict ? "counted as loss (--strict)" : "not counted as loss (--strict counts them)");
+    if (win_all || drops_en != drops0)
+      std::fprintf(stderr, "%s: %llu records were dropped in the start-up window, before the log DMA was on "
+                   "(LOG_DROPS %u -> %u): %s\n", t.tool, (unsigned long long)win_all, drops0, drops_en,
                    o.strict ? "counted as loss (--strict)" : "not counted as loss (--strict counts them)");
     if (markers && !o.quiet) std::fprintf(stderr, "%s: %llu LOG_CLEAR marker records skipped\n", t.tool, (unsigned long long)markers);
     if (out_error) {
