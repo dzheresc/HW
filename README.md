@@ -21,7 +21,7 @@ The project folders below each build and run on their own. To reuse a block, cop
 | DMA into a host hugepage ring | `rtl/cap_dma.v`, `rtl/afifo.v`, `host/k7cap.cpp` | `k7_cap` |
 | Dual-clock FIFO (block RAM, Gray pointers, FWFT) | `rtl/afifo.v` | `k7_cap` |
 | Echo latency generator / timestamps | `rtl/lat_gen.v`, `sim/tb_lat.sv` | `ku5p_10g` |
-| JTAG load and JTAG-to-AXI register access | `program.tcl`, `open_*.tcl` (the four sim blocks); `jtag_flash.tcl` (not ku5p_10g); `load_jtag.sh` (ku5p_10g: PCI remove, load, rescan) | all four |
+| JTAG load and JTAG-to-AXI register access | `program.tcl` (all), `open_*.tcl` (not ku5p_ddr), `jtag_flash.tcl` (not ku5p_10g), `load_jtag.sh` (ku5p_10g: PCI remove, load, rescan) | all five |
 | K7 board pins (master XDC) | `k7_325t_board_master.xdc` | `xdc/` |
 | KU5P x8 card pins: PCIe, LEDs, config, QSFP28, DDR4 (master XDC) | `ku5p_x8_board_master.xdc` | `xdc/` |
 | DDR4 (MIG, 2 GB, 2400 MT/s): IP settings, user-clock bridge, in-fabric memtest | `gen_ip.tcl`, `rtl/ddr_bridge.v`, `rtl/ddr_memtest.v`, `top.xdc` | `ku5p_ddr` |

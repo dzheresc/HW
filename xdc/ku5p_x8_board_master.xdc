@@ -2,16 +2,17 @@
 ##  Master constraints: KU5P x8 PCIe card (xcku5p-ffvb676-1-e)
 ##  PCIe Gen3 x8, QSFP28 (4 x GTY), 6 LEDs, 16 MB QSPI, 2 GB DDR4 (32-bit)
 ##
-##  Merged on 2026-12-01 from designs proven on hardware:
-##    ku5p_10g/top.xdc        PCIe, LEDs, config flash, QSFP28 (hardware, all 4 ports)
-##    ku5p_ddr/top.xdc        DDR4 pins and I/O standards (MIG calibrated on hardware with a
-##                            2017.4 build; 2024.2 memtest passes on the real MIG RTL in sim)
+##  Merged on 2026-12-01 from:
+##    ku5p_10g/top.xdc        PCIe, LEDs, config flash, QSFP28: proven on hardware (all 4 ports)
+##    ku5p_ddr/top.xdc        DDR4 pins and I/O standards: NOT proven. The 2017.4 MIG calibrated
+##                            on hardware but every read was corrupt; the 2024.2 build has no
+##                            hardware result (memtest passes on the real MIG RTL in sim)
 ##  Pin source of both: the vendor demo (Demo/XCKU5P_PCIe_DDR4_ETH/IO_KU5P.xdc) and
 ##  the schematic.
 ##
 ##  Usage: each section stands on its own. Delete the ones your top level
 ##  doesn't use: a missing port gives a CRITICAL WARNING ('set_property expects
-##  at least one object' / create_clock 'No valid object(s)'), nothing worse.
+##  at least one object' / create_clock / set_false_path 'No valid object(s)'), nothing worse.
 ##  Checked 2026-12-01 with Vivado 2024.2 against a dummy top: all 85 non-GT
 ##  pins land on their sites with these I/O standards.
 ##  Design-specific timing (STARTUPE3/ICAP crossings, CDC, clock groups)
@@ -104,7 +105,8 @@ set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]
 ################################################################################
 ## 4. QSFP28 on GTY quad 227 (4 x 10GBASE-R proven; 40G-to-4x10G breakout)
 ################################################################################
-## P to P, so no polarity swap at the cage). Lane n = X0Y(12+n). The pins place the channels.
+## Schematic sheet 11: connector Rx1..4 / Tx1..4 -> MGT227 channel 0..3, P to P,
+## so no polarity swap at the cage. Lane n = X0Y(12+n). The pins place the channels.
 set_property PACKAGE_PIN K7 [get_ports -quiet qsfp_refclk_p]
 set_property PACKAGE_PIN K6 [get_ports -quiet qsfp_refclk_n]
 create_clock -period 10.000 -name qsfp_refclk [get_ports -quiet qsfp_refclk_p]
@@ -131,8 +133,8 @@ set_false_path -from [get_ports -quiet {qsfp_modprs_n qsfp_int_n}]
 ################################################################################
 ## 5. DDR4: 2 x MT40A512M16HA-075E (x16) = 32-bit, 2 GB, banks 65/66
 ################################################################################
-## The MIG IP sets the I/O standards; only the pins are given here.
-# 100 MHz DDR system clock (MIG creates the clock; DIFF_SSTL12 from the IP)
+## Pins here; INTERNAL_VREF and the I/O standards at the end of this section.
+# 100 MHz DDR system clock (the MIG creates the clock)
 set_property PACKAGE_PIN H23 [get_ports -quiet c0_sys_clk_p]
 set_property PACKAGE_PIN H24 [get_ports -quiet c0_sys_clk_n]
 set_property PACKAGE_PIN L22 [get_ports -quiet {c0_ddr4_bg[0]}]
