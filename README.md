@@ -1,45 +1,66 @@
-# Hardware projects
+# Hardware building blocks
 
-FPGA designs and host tools, one self-contained folder per project: Verilog, XDC, Tcl scripts, Linux
-host tools, simulation. To reuse one, copy its folder; nothing is shared between folders.
+A library of proven FPGA blocks and host tools for the lab's two PCIe cards: a Kintex-7 325T and a Kintex UltraScale+ KU5P. Every block here went into the trading sim (exchange on the KU5P, trader on the K7), which now lives in [dzheresc/dromos](https://github.com/dzheresc/dromos).
 
-## Start here
+The four project folders below each build and run on their own. To reuse a block, copy the files from the table. Older experiments and everything else are in [`archive/`](#archive). You don't need to read it to start something new.
 
-| You need | Copy from |
-|---|---|
-| K7 board pins | `xdc/k7_325t_board_master.xdc` |
-| 10GBASE-R without a licensed core | `k7_10g_os` (newest PCS copy: `k7_link/rtl/eth10g.v`, `gearbox.v`) |
-| 10G MAC that replies to ARP, ping and UDP echo | `k7_link` |
-| Send UDP from the FPGA | `k7_udp` |
-| PCIe endpoint with BAR0 registers, flash over PCIe | `k7_pcie` (K7, Gen2 x1), `k7_cap` (K7, Gen2 x4), `ku5p_pcie` (KU5P) |
-| DMA to host memory | `k7_cap` (K7), `ku5p_ddr` (KU5P) |
-| 10G packet capture into host hugepages (pcap, pcapng) | `k7_cap` (SFP A), `k7_cap_ab` (both SFP+ cages) |
-| DDR4 memory test | `ku5p_ddr` (PCIe), `ku5pf_ddr` (JTAG only) |
-| 10GBASE-R on GTY (UltraScale+), QSFP 4x10G | `ku5p_10g` (GT wizard 64B66B_ASYNC + verilog-ethernet PCS) |
-| Reload the FPGA from flash by a register write | `rtl/fpga_reboot.v` in `k7_cap`, `k7_link`, `ku5p_pcie` |
-| Flash tool for the K7 and KU5P cards | `ku5p_pcie/host/fpgaflash.cpp` |
+## Blocks
+
+| You need | Take | From |
+|---|---|---|
+| PCIe endpoint with BAR0 registers, KU5P (Gen3 x8, 256-bit) | `rtl/pcie_cq_pio.v`, `gen_ip.tcl` | `ku5p_pcie` |
+| PCIe endpoint with BAR0 registers, K7 (Gen2 x4, 64-bit) | `rtl/pcie_pio.v`, `ip/pcie_x4` | `k7_cap` |
+| Config-flash SPI master, ID / VERSION / FEAT registers | `rtl/spi_regs.v` | `ku5p_pcie` (KU5P), `k7_cap` (K7) |
+| Reload the FPGA from flash by a register write (IPROG) | `rtl/fpga_reboot.v` (+ `sim/tb_reboot.v` in ku5p_pcie) | `ku5p_pcie` (KU5P), `k7_link` (K7) |
+| Flash tool for both cards over PCIe (`info`, `read`, `write`, `verify`, `reboot`) | `host/fpgaflash.cpp` | `ku5p_pcie` |
+| MultiBoot layout tools (KU5P) | `tools/`, `rtl/mb_layout.vh` | `ku5p_pcie` |
+| 10GBASE-R on GTY (UltraScale+), QSFP28 as 4 x 10G | `rtl/qsfp10g.v`, `rtl/rx_lock_wd.v`, `gen_ip.tcl`, `clock_groups.tcl` | `ku5p_10g` |
+| 10GBASE-R on GTX (7-series), license-free PCS | `rtl/eth10g.v`, `rtl/gearbox.v`, `rtl/rx_lock_wd.v` | `k7_link` |
+| 10G MAC port with an ARP / ping / UDP-echo responder and counters | `rtl/link_port.v`, `rtl/echo_core.v`, `sim/tb_link.sv` | `k7_link` (K7), `ku5p_10g` (KU5P) |
+| CDC constraints for the vendored verilog-ethernet modules | `eth_cdc.tcl` (both), `rate_cdc.tcl` (ku5p_10g) | `ku5p_10g`, `k7_link` |
+| DMA into a host hugepage ring | `rtl/cap_dma.v`, `rtl/afifo.v`, `host/k7cap.cpp` | `k7_cap` |
+| Dual-clock FIFO (block RAM, Gray pointers, FWFT) | `rtl/afifo.v` | `k7_cap` |
+| Echo latency generator / timestamps | `rtl/lat_gen.v`, `sim/tb_lat.sv` | `ku5p_10g` |
+| JTAG load and JTAG-to-AXI register access | `program.tcl`, `open_*.tcl` (all four); `jtag_flash.tcl` (not ku5p_10g); `load_jtag.sh` (ku5p_10g: PCI remove, load, rescan) | all four |
+| K7 board pins (master XDC) | `k7_325t_board_master.xdc` | `xdc/` |
+| Lab wiring: hosts, cards, 10G ports, addresses | `10g-lab-map.html` (open in a browser) | `docs/` |
+
+The newer versions of some blocks live in the trading-sim designs in dromos, and so does the log DMA:
+- `ku5p_exchange/rtl/ex_logdma.v` (log DMA);
+- `k7_trader/rtl/tr_logdma.v` (log DMA);
+- the HLS core wrappers.
+
+## Projects
+
+- `ku5p_pcie/`: KU5P PCIe endpoint, flash programming and reload over PCIe, and the `fpgaflash` host tool.
+- `ku5p_10g/`: `ku5p_pcie` plus QSFP28 as 4 x 10GBASE-R (40G-to-4x10G breakout), a MAC and responder on each port, and the `qsfp10g` host tool.
+  - It was the KU5P flash image until 2026-12-01, and all 4 ports were verified on hardware.
+  - Its build takes `fpgaflash.cpp` from `../ku5p_pcie`.
+- `k7_link/`: K7 dual-port 10G with an ARP / ping / UDP-echo responder on both SFP+ ports and a 1/s ARP heartbeat on port A, plus the `k7link` host tool.
+  - It was the K7 flash image 2026-11-29 to 2026-12-01.
+- `k7_cap/`: K7 10G packet capture from SFP A into a host hugepage ring by DMA over PCIe Gen2 x4, plus the `k7cap` pcap tool.
+
+Each README has the build steps, the register map and the last hardware result.
 
 ## Toolchain
 
-- **Vivado 2024.2 for everything.** Every Vivado project here built with 2024.2 on 2026-11-27. 2017.4 is only named in past results.
-  K7 projects with IP have an `upgrade_ip.tcl`: run it once per checkout before `build.tcl` (2017.4 `.xci` files go to 2024.2).
-  KU5P projects need the UltraScale+ devices installed. Project-mode folders (create_project.tcl only) build with `../proj_build.tcl`.
-  `timed_build.sh <dir> 2024.2 <numa node> <steps...>` runs and times the steps; `build_queue.sh` rebuilds all.
+- **Vivado 2024.2 for everything.** KU5P projects need the UltraScale+ devices installed. K7 projects read the committed `.xci` files; run `upgrade_ip.tcl` once per checkout before `build.tcl`.
 - Verilog for designs, SystemVerilog only in some testbenches. Host tools are C++ for Linux.
 - Build outputs (bitstreams, checkpoints, reports, generated IP) are not committed.
+- `./timed_build.sh <dir> 2024.2 <numa node> <steps...>` runs and times the Tcl steps, for example `./timed_build.sh ku5p_10g 2024.2 0 gen_ip build`. `<dir>` can be in the archive: `archive/k7_echo`.
+- `./run_all_sims.sh <numa node> [project ...]` runs the behavioural sims and prints a PASS/FAIL table.
 
-Typical build, from a project folder (each README has the exact steps and the last result):
+Typical build, from a project folder:
 
     vivado -mode batch -source gen_ip.tcl      # KU5P projects: once, creates the IP
     vivado -mode batch -source build.tcl       # build/top.bit (plus top.bin where the design boots from flash)
     vivado -mode batch -source program.tcl     # volatile JTAG load
 
-K7 projects read the committed `.xci` files; their `gen_ip.tcl` is only for changing the IP.
-`k7_blink` uses openXC7 in Docker instead (`build.ps1` / `build.sh`).
+Scripts and READMEs use the addresses and paths of the original lab:
+- `192.168.0.215`, also called `shed` or `oldgamer`, is the PC holding the cards;
+- `C:\develop\...` is the workstation.
 
-Scripts and READMEs contain addresses and paths of the original lab (`192.168.0.215`, also called `shed` or
-`oldgamer`, is the PC holding the cards; `C:\develop\...` is the workstation). Pass your own `host:port` to
-`program.tcl`.
+Pass your own `host:port` to `program.tcl`.
 
 ## Boards
 
@@ -52,58 +73,12 @@ Scripts and READMEs contain addresses and paths of the original lab (`192.168.0.
 
 **KU5P x8 card**: `xcku5p-ffvb676-1-e`, 16 MB QSPI (MT25QU128, 1.8 V), PCIe Gen3 x8, 2 GB DDR4.
 - PCIe refclk P7/P6, PERST# K9, lane 0 = X0Y11 (F2) down to lane 7 = X0Y4 (Y2)
-- DDR clock 100 MHz H23/H24, LEDs J11 H12 J12 J13 J14 J15. DDR4 pins: `ku5p_ddr/top.xdc`
+- DDR clock 100 MHz H23/H24, LEDs J11 H12 J12 J13 J14 J15. DDR4 pins: `archive/ku5p_ddr/top.xdc`
 
 **RK-XCKU5P-F V1.2**: `xcku5p-ffvb676-2-i`, USB-C JTAG/UART, 2 GB DDR4.
 - 200 MHz clock T24/U24 (the 50 MHz PL_CLK on AC13 did not toggle), LEDs H9 J9 G11 H11, UART TX/RX AC14/AD13
 
 **Arty A7-35T**: `xc7a35ticsg324-1L`, 100 MHz clock E3.
-
-## Projects
-
-Kintex-7 xc7k325t:
-- `k7_blink/` - LED blink with the open-source openXC7 flow (yosys + nextpnr)
-- `k7_10g/` - 10GBASE-R link bring-up on SFP A with the Xilinx PCS/PMA core
-- `k7_10g_os/` - 10G link using a raw GTX plus open-source PCS (verilog-ethernet)
-- `k7_pcie/` - PCIe Gen2 x1 endpoint with BAR0 registers and QSPI flash access
-- `k7_nic/` - PCIe plus 10G on both cages combined
-- `k7_udp/` - 1 Hz UDP counter sender over 10G, controlled through BAR0
-- `k7_cap/` - 10G packet capture: SFP A to a host hugepage ring by DMA over PCIe Gen2 x4, C++ pcap tool
-- `k7_cap_ab/` - k7_cap with both SFP+ cages captured into one hugepage ring (port in every record, one pcapng
-  interface per cage); flash programmer and REBOOT kept (2024.2; verified on hardware by JTAG load)
-- `k7_link/` - dual-port 10G test: replies to ARP, ping and UDP echo on both SFP+ ports, port A also sends a
-  1/s ARP heartbeat to the KU5P (2024.2; in the K7 flash 2026-11-29 to 2026-12-01; both ports verified on hardware)
-- `k7_echo/` - cut-through 10G echo on SFP A with per-frame latency over PCIe (`k7echo`); 40-50 ns
-  first byte in to first byte out, requests from `ku5p_10g`
-- `k7_hls/` - Vitis HLS test kernel behind BAR0 (AXI-Lite bridge), checked from the host with `hlstest`
-
-Lab wiring (hosts, cards, 10G ports, addresses): `docs/10g-lab-map.html` (open in a browser).
-Echo-latency findings, KU5P end 2 to K7 SFP A: `docs/echo-latency.md`.
-Trading sim for newcomers (components, topology, a first live session): `docs/exchange-guide.md`.
-
-Kintex UltraScale+ KU5P:
-- `ku5p_pcie/` - x8 card: PCIe endpoint, flash programming and reload over PCIe, `fpgaflash` host tool
-- `ku5p_ddr/` - x8 card: DDR4 memory test and host DMA over PCIe, C++ test tool (status in its README)
-- `ku5p_10g/` - x8 card: QSFP28 as 4 x 10GBASE-R (40G-to-4x10G breakout), a MAC with an ARP / ping / UDP-echo
-  responder on each port, `qsfp10g` host tool (2024.2; in flash until 2026-12-01; all 4 ports verified on hardware)
-- `ku5pf_ddr/` - RK-XCKU5P-F: DDR4 test over JTAG
-- `ku5p_hls/` - x8 card: the same Vitis HLS test kernel on the KU5P (was flash-loaded; load over JTAG now, since the flash holds ku5p_exchange)
-
-Trading sim (both cards plus zlab; spec and architecture in `ku5p_exchange/doc/`):
-- `ku5p_exchange/` - KU5P: exchange with 4 order books, an HLS matching engine, market data over 10G, and an event log
-  by PCIe DMA; `exlog` / `exctl` host tools (in the KU5P flash since 2026-12-01)
-- `k7_trader/` - K7: fair-value arbitrage trader with an HLS strategy core, kill switch and rate limit, and log DMA;
-  `trlog` / `trctl` (in the K7 flash since 2026-12-01)
-- `order_client/` - `oec` on zlab: single orders, liquidity flow, market-data listener, log decode; bench runbook `BENCH.md`
-- `trading_sim/` - the whole system in software (exsim, trsim, oec) and `simcheck`, the log checker for software and card runs
-
-Host tools (no FPGA design):
-- `rdma-rtt/` - TCP/UDP/RDMA RTT benchmark, overload and tuning tests on the zlab-oldgamer 25G links; `echo10g` for
-  the K7 10G echo and capture tests
-- `fpga-rdma/` - software RoCE v2 RDMA READ requester (a model of a future FPGA engine), RNIC responder, golden capture
-
-Arty A7-35T:
-- `arty_blink/` - LED blinker with self-checking testbench and flash script (2024.2)
 
 Related: Arty and RK-XCKU5P-F board bring-up (UART, DDR, Ethernet) is in the separate `squeeze` repository.
 
@@ -112,12 +87,36 @@ Related: Arty and RK-XCKU5P-F board bring-up (UART, DDR, Ethernet) is in the sep
 The `rtl/verilog-ethernet/` folders come from the verilog-ethernet project (see `COPYING` there). Some files
 are patched locally, as noted in the project READMEs.
 
-## Legacy
+## Archive
 
-Earlier projects with Vivado project-mode scripts (`create_project.tcl`). They were written for 2017.4 and build with 2024.2.
+`archive/` holds everything else, unchanged except for its path: earlier bring-up designs, experiments, host benchmarks, and the trading-sim copies as of 2026-12-01 (5a8311d). When a README names a project that isn't at the root, look in `archive/<name>`. The paths inside each folder didn't change, so `./timed_build.sh archive/<name> ...` still works.
 
-- `blink/` - 1 Hz LED blinker for the Arty A7-35 (xc7a35t)
-- `blink.up/` - LED blinker for the KU5P board (xcku5p-ffvb676-2-i), differential system clock, non-project build and JTAG program scripts
-- `eth_recv/` - Arty A7-35: shows received MII Ethernet nibbles (`eth_rxd[3:0]`) live on the LEDs
-- `udp/` - first UDP sender attempt: a single-module UDP/IP/Ethernet stack sending to 192.168.0.98:5555 over GMII
-- `udp_2/` - second UDP sender for the Arty A7-35 over MII (on-board LAN8710A PHY), split into packet generator and MII TX modules
+- K7:
+  - `k7_blink` (openXC7);
+  - `k7_10g` (Xilinx PCS/PMA core);
+  - `k7_10g_os` (first license-free PCS);
+  - `k7_pcie` (Gen2 x1 + flash);
+  - `k7_nic`;
+  - `k7_udp`;
+  - `k7_cap_ab` (capture on both cages, pcapng);
+  - `k7_echo` (cut-through echo, 40-50 ns, latency over PCIe);
+  - `k7_hls` (HLS kernel behind BAR0);
+  - `k7_host_ram`.
+- KU5P:
+  - `ku5p_ddr` (DDR4 test and host DMA);
+  - `ku5pf_ddr` (RK-XCKU5P-F DDR4 over JTAG);
+  - `ku5p_hls`.
+- Trading sim:
+  - `ku5p_exchange`, `k7_trader`, `order_client`, `trading_sim`;
+  - `docs/exchange-guide.md`.
+
+  These are frozen copies: work on them in dromos.
+- Host tools:
+  - `rdma-rtt` (TCP/UDP/RDMA RTT on 25G, `echo10g`);
+  - `fpga-rdma` (software RoCE v2 READ requester).
+- Arty and legacy project-mode designs:
+  - `arty_blink`, `blink`, `blink.up`, `eth_recv`, `udp`, `udp_2`;
+  - `proj_build.tcl`.
+- Notes:
+  - `docs/echo-latency.md` (echo latency, KU5P end 2 to K7 SFP A);
+  - `build_queue.sh` (the 2026-11-27 full rebuild; historical).

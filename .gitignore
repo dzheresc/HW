@@ -9,6 +9,13 @@
 !/*/host/makefile
 !/*/host/Dockerfile
 !/*/host/README
+/archive/*/host/*
+!/archive/*/host/*.*
+!/archive/*/host/*/
+!/archive/*/host/Makefile
+!/archive/*/host/makefile
+!/archive/*/host/Dockerfile
+!/archive/*/host/README
 
 # --- Vivado / openXC7 build outputs (regenerate with build.tcl / make) ---
 build/

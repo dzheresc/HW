@@ -1,4 +1,6 @@
 #!/bin/bash
+# HISTORICAL (moved to archive/ 2026-12-01): the full rebuild queue of 2026-11-27, written for the old flat layout.
+# It no longer runs as is; build single projects with ./timed_build.sh archive/<project> ... from the repo root.
 # Rebuild all Vivado projects with 2024.2, two jobs per NUMA node. Nothing is flashed or loaded.
 # Not here: k7_blink (openXC7, build.sh). ku5p_10g build.tcl sources clock_groups.tcl after synth_design itself.
 # k7_host_ram needs its upgrade_ip.tcl (PR #17).
