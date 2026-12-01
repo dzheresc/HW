@@ -220,6 +220,7 @@ LOG_DATA takes 32-bit reads only.
     numactl --cpunodebind=1 --membind=1 sh sim/run_sim.sh          # PASS
     sh sim/run_logdma.sh                                           # PASS (log DMA, in Docker: see the script)
     sh sim/run_regbus.sh                                           # PASS (register bus, in Docker)
+    sh sim/run_rx.sh                                               # PASS (tr_rx alone, in Docker)
     ./timed_build.sh k7_trader 2024.2 1 upgrade_ip build           # from the HW root: build/top.bit, top.bin
     TRADER_PORT=B ./timed_build.sh k7_trader 2024.2 1 build        # the trader on SFP B (zlab ens6d1)
 
@@ -227,6 +228,12 @@ The build stops before `write_bitstream` (and has already deleted the previous b
 when bus skew or any timing constraint fails: setup, hold, recovery/removal or pulse width. `ALLOW_TIMING_FAIL=1`
 (exactly `1`, bring-up only) writes the bitstream anyway; the log says so on a WARNING line and on
 `BUILD DONE ... TIMING FAILED (overridden)`.
+
+`sim/tb_rx.sv` (run_rx.sh) runs tr_rx alone, self-checking: every committed entry and every log record
+against an expected list, field by field (seq, epoch, flags, dgram id, peer, count, tokens; kind, code, id,
+w, port, aux, header). MD in order / gap / epoch / snapshot; OE in order / gap / duplicate / restart /
+epoch change; frames cut to 1, 5, 6 and 7 beats (with a bad and a good FCS, also a 1-beat frame right
+after a datagram that logs a record), a bad magic, another port.
 
 `sim/tb_trader.sv` runs trader_port + tr_shell against a peer MAC. It covers an ARP reply; `'Q'`
 -> order with every byte and the IP checksum checked; position from a fill; buy and sell;
