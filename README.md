@@ -1,8 +1,8 @@
 # Hardware building blocks
 
-A library of proven FPGA blocks and host tools for the lab's two PCIe cards: a Kintex-7 325T and a Kintex UltraScale+ KU5P. Every block here went into the trading sim (exchange on the KU5P, trader on the K7), which now lives in [dzheresc/dromos](https://github.com/dzheresc/dromos).
+A library of proven FPGA blocks and host tools for the lab's two PCIe cards: a Kintex-7 325T and a Kintex UltraScale+ KU5P. Four of the projects are the blocks the trading sim was built from (exchange on the KU5P, trader on the K7; the sim now lives in [dzheresc/dromos](https://github.com/dzheresc/dromos)), and `ku5p_ddr` is the KU5P DDR4 example.
 
-The four project folders below each build and run on their own. To reuse a block, copy the files from the table. Older experiments and everything else are in [`archive/`](#archive). You don't need to read it to start something new.
+The project folders below each build and run on their own. To reuse a block, copy the files from the table. Older experiments and everything else are in [`archive/`](#archive). You don't need to read it to start something new.
 
 ## Blocks
 
@@ -21,8 +21,13 @@ The four project folders below each build and run on their own. To reuse a block
 | DMA into a host hugepage ring | `rtl/cap_dma.v`, `rtl/afifo.v`, `host/k7cap.cpp` | `k7_cap` |
 | Dual-clock FIFO (block RAM, Gray pointers, FWFT) | `rtl/afifo.v` | `k7_cap` |
 | Echo latency generator / timestamps | `rtl/lat_gen.v`, `sim/tb_lat.sv` | `ku5p_10g` |
-| JTAG load and JTAG-to-AXI register access | `program.tcl`, `open_*.tcl` (all four); `jtag_flash.tcl` (not ku5p_10g); `load_jtag.sh` (ku5p_10g: PCI remove, load, rescan) | all four |
+| JTAG load and JTAG-to-AXI register access | `program.tcl` (all), `open_*.tcl` (not ku5p_ddr), `jtag_flash.tcl` (not ku5p_10g), `load_jtag.sh` (ku5p_10g: PCI remove, load, rescan) | all five |
 | K7 board pins (master XDC) | `k7_325t_board_master.xdc` | `xdc/` |
+| KU5P x8 card pins: PCIe, LEDs, config, QSFP28, DDR4 (master XDC) | `ku5p_x8_board_master.xdc` | `xdc/` |
+| DDR4 (MIG, 2 GB, 2400 MT/s): IP settings, user-clock bridge, in-fabric memtest | `gen_ip.tcl`, `rtl/ddr_bridge.v`, `rtl/ddr_memtest.v`, `top.xdc` | `ku5p_ddr` |
+| Host <-> DDR DMA over PCIe (single transfer) and its BAR0 registers | `rtl/ddr_dma.v`, `rtl/ddr_ctrl.v`, `host/ku5pddr.cpp` | `ku5p_ddr` |
+| FPGA die temperature (SYSMONE4) | `rtl/temp_mon.v` | `ku5p_ddr` |
+| MIG simulation with the Micron DDR4 model | `sim/mig/` | `ku5p_ddr` |
 | Lab wiring: hosts, cards, 10G ports, addresses | `10g-lab-map.html` (open in a browser) | `docs/` |
 
 The newer versions of some blocks live in the trading-sim designs in dromos, and so does the log DMA:
@@ -39,6 +44,8 @@ The newer versions of some blocks live in the trading-sim designs in dromos, and
 - `k7_link/`: K7 dual-port 10G with an ARP / ping / UDP-echo responder on both SFP+ ports and a 1/s ARP heartbeat on port A, plus the `k7link` host tool.
   - It was the K7 flash image 2026-11-29 to 2026-12-01.
 - `k7_cap/`: K7 10G packet capture from SFP A into a host hugepage ring by DMA over PCIe Gen2 x4, plus the `k7cap` pcap tool.
+- `ku5p_ddr/`: KU5P DDR4 example: `ku5p_pcie` plus the 2 GB DDR4 (MIG at 2400 MT/s), an in-fabric memory test, host <-> DDR DMA, die temperature and the `ku5pddr` host tool.
+  - Simulation passes on the real MIG RTL with the Micron model (2024.2). The 2024.2 build meets timing but has **no hardware result yet**; the 2017.4 MIG calibrated on this board but returned corrupt reads. Status in its README.
 
 Each README has the build steps, the register map and the last hardware result.
 
@@ -73,7 +80,7 @@ Pass your own `host:port` to `program.tcl`.
 
 **KU5P x8 card**: `xcku5p-ffvb676-1-e`, 16 MB QSPI (MT25QU128, 1.8 V), PCIe Gen3 x8, 2 GB DDR4.
 - PCIe refclk P7/P6, PERST# K9, lane 0 = X0Y11 (F2) down to lane 7 = X0Y4 (Y2)
-- DDR clock 100 MHz H23/H24, LEDs J11 H12 J12 J13 J14 J15. DDR4 pins: `archive/ku5p_ddr/top.xdc`
+- DDR clock 100 MHz H23/H24, LEDs J11 H12 J12 J13 J14 J15. DDR4 pins: `ku5p_ddr/top.xdc`; all KU5P pins in one file: `xdc/ku5p_x8_board_master.xdc`
 
 **RK-XCKU5P-F V1.2**: `xcku5p-ffvb676-2-i`, USB-C JTAG/UART, 2 GB DDR4.
 - 200 MHz clock T24/U24 (the 50 MHz PL_CLK on AC13 did not toggle), LEDs H9 J9 G11 H11, UART TX/RX AC14/AD13
@@ -103,7 +110,6 @@ are patched locally, as noted in the project READMEs.
   - `k7_hls` (HLS kernel behind BAR0);
   - `k7_host_ram`.
 - KU5P:
-  - `ku5p_ddr` (DDR4 test and host DMA);
   - `ku5pf_ddr` (RK-XCKU5P-F DDR4 over JTAG);
   - `ku5p_hls`.
 - Trading sim:

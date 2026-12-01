@@ -72,7 +72,7 @@ clockInfo.txt
 ila_*.csv
 
 # KU5P projects create all their IP with gen_ip.tcl: nothing under ip/ is source
-/archive/ku5p_ddr/ip/
+/ku5p_ddr/ip/
 /ku5p_pcie/ip/
 /archive/ku5pf_ddr/ip/
 /ku5p_10g/ip/
