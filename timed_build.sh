@@ -2,8 +2,8 @@
 # Usage: timed_build.sh <project dir> <vivado ver> <numa node> <step>...
 # Each <step> runs <step>.tcl from <project dir> in Vivado batch mode, in the order given, pinned to one NUMA node,
 # and logs its wall time. Steps used in this repo: upgrade_ip (K7: 2017.4 .xci to 2024.2), gen_ip (KU5P: create the IP),
-# build, plus a path for other scripts (../proj_build for project-mode folders, scripts/build for arty_blink).
-# e.g. timed_build.sh k7_echo 2024.2 0 upgrade_ip build;  timed_build.sh ku5p_10g 2024.2 0 gen_ip build
+# build, plus a path for other scripts (../proj_build for the project-mode folders in archive/, scripts/build for archive/arty_blink).
+# e.g. timed_build.sh ku5p_10g 2024.2 0 gen_ip build;  timed_build.sh archive/k7_echo 2024.2 0 upgrade_ip build
 set -e
 cd "$(dirname "$0")/$1"; ver=$2; node=$3
 source /opt/Xilinx/Vivado/$ver/settings64.sh

@@ -1,9 +1,9 @@
 #!/bin/bash
-# Run every behavioural sim in the repo and print a PASS/FAIL table:
+# Run the behavioural sims and print a PASS/FAIL table (default: the root projects; pass archive/<p> for archived ones):
 #   - each <project>/sim/run_sim.sh with Vivado 2024.2 xsim, in the node:22-bookworm container (the VM has no gcc)
 #     (ku5p_10g runs twice: tb_link and tb_lat)
-#   - k7_host_ram/sim/run.sh (Verilator) in hw-verilator:1 (~/work/lab-import/docker/hw-verilator)
-# Usage: ./run_all_sims.sh <numa node 0|1> [project ...]     (default: all projects)
+#   - archive/k7_host_ram/sim/run.sh (Verilator, only when named) in hw-verilator:1 (~/work/lab-import/docker/hw-verilator)
+# Usage: ./run_all_sims.sh <numa node 0|1> [project ...]     (default: all root projects)
 # Every job runs on a copy of its project's tracked and untracked, non-ignored files, so sim outputs never land in the
 # tree. The jobs run in parallel inside the node's CPU set. Logs: $OUT (default: a fresh mktemp dir), one per job.
 # A job passes when it exits 0 (the run_sim.sh scripts exit 1 on a TB or simulator failure). As a backstop, a job that
@@ -26,18 +26,18 @@ JOBS=()
 if [ $# -gt 0 ]; then PROJS="$*"; else PROJS=$(cd "$R" && ls -d */sim/run_sim.sh */sim/run.sh 2>/dev/null | cut -d/ -f1 | sort -u); fi
 for p in $PROJS; do
   if [ -f "$R/$p/sim/run_sim.sh" ]; then
-    if [ "$p" = ku5p_10g ]; then JOBS+=("$p:tb_link $p sh ./run_sim.sh tb_link" "$p:tb_lat $p sh ./run_sim.sh tb_lat")
+    if [ "${p##*/}" = ku5p_10g ]; then JOBS+=("$p:tb_link $p sh ./run_sim.sh tb_link" "$p:tb_lat $p sh ./run_sim.sh tb_lat")
     else JOBS+=("$p $p sh ./run_sim.sh"); fi
-  elif [ -f "$R/$p/sim/run.sh" ] && [ "$p" = k7_host_ram ]; then JOBS+=("$p $p bash ./run.sh")
+  elif [ -f "$R/$p/sim/run.sh" ] && [ "${p##*/}" = k7_host_ram ]; then JOBS+=("$p $p bash ./run.sh")
   else echo "skip $p: no sim/run_sim.sh" >&2; fi
 done
 
 run_job() {   # name project cmd...
   local name=$1 p=$2; shift 2
-  local log="$OUT/${name//:/_}.log" w="$OUT/work/${name//:/_}" t0=$(date +%s) rc
+  local log="$OUT/${name//[:\/]/_}.log" w="$OUT/work/${name//[:\/]/_}" t0=$(date +%s) rc
   mkdir -p "$w"
   (cd "$R" && git ls-files -co --exclude-standard -z -- "$p" | tar -c --null -T - -f -) | tar -x -C "$w"
-  if [ "$p" = k7_host_ram ]; then
+  if [ "${p##*/}" = k7_host_ram ]; then
     docker run --rm $PIN -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$w/$p:/w:ro" -w /w/sim hw-verilator:1 \
       bash -c "$*" > "$log" 2>&1
   else
@@ -50,7 +50,7 @@ run_job() {   # name project cmd...
   rc=$?
   local res=FAIL
   if [ $rc = 0 ] && ! grep -q 'FAIL' "$log" && grep -qE '(^|run_sim: )(TB )?PASS' "$log"; then res=PASS; fi
-  printf '%s %s %s %s\n' "$name" "$res" "$rc" "$(( $(date +%s) - t0 ))" > "$OUT/${name//:/_}.res"
+  printf '%s %s %s %s\n' "$name" "$res" "$rc" "$(( $(date +%s) - t0 ))" > "$OUT/${name//[:\/]/_}.res"
 }
 
 echo "node $NODE (cpus $CPUS), ${#JOBS[@]} jobs, logs in $OUT"
@@ -61,7 +61,7 @@ wait
 printf '\n%-22s %-5s %3s %6s\n' JOB RESULT RC SECS
 fail=0
 for j in "${JOBS[@]}"; do
-  set -- $j; f="$OUT/${1//:/_}.res"
+  set -- $j; f="$OUT/${1//[:\/]/_}.res"
   if [ -f "$f" ]; then read -r n res rc s < "$f"; else n=$1 res=FAIL rc=? s=?; fi
   printf '%-22s %-5s %3s %6s\n' "$n" "$res" "$rc" "$s"
   [ "$res" = PASS ] || fail=1
